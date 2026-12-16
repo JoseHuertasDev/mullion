@@ -7670,6 +7670,14 @@ _MTL4CommandBuffer_encodeComputePass(void *obj) {
   return _MTL4CommandEncoder_endEncoding(&end);
 }
 
+void dxmt_memory_keeper(struct WMTMemoryKeeper *io);
+
+static NTSTATUS
+_WMTMemoryKeeper(void *obj) {
+  dxmt_memory_keeper((struct WMTMemoryKeeper *)obj);
+  return STATUS_SUCCESS;
+}
+
 #define WMT_UNIX_FUNC(name, ...) &_##name,
 #define WMT_UNIX_THUNK(name) &thunk_##name,
 const void *__wine_unix_call_funcs[] = {

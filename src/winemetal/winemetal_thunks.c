@@ -1726,3 +1726,8 @@ WMTBootstrapKeep(const char *name, obj_handle_t object) {
   params.name[sizeof(params.name) - 1] = '\0';
   UNIX_CALL(WMTUnix_WMTBootstrapKeep, &params);
 }
+
+WINEMETAL_API void
+WMTMemoryKeeper(struct WMTMemoryKeeper *io) {
+  UNIX_CALL(WMTUnix_WMTMemoryKeeper, io);
+}

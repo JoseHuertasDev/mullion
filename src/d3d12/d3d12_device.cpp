@@ -508,6 +508,20 @@ public:
     immediate_markers = Config::getInstance().getOption<bool>("d3d12.immediateMarkers", false);
     ignore_failed_pipelines = Config::getInstance().getOption<bool>("d3d12.ignoreFailedPipelines", false);
     report_emulated_features = Config::getInstance().getOption<bool>("d3d12.reportEmulatedFeatures", false);
+    // Optional memory keeper (Alloy 3.0.1): pins hot game pages in RAM inside a budget to prevent compressor stalls on 16 GB Macs.
+    {
+      int keep_mb = Config::getInstance().getOption<int>("d3d12.keepMemoryMB", 0);
+      if (auto env_keep = env::getEnvVar("BLACKWINE_KEEP_MEMORY_MB"); !env_keep.empty())
+        keep_mb = std::atoi(env_keep.c_str());
+      int reserve_mb = Config::getInstance().getOption<int>("d3d12.keepMemoryReserveMB", 0);
+      if (keep_mb > 0) {
+        struct WMTMemoryKeeper keeper = {};
+        keeper.limit = uint64_t(keep_mb) << 20;
+        keeper.reserve = reserve_mb > 0 ? (uint64_t(reserve_mb) << 20) : 0;
+        WMTMemoryKeeper(&keeper);
+        Logger::info(str::format("Memory keeper enabled: limit ", keep_mb, " MB, reserve ", reserve_mb, " MB"));
+      }
+    }
     if (ArchiveKept()) {
       archive_opener_ = std::make_shared<DeferredPipeline>([this] {
         ShaderCache::getInstance(WMTMetalVersion(metal_version_));

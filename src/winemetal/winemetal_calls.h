@@ -291,6 +291,7 @@
   X(WMTSetThreadQoS)                                                                                                   \
   X(MTL4CommandBuffer_encodeComputePass)                                                                             \
   X(MTL4CommandQueue_feedback)                                                                                         \
+  X(WMTMemoryKeeper)                                                                                                   \
   G(MTLDevice_maxBufferLength, uint64_t, obj_uint64_ret, (obj_handle_t device), (device),                              \
       [(id<MTLDevice>)params->handle maxBufferLength])
 

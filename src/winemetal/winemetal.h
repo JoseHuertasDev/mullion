@@ -12,6 +12,7 @@
 #endif
 
 #include "winemetal_calls.h"
+#include "winemetal_memory.h"
 
 #ifdef _WIN32
 #define WINEMETAL_IMPORT __declspec(dllimport)
@@ -2748,6 +2749,9 @@ WINEMETAL_API void MTL4CommandBuffer_encodeComputePass(
     obj_handle_t buffer, struct WMTSampleBufferAttachmentInfo *samples, const struct wmtcmd_base *const *heads,
     const uint32_t *kinds, uint32_t count, bool segment
 );
+
+// Holds anonymous process memory in RAM inside a budget (Alloy 3.0.1 d3d12.keepMemoryMB).
+WINEMETAL_API void WMTMemoryKeeper(struct WMTMemoryKeeper *io);
 
 #define WMT_DECLARE_GET(name, type, block, parameters, ...) WINEMETAL_API type name parameters;
 #define WMT_DECLARE_DO(name, block, parameters, ...) WINEMETAL_API void name parameters;
