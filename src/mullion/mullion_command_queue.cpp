@@ -18,6 +18,7 @@
  */
 
 #include "mullion_command_queue.hpp"
+#include "config/config.hpp"
 #include "util_cpu_fence.hpp"
 #include "mullion_heartbeat.hpp"
 #include "Metal.hpp"
@@ -155,6 +156,13 @@ CommandQueue::CommandQueue(WMT::Device device) :
     chunk.reset();
   };
   event = device.newSharedEvent();
+
+  // dxgi.maxFrameLatency: cap frames queued ahead of GPU (1..16); 0 leaves it to the game.
+  int forced = Config::getInstance().getOption<int>("dxgi.maxFrameLatency", 0);
+  if (forced > 0) {
+    forced_latency_ = std::min(forced, 16);
+    max_latency_ = forced_latency_;
+  }
 }
 
 CommandQueue::~CommandQueue() {

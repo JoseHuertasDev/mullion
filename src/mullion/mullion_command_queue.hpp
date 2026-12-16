@@ -182,6 +182,8 @@ private:
   // DXGI's default (IDXGIDevice1::SetMaximumFrameLatency)
   static constexpr uint32_t kDefaultLatency = 3;
   uint32_t max_latency_ = kDefaultLatency;
+  // dxgi.maxFrameLatency from config: when > 0, overrides what the game asks for (Alloy 3.0.1).
+  uint32_t forced_latency_ = 0;
 
   struct ProfileQueue {
     static inline std::atomic_uint64_t queues{0};
@@ -322,7 +324,10 @@ public:
   uint32_t GetMaxLatency() { return max_latency_; }
 
   // 0 is the default again
-  void SetMaxLatency(uint32_t value) { max_latency_ = value ? value : kDefaultLatency; };
+  void SetMaxLatency(uint32_t value) {
+    if (!forced_latency_)
+      max_latency_ = value ? value : kDefaultLatency;
+  };
 
   void
   WaitCPUFence(uint64_t seq) {
