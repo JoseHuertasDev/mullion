@@ -26,12 +26,48 @@ namespace mullion {
 class MTLD3D12HeapImpl : public MTLD3D12Pageable<MTLD3D12Heap> {
 
   D3D12_HEAP_DESC desc_;
+  uint64_t residency_bytes_ = 0;
+  std::atomic<int32_t> residency_ref_{1};
 
 public:
   MTLD3D12HeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Heap>(pDevice) {}
 
+  void
+  SetResidencyState(bool resident) override {
+    if (!heap || !residency_bytes_)
+      return;
+    int32_t cur = residency_ref_.load(std::memory_order_relaxed);
+    if (!resident) {
+      while (cur > 0 && !residency_ref_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {}
+      if (cur == 1) {
+        device_->UnregisterResidency(heap);
+        device_->PooledMemory(int64_t(residency_bytes_));
+        device_->resource_stats.evicted_objects.fetch_add(1, std::memory_order_relaxed);
+        device_->resource_stats.evicted_bytes.fetch_add(int64_t(residency_bytes_), std::memory_order_relaxed);
+      }
+    } else {
+      while (!residency_ref_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel)) {}
+      if (cur == 0) {
+        device_->RegisterResidency(heap);
+        device_->PooledMemory(-int64_t(residency_bytes_));
+        device_->resource_stats.evicted_objects.fetch_sub(1, std::memory_order_relaxed);
+        device_->resource_stats.evicted_bytes.fetch_sub(int64_t(residency_bytes_), std::memory_order_relaxed);
+      }
+    }
+  }
+
   // with what is placed on it, which work in flight may use
   ~MTLD3D12HeapImpl() {
+    if (residency_bytes_) {
+      device_->resource_stats.heaps.fetch_sub(1, std::memory_order_relaxed);
+      device_->resource_stats.heap_bytes.fetch_sub(int64_t(residency_bytes_), std::memory_order_relaxed);
+      if (residency_ref_.load(std::memory_order_acquire) == 0) {
+        device_->PooledMemory(-int64_t(residency_bytes_));
+        device_->resource_stats.evicted_objects.fetch_sub(1, std::memory_order_relaxed);
+        device_->resource_stats.evicted_bytes.fetch_sub(int64_t(residency_bytes_), std::memory_order_relaxed);
+        return;
+      }
+    }
     if (heap)
       EndAfterWorkInFlight(device_, [device = device_, heap = std::move(heap)] { device->UnregisterResidency(heap); });
   }
@@ -99,6 +135,9 @@ public:
     if (!heap)
       return FAIL(E_OUTOFMEMORY);
 
+    residency_bytes_ = info.size;
+    device_->resource_stats.heaps.fetch_add(1, std::memory_order_relaxed);
+    device_->resource_stats.heap_bytes.fetch_add(int64_t(residency_bytes_), std::memory_order_relaxed);
     device_->RegisterResidency(heap);
 
     return S_OK;

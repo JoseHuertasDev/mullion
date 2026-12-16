@@ -41,9 +41,35 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
   // the heap a placed buffer is on, which it keeps: the heap's residency is the buffer's
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
+  uint64_t residency_bytes_ = 0;
+  std::atomic<int32_t> residency_ref_{1};
 
 public:
   MTLD3D12Buffer(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
+
+  void
+  SetResidencyState(bool resident) override {
+    if (!residency_bytes_ || !buffer || !buffer->current() || !buffer->current()->buffer())
+      return;
+    int32_t cur = residency_ref_.load(std::memory_order_relaxed);
+    if (!resident) {
+      while (cur > 0 && !residency_ref_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {}
+      if (cur == 1) {
+        device_->UnregisterResidency(buffer->current()->buffer());
+        device_->PooledMemory(int64_t(residency_bytes_));
+        device_->resource_stats.evicted_objects.fetch_add(1, std::memory_order_relaxed);
+        device_->resource_stats.evicted_bytes.fetch_add(int64_t(residency_bytes_), std::memory_order_relaxed);
+      }
+    } else {
+      while (!residency_ref_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel)) {}
+      if (cur == 0) {
+        device_->RegisterResidency(buffer->current()->buffer());
+        device_->PooledMemory(-int64_t(residency_bytes_));
+        device_->resource_stats.evicted_objects.fetch_sub(1, std::memory_order_relaxed);
+        device_->resource_stats.evicted_bytes.fetch_sub(int64_t(residency_bytes_), std::memory_order_relaxed);
+      }
+    }
+  }
 
   HRESULT STDMETHODCALLTYPE
   SetName(const WCHAR *name) override {
@@ -103,6 +129,11 @@ public:
       buffer->rename(buffer->allocate(flags));
     if (!buffer->current()->buffer())
       return FAIL(E_OUTOFMEMORY);
+    if (!pHeap && !Reserved) {
+      residency_bytes_ = buffer->current()->info().length;
+      device_->resource_stats.committed_buffers.fetch_add(1, std::memory_order_relaxed);
+      device_->resource_stats.committed_buffer_bytes.fetch_add(int64_t(residency_bytes_), std::memory_order_relaxed);
+    }
     device_->RegisterResidencyAndVA(buffer->current());
     if ((imported_ = pHeap && pHeap->memory))
       device_->ImportedBuffer(true);
@@ -115,11 +146,21 @@ public:
   ~MTLD3D12Buffer() {
     if (imported_)
       device_->ImportedBuffer(false);
+    const bool was_evicted = residency_bytes_ && residency_ref_.load(std::memory_order_acquire) == 0;
+    if (residency_bytes_) {
+      device_->resource_stats.committed_buffers.fetch_sub(1, std::memory_order_relaxed);
+      device_->resource_stats.committed_buffer_bytes.fetch_sub(int64_t(residency_bytes_), std::memory_order_relaxed);
+      if (was_evicted) {
+        device_->PooledMemory(-int64_t(residency_bytes_));
+        device_->resource_stats.evicted_objects.fetch_sub(1, std::memory_order_relaxed);
+        device_->resource_stats.evicted_bytes.fetch_sub(int64_t(residency_bytes_), std::memory_order_relaxed);
+      }
+    }
     if (!buffer || !buffer->current()->buffer())
       return;
     device_->UnregisterVA(buffer->current());
-    EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer)] {
-      if (!buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+    EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer), was_evicted] {
+      if (!was_evicted && !buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap))
         device->UnregisterResidency(buffer->current()->buffer());
     });
   }

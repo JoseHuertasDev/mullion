@@ -514,6 +514,8 @@ public:
       if (auto env_keep = env::getEnvVar("BLACKWINE_KEEP_MEMORY_MB"); !env_keep.empty())
         keep_mb = std::atoi(env_keep.c_str());
       int reserve_mb = Config::getInstance().getOption<int>("d3d12.keepMemoryReserveMB", 0);
+      if (auto env_reserve = env::getEnvVar("BLACKWINE_KEEP_MEMORY_RESERVE_MB"); !env_reserve.empty())
+        reserve_mb = std::atoi(env_reserve.c_str());
       if (keep_mb > 0) {
         struct WMTMemoryKeeper keeper = {};
         keeper.limit = uint64_t(keep_mb) << 20;
@@ -2063,12 +2065,41 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   MakeResident(UINT ObjectCount, ID3D12Pageable *const *objects) {
+    resource_stats.make_resident_calls.fetch_add(1, std::memory_order_relaxed);
+    if (!ObjectCount || !objects)
+      return S_OK;
+    for (UINT i = 0; i < ObjectCount; i++) {
+      if (!objects[i])
+        continue;
+      Com<ID3D12Resource> res;
+      if (SUCCEEDED(objects[i]->QueryInterface(__uuidof(ID3D12Resource), (void **)&res))) {
+        static_cast<MTLD3D12Resource *>(res.ptr())->SetResidencyState(true);
+        continue;
+      }
+      Com<ID3D12Heap> heap;
+      if (SUCCEEDED(objects[i]->QueryInterface(__uuidof(ID3D12Heap), (void **)&heap)))
+        static_cast<MTLD3D12Heap *>(heap.ptr())->SetResidencyState(true);
+    }
     return S_OK;
   };
 
   HRESULT STDMETHODCALLTYPE
   Evict(UINT ObjectCount, ID3D12Pageable *const *objects) {
-    // residency is a hint: memory that stays resident meets every contract of an evicted object
+    resource_stats.evict_calls.fetch_add(1, std::memory_order_relaxed);
+    if (!ObjectCount || !objects)
+      return S_OK;
+    for (UINT i = 0; i < ObjectCount; i++) {
+      if (!objects[i])
+        continue;
+      Com<ID3D12Resource> res;
+      if (SUCCEEDED(objects[i]->QueryInterface(__uuidof(ID3D12Resource), (void **)&res))) {
+        static_cast<MTLD3D12Resource *>(res.ptr())->SetResidencyState(false);
+        continue;
+      }
+      Com<ID3D12Heap> heap;
+      if (SUCCEEDED(objects[i]->QueryInterface(__uuidof(ID3D12Heap), (void **)&heap)))
+        static_cast<MTLD3D12Heap *>(heap.ptr())->SetResidencyState(false);
+    }
     return S_OK;
   };
 
@@ -2401,7 +2432,7 @@ public:
       D3D12_RESIDENCY_FLAGS Flags, UINT NumObjects, ID3D12Pageable *const *ppObjects, ID3D12Fence *pFence,
       UINT64 FenceValue
   ) {
-    // every object is resident while it exists
+    MakeResident(NumObjects, ppObjects);
     return pFence ? pFence->Signal(FenceValue) : FAIL(E_INVALIDARG);
   }
 

@@ -80,8 +80,12 @@ public:
   MTLDXGIAdapter(WMT::Device device, IDXGIFactory *factory, Config &config)
       : device_(device), factory_(factory), options_(config) {
     auto identity = IdentityOf(device);
-    // what Metal recommends the device's working set be, or less where the configuration says
-    memory_ = options_.maxDeviceMemory ? std::min(identity.memory, options_.maxDeviceMemory) : identity.memory;
+    // On <= 16 GiB unified-memory Macs (working set <= 13 GiB), cap default reported VRAM at 50%
+    // (~6 GiB on 16 GiB) unless dxgi.maxDeviceMemory is explicitly configured, so games size their
+    // texture pools realistically instead of treating the Mac like a 12 GiB discrete desktop GPU.
+    const uint64_t default_memory =
+        identity.memory <= (uint64_t(13) << 30) ? (identity.memory / 2) : identity.memory;
+    memory_ = options_.maxDeviceMemory ? std::min(identity.memory, options_.maxDeviceMemory) : default_memory;
 
     if (!options_.customDeviceDesc.empty()) {
       str::transcodeString(

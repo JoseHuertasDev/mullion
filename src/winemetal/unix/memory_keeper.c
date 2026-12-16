@@ -153,6 +153,15 @@ keep_mac_held_now(void) {
   return (uint64_t)host.wire_count * vm_kernel_page_size;
 }
 
+static int
+keep_memory_pressure(void) {
+  int level = 1;
+  size_t size = sizeof(level);
+  if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, 0, 0) != 0)
+    return 1;
+  return level;
+}
+
 static uint64_t
 keep_ceiling(void) {
   uint64_t ram = 0, reserve = atomic_load(&keep_reserve);
@@ -160,7 +169,7 @@ keep_ceiling(void) {
   if (sysctlbyname("hw.memsize", &ram, &size, 0, 0) != 0 || !ram)
     return 0;
   if (!reserve)
-    reserve = ram / 4;
+    reserve = ram <= (16ull << 30) ? (ram / 8 * 3) : (ram / 4);
   return reserve < ram ? ram - reserve : 0;
 }
 
@@ -176,26 +185,42 @@ keep_pass(void) {
   const unsigned page_shift = vm_page_shift;
   uint64_t limit = atomic_load(&keep_limit), was_held = atomic_load(&keep_held);
   uint64_t ceiling = keep_ceiling(), mac_held = keep_mac_held_now();
+  int pressure = keep_memory_pressure();
   atomic_store(&keep_mac_held, mac_held);
   atomic_store(&keep_mac_ceiling, ceiling);
 
-  // Over the limit, or the Mac over its ceiling (graphics memory grew): the oldest holdings go first.
-  uint64_t over = 0, behind = 0;
+  // Under critical macOS memory pressure, immediately release all pinned memory so macOS/WindowServer cannot stall.
+  uint64_t behind = 0;
+  if (pressure >= 4) {
+    keep_let_go_oldest(UINT64_MAX, 0, &behind);
+    atomic_store(&keep_held, 0);
+    return 0;
+  }
+
+  // Over the limit, under warning pressure, or the Mac over its ceiling (graphics memory grew): shed holdings immediately.
+  uint64_t over = 0;
   if (mac_held > ceiling + KEEP_SLACK_BYTES)
     over = mac_held - ceiling;
   if (was_held > limit && was_held - limit > over)
     over = was_held - limit;
-  if (over)
-    keep_let_go_oldest(over < KEEP_LET_GO_BYTES ? over : KEEP_LET_GO_BYTES, 0, &behind);
+  if (pressure >= 2 && was_held / 2 > over)
+    over = was_held / 2;
+  if (over) {
+    uint64_t released = keep_let_go_oldest(over, 0, &behind);
+    if (pressure >= 2) {
+      atomic_store(&keep_held, was_held > released ? was_held - released : 0);
+      return 0;
+    }
+  }
 
   uint64_t room = 0;
-  if (!over && was_held < limit && mac_held < ceiling) {
+  if (!over && pressure < 2 && was_held < limit && mac_held < ceiling) {
     room = limit - was_held;
     if (room > ceiling - mac_held)
       room = ceiling - mac_held;
   }
   uint64_t fill_left = room < KEEP_FILL_BYTES ? room : KEEP_FILL_BYTES;
-  uint64_t came_back_left = over ? 0 : KEEP_CAME_BACK_BYTES;
+  uint64_t came_back_left = (over || pressure >= 2) ? 0 : KEEP_CAME_BACK_BYTES;
   int filled = 0, stop = 0;
 
   uint64_t held = 0, looked_at = 0, regions = 0;
@@ -382,6 +407,11 @@ keep_main(void *unused) {
     // spaced by how long they take: back to back only while there is room to fill; a few seconds after the game
     // had to bring memory back (to hold what came back while it is still in RAM); otherwise now and then, to
     // note what has been compressed.
+    if (keep_memory_pressure() >= 2 && atomic_load(&keep_held) > 0) {
+      filling = keep_pass();
+      last_end = keep_now_us();
+      continue;
+    }
     uint64_t now_bytes = keep_decompressed_bytes();
     if (now_bytes - decompressed >= KEEP_BURST_BYTES)
       burst = 1;

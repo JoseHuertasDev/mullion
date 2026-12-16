@@ -281,6 +281,9 @@ public:
   CreateSharedHandle(const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle) {
     return E_NOTIMPL;
   }
+
+  virtual void
+  SetResidencyState(bool resident) {}
 };
 
 // GetResourceTiling of a resource that is not reserved, which has no tiles: no tiles, a zero packed mip description
@@ -368,6 +371,9 @@ public:
   // a heap of textures alone that the CPU never reaches is private, as its textures then are (Metal places only
   // resources of the heap's storage mode)
   bool private_storage = false;
+
+  virtual void
+  SetResidencyState(bool resident) {}
 };
 
 struct Reached {
@@ -806,6 +812,7 @@ public:
 
   // whether its pixel shader has a variant of coarse pixels (MTL_PIXEL_SHADER_REFLECTION's FineShading)
   bool coarse_shading = false;
+  bool ps_primitive_id = false;
 
   // an empty binding awaits the base pipeline. a null Metal handle means compilation failed.
   using Binding = std::optional<WMT::RenderPipelineState>;
@@ -1126,6 +1133,14 @@ public:
   virtual HRESULT UnregisterResidencyAndVA(BufferAllocation *allocation) = 0;
   // the address alone, and what ends with it (the buffer's acceleration structures)
   virtual void UnregisterVA(BufferAllocation *allocation) = 0;
+
+  struct ResourceStats {
+    std::atomic<int64_t> committed_textures{0}, committed_texture_bytes{0};
+    std::atomic<int64_t> committed_buffers{0}, committed_buffer_bytes{0};
+    std::atomic<int64_t> heaps{0}, heap_bytes{0};
+    std::atomic<int64_t> evicted_objects{0}, evicted_bytes{0};
+    std::atomic<uint64_t> evict_calls{0}, make_resident_calls{0};
+  } resource_stats;
 
   // committed textures made with D3D12_HEAP_FLAG_CREATE_NOT_ZEROED and released lately, with their memory still
   // resident: a texture of the same description made so next takes one instead of new memory, which the kernel wires

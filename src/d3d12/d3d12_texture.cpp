@@ -561,6 +561,9 @@ private:
     return S_OK;
   }
 
+  uint64_t residency_bytes_ = 0;
+  std::atomic<int32_t> residency_ref_{1};
+
 public:
   MTLD3D12Texture(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
 
@@ -732,6 +735,13 @@ public:
         pool_allocation_ = storage->current();
       } else
         pool_size_ = 0;
+      if (!pHeap && !pTexture && !Reserved) {
+        const uint64_t tex_bytes = device_->GetMTLDevice().heapTextureSizeAndAlign(texture_info).size;
+        residency_bytes_ += tex_bytes;
+        if (!plane)
+          device_->resource_stats.committed_textures.fetch_add(1, std::memory_order_relaxed);
+        device_->resource_stats.committed_texture_bytes.fetch_add(int64_t(tex_bytes), std::memory_order_relaxed);
+      }
       if (!pHeap && !resident)
         device_->RegisterResidency(storage->current()->texture());
       if (deferred_format_view && planes == 1 && !plane) {
@@ -1067,15 +1077,66 @@ public:
     return S_OK;
   }
 
+  void
+  SetResidencyState(bool resident) override {
+    if (!residency_bytes_ || !texture)
+      return;
+    int32_t cur = residency_ref_.load(std::memory_order_relaxed);
+    auto toggle = [&](bool make_resident) {
+      auto apply = [&](WMT::Allocation alloc) {
+        if (!alloc)
+          return;
+        if (make_resident)
+          device_->RegisterResidency(alloc);
+        else
+          device_->UnregisterResidency(alloc);
+      };
+      for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
+        if (storage->current() && !storage->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+          apply(storage->current()->texture());
+      if (texture->planes && texture->planes->current())
+        apply(texture->planes->current()->texture());
+      if (texture->cast_twin && texture->cast_twin->current())
+        apply(texture->cast_twin->current()->texture());
+    };
+    if (!resident) {
+      while (cur > 0 && !residency_ref_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {}
+      if (cur == 1) {
+        toggle(false);
+        device_->PooledMemory(int64_t(residency_bytes_));
+        device_->resource_stats.evicted_objects.fetch_add(1, std::memory_order_relaxed);
+        device_->resource_stats.evicted_bytes.fetch_add(int64_t(residency_bytes_), std::memory_order_relaxed);
+      }
+    } else {
+      while (!residency_ref_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel)) {}
+      if (cur == 0) {
+        toggle(true);
+        device_->PooledMemory(-int64_t(residency_bytes_));
+        device_->resource_stats.evicted_objects.fetch_sub(1, std::memory_order_relaxed);
+        device_->resource_stats.evicted_bytes.fetch_sub(int64_t(residency_bytes_), std::memory_order_relaxed);
+      }
+    }
+  }
+
   ~MTLD3D12Texture() {
-    const bool pool = pool_size_ && texture && !texture->chroma && texture->current() == pool_allocation_;
+    const bool was_evicted = residency_bytes_ && residency_ref_.load(std::memory_order_acquire) == 0;
+    if (residency_bytes_) {
+      device_->resource_stats.committed_textures.fetch_sub(1, std::memory_order_relaxed);
+      device_->resource_stats.committed_texture_bytes.fetch_sub(int64_t(residency_bytes_), std::memory_order_relaxed);
+      if (was_evicted) {
+        device_->PooledMemory(-int64_t(residency_bytes_));
+        device_->resource_stats.evicted_objects.fetch_sub(1, std::memory_order_relaxed);
+        device_->resource_stats.evicted_bytes.fetch_sub(int64_t(residency_bytes_), std::memory_order_relaxed);
+      }
+    }
+    const bool pool = !was_evicted && pool_size_ && texture && !texture->chroma && texture->current() == pool_allocation_;
     EndAfterWorkInFlight(device_, [device = device_, texture = std::move(texture), pool, info = pool_info_,
-                                   size = pool_size_] {
+                                   size = pool_size_, was_evicted] {
       // the textures made for it alone (MakePlanes, MakeTwins), a twin of which may be missing where making it failed
       if (texture) {
-        if (texture->planes)
+        if (!was_evicted && texture->planes)
           device->UnregisterResidency(texture->planes->current()->texture());
-        if (texture->cast_twin)
+        if (!was_evicted && texture->cast_twin)
           device->UnregisterResidency(texture->cast_twin->current()->texture());
         for (auto *side : {&texture->blocks, &texture->twins})
           for (auto &twin : *side)
@@ -1084,9 +1145,10 @@ public:
       }
       if (pool && device->PoolTexture(info, Rc<TextureAllocation>(texture->current()), size))
         return;
-      for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
-        if (storage->current() && !storage->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
-          device->UnregisterResidency(storage->current()->texture());
+      if (!was_evicted)
+        for (auto storage = texture.ptr(); storage; storage = storage->chroma.ptr())
+          if (storage->current() && !storage->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+            device->UnregisterResidency(storage->current()->texture());
     });
   }
 

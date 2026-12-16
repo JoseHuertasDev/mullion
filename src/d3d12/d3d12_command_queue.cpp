@@ -41,7 +41,9 @@
 #include <limits>
 #include <span>
 #include <type_traits>
+#include <unordered_map>
 #include <sstream>
+#include "mullion_memory.hpp"
 #include "d3d10_1.h"
 #include "d3d11_4.h"
 #include "mullion_qos.hpp"
@@ -837,7 +839,27 @@ private:
     bool signals = false, settles = false;
     diag::DebugGroups groups{};
     std::array<uint32_t, WMTMetal4AccelerationStructure + 1> physical{};
+    struct StatPass {
+      uint32_t first, last;
+      std::string label;
+    };
+    uint32_t stat_samples = 0;
+    std::vector<StatPass> stat_passes{};
   };
+
+  static bool
+  GpuStatsEnabled() {
+    static const bool enabled = env::getEnvVar("MULLION_GPU_STATS") == "1";
+    return enabled;
+  }
+  struct GpuStatsWindow {
+    std::chrono::steady_clock::time_point window_start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point next_sample = std::chrono::steady_clock::now();
+    uint64_t presents = 0, cmdbufs = 0, sampled_cmdbufs = 0;
+    uint64_t enc_render = 0, enc_compute = 0, enc_blit = 0, enc_clear = 0;
+    double gpu_ms_total = 0.0;
+    std::unordered_map<std::string, std::pair<uint32_t, double>> passes;
+  } gpu_stats_;
 
   struct ProfileBuffer {
     uint32_t samples = 0;
@@ -952,9 +974,9 @@ private:
       // Metal 3: the slot's event likewise, unless what is read now needs Metal to have completed the buffer: the
       // profile's GPU times, its counter samples (resolveCounterRange), or a dumped frame's status
       if constexpr (Metal4)
-        profile_ || inflight.settles ? inflight.cmdbuf.waitUntilCompleted() : inflight.cmdbuf.waitForGPU();
+        profile_ || GpuStatsEnabled() || inflight.settles ? inflight.cmdbuf.waitUntilCompleted() : inflight.cmdbuf.waitForGPU();
       else if (inflight.cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
-        if (profile_ || !inflight.signals || inflight.samples || inflight.settles)
+        if (profile_ || GpuStatsEnabled() || !inflight.signals || inflight.samples || inflight.settles)
           inflight.cmdbuf.waitUntilCompleted();
         else
           inflight.cmdbuf.waitUntilSignaled(slot_events_[internal_seq % kCommandQueueSize], internal_seq);
@@ -993,13 +1015,85 @@ private:
         device_->LoseDevice();
       }
 
-      std::vector<uint64_t> clock(profile_ && profile_->buffers[internal_seq % kCommandQueueSize].samples
+      const bool has_stat_samples = !inflight.stat_passes.empty() && inflight.stat_samples > 0;
+      std::vector<uint64_t> clock((profile_ && profile_->buffers[internal_seq % kCommandQueueSize].samples) || has_stat_samples
                                       ? device_->timestamp_samples.limit
                                       : inflight.sampled.size(),
-                                  profile_ ? ~uint64_t(0) : 0);
+                                  (profile_ || has_stat_samples) ? ~uint64_t(0) : 0);
       if (inflight.samples) {
         inflight.samples.resolveCounterRange(0, clock.size(), clock.data(), clock.size() * sizeof(uint64_t));
         device_->timestamp_samples.Return(std::move(inflight.samples));
+      }
+      if (GpuStatsEnabled() && !profile_) {
+        gpu_stats_.cmdbufs++;
+        if (inflight.presents)
+          gpu_stats_.presents++;
+        gpu_stats_.enc_render += inflight.encoders[size_t(EncoderType::Render)];
+        gpu_stats_.enc_compute += inflight.encoders[size_t(EncoderType::Compute)] +
+                                  inflight.encoders[size_t(EncoderType::ComputeParts)];
+        gpu_stats_.enc_blit += inflight.encoders[size_t(EncoderType::Blit)];
+        gpu_stats_.enc_clear += inflight.encoders[size_t(EncoderType::Clear)];
+        double gs = inflight.cmdbuf.gpuStartTime(), ge = inflight.cmdbuf.gpuEndTime();
+        if (ge > gs && gs > 0.0)
+          gpu_stats_.gpu_ms_total += (ge - gs) / 1e6;
+        if (has_stat_samples) {
+          gpu_stats_.sampled_cmdbufs++;
+          for (const auto &sp : inflight.stat_passes) {
+            if (sp.first < clock.size() && sp.last < clock.size() &&
+                clock[sp.first] != ~uint64_t(0) && clock[sp.last] != ~uint64_t(0) &&
+                clock[sp.last] >= clock[sp.first]) {
+              double ms = double(Rescale(clock[sp.last] - clock[sp.first], kGPUTimestampFrequency, timestamp_frequency_)) / 1e6;
+              auto &agg = gpu_stats_.passes[sp.label];
+              agg.first++;
+              agg.second += ms;
+            }
+          }
+        }
+        auto now = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(now - gpu_stats_.window_start).count();
+        if (elapsed >= 5.0) {
+          double fps = gpu_stats_.presents / elapsed;
+          double ms_per_frame = gpu_stats_.presents ? gpu_stats_.gpu_ms_total / gpu_stats_.presents : 0.0;
+          auto &rs = device_->resource_stats;
+          uint64_t alloc_mb = device_->GetMTLDevice().currentAllocatedSize() >> 20;
+          uint64_t budget_mb = memory::Budget(device_->GetMTLDevice()) >> 20;
+          WARN(str::format(
+              "[GPU_STATS ", std::fixed, std::setprecision(1), elapsed, "s] fps=", fps,
+              " presents=", gpu_stats_.presents, " cmdbufs=", gpu_stats_.cmdbufs,
+              " gpu_ms/frame=", ms_per_frame,
+              " enc(R/C/B/Clr)=", gpu_stats_.enc_render, "/", gpu_stats_.enc_compute, "/",
+              gpu_stats_.enc_blit, "/", gpu_stats_.enc_clear
+          ));
+          WARN(str::format(
+              "[MEM_STATS] alloc=", alloc_mb, "MB budget=", budget_mb, "MB",
+              " tex=", rs.committed_textures.load(), "(", (rs.committed_texture_bytes.load() >> 20), "MB)",
+              " buf=", rs.committed_buffers.load(), "(", (rs.committed_buffer_bytes.load() >> 20), "MB)",
+              " heap=", rs.heaps.load(), "(", (rs.heap_bytes.load() >> 20), "MB)",
+              " evicted=", rs.evicted_objects.load(), "(", (rs.evicted_bytes.load() >> 20), "MB)",
+              " evict_calls=", rs.evict_calls.load(), " make_res=", rs.make_resident_calls.load()
+          ));
+          if (!gpu_stats_.passes.empty()) {
+            std::vector<std::pair<std::string, std::pair<uint32_t, double>>> ranked(
+                gpu_stats_.passes.begin(), gpu_stats_.passes.end());
+            std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) {
+              return a.second.second > b.second.second;
+            });
+            size_t top_n = std::min<size_t>(ranked.size(), 10);
+            std::string summary = str::format("[TOP_PASSES sampled_cb=", gpu_stats_.sampled_cmdbufs, "]");
+            for (size_t i = 0; i < top_n; i++) {
+              double avg = ranked[i].second.second / std::max(ranked[i].second.first, 1u);
+              summary += str::format("\n  ", i + 1, ". ", ranked[i].first, ": total=",
+                                     std::fixed, std::setprecision(2), ranked[i].second.second,
+                                     "ms avg=", avg, "ms (n=", ranked[i].second.first, ")");
+            }
+            WARN(summary);
+          }
+          gpu_stats_.window_start = now;
+          gpu_stats_.presents = gpu_stats_.cmdbufs = gpu_stats_.sampled_cmdbufs = 0;
+          gpu_stats_.enc_render = gpu_stats_.enc_compute = gpu_stats_.enc_blit = gpu_stats_.enc_clear = 0;
+          gpu_stats_.gpu_ms_total = 0.0;
+          gpu_stats_.passes.clear();
+        }
       }
       if (profile_) {
         auto &buffer = profile_->buffers[internal_seq % kCommandQueueSize];
@@ -1615,6 +1709,14 @@ public:
     static const bool isolate = !env::getEnvVar("MULLION_D3D12_ISOLATE").empty();
     MetalCommandBuffer cmdbuf = scope.inflight->cmdbuf;
     uint64_t queries = 0;
+    bool stat_sample_this_commit = false;
+    if (GpuStatsEnabled() && !profile_) {
+      auto now = std::chrono::steady_clock::now();
+      if (now >= gpu_stats_.next_sample) {
+        stat_sample_this_commit = true;
+        gpu_stats_.next_sample = now + std::chrono::milliseconds(250);
+      }
+    }
     if (profile_)
       for (auto list : recorded)
         for (auto pass = list; pass; pass = pass->next)
@@ -1729,6 +1831,50 @@ public:
         std::string event;
         if (diag::events && !open.encoder.handle)
           scope.inflight->groups.Enter(cmdbuf, event = queue_events_ + (current->event_path ? current->event_path : ""));
+        if (stat_sample_this_commit && !profile_ &&
+            (current->type == EncoderType::Clear || current->type == EncoderType::Render ||
+             current->type == EncoderType::Blit || current->type == EncoderType::Compute ||
+             current->type == EncoderType::ComputeParts || current->type == EncoderType::Resolve)) {
+          if (!scope.inflight->samples && scope.inflight->stat_passes.empty())
+            scope.inflight->samples = pool.Take(device_->GetMTLDevice(), false, Metal4);
+          auto count = current->type == EncoderType::Render ? WMTRenderTimestampSamples : WMTTimestampSamplesPerStage;
+          if (scope.inflight->samples && !open.encoder.handle &&
+              count <= pool.limit - scope.inflight->stat_samples -
+                           std::min<uint64_t>(scope.inflight->sampled.size() + queries, pool.limit)) {
+            scope.inflight->stat_samples += count;
+            uint32_t first = pool.limit - scope.inflight->stat_samples;
+            uint32_t last = first + count - 1;
+            attachment = {scope.inflight->samples, first, last};
+            std::string label;
+            if (current->type == EncoderType::Render) {
+              auto *rd = static_cast<const RenderEncoderData *>(current);
+              unsigned rts = 0;
+              for (const auto &c : rd->colors)
+                if (c.attachment)
+                  rts++;
+              label = str::format("Render ", rd->render_target_width, "x", rd->render_target_height,
+                                  " rt=", rts, rd->depth.attachment ? "+D" : "",
+                                  rd->use_mesh ? " [MESH" : "");
+              if (rd->use_mesh) {
+                label += str::format(" d=", rd->stat_mesh_draws, " ind=", rd->stat_mesh_indirect,
+                                     " grp=", rd->stat_mesh_groups, " w=", rd->stat_mesh_warps,
+                                     " maxV=", rd->stat_mesh_max_verts, " maxI=", rd->stat_mesh_max_inst,
+                                     " k=", unsigned(rd->stat_mesh_kinds), "]");
+              }
+            } else if (current->type == EncoderType::Compute || current->type == EncoderType::ComputeParts) {
+              label = "Compute";
+            } else if (current->type == EncoderType::Blit) {
+              label = "Blit";
+            } else if (current->type == EncoderType::Clear) {
+              label = "Clear";
+            } else {
+              label = "Resolve";
+            }
+            if (current->event_path && current->event_path[0])
+              label += str::format(" [", current->event_path, "]");
+            scope.inflight->stat_passes.push_back({first, last, std::move(label)});
+          }
+        }
         if (profile_ &&
             (current->type == EncoderType::Clear || current->type == EncoderType::Render ||
              current->type == EncoderType::Blit || current->type == EncoderType::Compute ||
@@ -1999,7 +2145,7 @@ public:
     std::vector<char> kept;
     std::vector<char> pass_ordered;
     std::vector<EncoderData *> chain;
-    bool parallel = EncodeThreads() > 1 && !profile_ && !record_totals_ && !isolate &&
+    bool parallel = EncodeThreads() > 1 && !profile_ && !stat_sample_this_commit && !record_totals_ && !isolate &&
                     !diag::trace_encoders;
     // a run's passes with timestamps: each part samples into one buffer of samples, and the first part into the scope's
     const auto samples = device_->timestamp_samples.Limit();
@@ -2246,12 +2392,16 @@ public:
         wait_for(sync.pixels[i], WMTRenderStageFragment);
       if (waited)
         encoder.encodeCommands(reinterpret_cast<const wmtcmd_render_nop *>(waits.data()));
+      bool uses_mesh = false;
+      befores([&](auto pass) { uses_mesh |= pass->use_mesh; });
       if (sparse_mappings) {
         inflight.sparse_mappings = sparse_mappings;
         encoder.setVertexBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
         encoder.setFragmentBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
-        encoder.setObjectBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
-        encoder.setMeshBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
+        if (uses_mesh) {
+          encoder.setObjectBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
+          encoder.setMeshBuffer(sparse_mappings, 0, kSparseBufferArgumentIndex);
+        }
       }
       open.update = sync.update;
       if (keep)

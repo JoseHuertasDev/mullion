@@ -330,6 +330,14 @@ struct RenderEncoderData : EncoderData {
   uint32_t scissors = 0, viewports = 0;
   bool use_tessellation = 0;
   bool use_geometry = 0;
+  bool use_mesh = 0;
+  uint32_t stat_mesh_draws = 0;
+  uint32_t stat_mesh_indirect = 0;
+  uint32_t stat_mesh_max_verts = 0;
+  uint32_t stat_mesh_max_inst = 0;
+  uint64_t stat_mesh_warps = 0;
+  uint64_t stat_mesh_groups = 0;
+  uint8_t stat_mesh_kinds = 0; // 1=GS, 2=TS, 4=MS, 8=PT, 16=mesh_only
   TileBarrierPSOKey tile_barrier_pso_key = {};
   WMT::RenderPipelineState last_pso = {};
   bool statistics_separate_rasterization = false;
