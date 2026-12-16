@@ -122,7 +122,7 @@ public:
   HRESULT frameStatistics(DXGI_FRAME_STATISTICS *stats, double refresh_rate);
 
 private:
-  void buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable);
+  void buildRenderPipelineState(bool is_pq, bool is_hdr, bool is_ms, bool gamma_enable);
 
   WMT::Device device_;
   WMT::MetalLayer layer_;
@@ -138,6 +138,10 @@ private:
   WMTColorSpace display_colorspace_ = WMTColorSpaceSRGB;
   WMTHDRMetadata display_hdr_metadata_;
   WMTEDRValue display_edr_value_{0.0, 1.0};
+  float hdr_logged_headroom_ = 0;
+  WMT::Reference<WMT::Library> hdr_library_;
+  bool hdr_library_tried_ = false;
+  WMTColorSpace hdr_logged_colorspace_ = WMTColorSpaceInvalid;
   MullionPresentation presentation_;
   uint64_t gamma_version_ = 0;
   std::array<float, MULLION_GAMMA_CP_COUNT * 4> gamma_lut_rgba_;

@@ -1,14 +1,110 @@
 
 #include <algorithm>
+#include <cmath>
 #include "Metal.hpp"
+#include "config/config.hpp"
+#include "log/log.hpp"
 #include "mullion_format.hpp"
 #include "mullion_presenter.hpp"
 #include "mullion_diag.hpp"
 #include "util_likely.hpp"
 #include "util_math.hpp"
+#include "util_string.hpp"
 
 
 namespace mullion {
+
+// HDR present shaders (Alloy 3.0.1): BT.2408 Annex 5 highlight roll-off with 100-nit default reference white.
+static const char kHDRPresentSource[] = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct present_data {
+  float4 position [[position]];
+  float2 uv [[user(coord)]];
+};
+
+struct PresentMetadata {
+  float edr_scale;
+  float max_content_luminance;
+  float max_display_luminance;
+};
+
+constant float PQ_M1 = 0.1593017578125;
+constant float PQ_M2 = 78.84375;
+constant float PQ_C1 = 0.8359375;
+constant float PQ_C2 = 18.8515625;
+constant float PQ_C3 = 18.6875;
+
+static float3 nits_to_pq(float3 nits) {
+  float3 y = pow(max(nits, 0.0) / 10000.0, PQ_M1);
+  return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);
+}
+
+static float3 pq_to_nits(float3 pq) {
+  float3 e = pow(max(pq, 0.0), 1.0 / PQ_M2);
+  return 10000.0 * pow(max(e - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * e), 1.0 / PQ_M1);
+}
+
+static float roll_off(float nits, float Lw, float Lmax) {
+  float pq_w = nits_to_pq(float3(Lw)).x;
+  float max_lum = nits_to_pq(float3(Lmax)).x / pq_w;
+  float KS = 1.5 * max_lum - 0.5;
+  float E = nits_to_pq(float3(nits)).x / pq_w;
+  if (E < KS || KS >= 1.0)
+    return nits;
+  float T = (E - KS) / (1.0 - KS);
+  float T2 = T * T;
+  float T3 = T2 * T;
+  E = (2.0 * T3 - 3.0 * T2 + 1.0) * KS + (T3 - 2.0 * T2 + T) * (1.0 - KS) + (-2.0 * T3 + 3.0 * T2) * max_lum;
+  return pq_to_nits(float3(E * pq_w)).x;
+}
+
+static float3 tone_map(float3 nits, PresentMetadata meta) {
+  float3 mapped = min(nits, float3(meta.max_content_luminance));
+  float brightest = max(mapped.x, max(mapped.y, mapped.z));
+  if (brightest > 1.0 && meta.max_display_luminance < meta.max_content_luminance)
+    mapped *= roll_off(brightest, meta.max_content_luminance, meta.max_display_luminance) / brightest;
+  return mapped * meta.edr_scale;
+}
+
+constexpr sampler s(coord::normalized);
+
+[[vertex]] present_data vs_hdr_present(ushort id [[vertex_id]]) {
+  present_data output;
+  float2 uv = float2((id << 1) & 2, id & 2);
+  output.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+  output.uv = uv;
+  return output;
+}
+
+[[fragment]] float4 fs_hdr_pq(present_data input [[stage_in]], texture2d<float, access::sample> source [[texture(0)]],
+                              constant PresentMetadata &meta [[buffer(0)]]) {
+  float4 color = source.read(uint2(input.position.xy));
+  return float4(nits_to_pq(tone_map(pq_to_nits(color.xyz), meta)), color.w);
+}
+
+[[fragment]] float4 fs_hdr_pq_scaled(present_data input [[stage_in]],
+                                     texture2d<float, access::sample> source [[texture(0)]],
+                                     constant PresentMetadata &meta [[buffer(0)]]) {
+  float4 color = source.sample(s, input.uv);
+  return float4(nits_to_pq(tone_map(pq_to_nits(color.xyz), meta)), color.w);
+}
+
+[[fragment]] float4 fs_hdr_scrgb(present_data input [[stage_in]],
+                                 texture2d<float, access::sample> source [[texture(0)]],
+                                 constant PresentMetadata &meta [[buffer(0)]]) {
+  float4 color = source.read(uint2(input.position.xy));
+  return float4(tone_map(color.xyz * 80.0, meta) / 80.0, color.w);
+}
+
+[[fragment]] float4 fs_hdr_scrgb_scaled(present_data input [[stage_in]],
+                                        texture2d<float, access::sample> source [[texture(0)]],
+                                        constant PresentMetadata &meta [[buffer(0)]]) {
+  float4 color = source.sample(s, input.uv);
+  return float4(tone_map(color.xyz * 80.0, meta) / 80.0, color.w);
+}
+)MSL";
 
 Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandLibrary &lib, float scale_factor, uint8_t sample_count, HWND window) :
     device_(device),
@@ -146,7 +242,7 @@ Presenter::synchronizeLayerProperties() {
                                                    : nullptr;
   if (unlikely(!pso_valid.test_and_set()))
     buildRenderPipelineState(
-        final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1,
+        final_colorspace == WMTColorSpaceHDR_PQ, is_hdr, sample_count_ > 1,
         gamma_version_ != 0
     );
 
@@ -158,19 +254,38 @@ Presenter::synchronizeLayerProperties() {
   metadata.max_display_luminance = display_edr_value_.maximum_potential_edr_color_component_value * 100;
 
   if (is_hdr) {
-    metadata.edr_scale = display_edr_value_.maximum_edr_color_component_value /
-                display_edr_value_.maximum_potential_edr_color_component_value;
+    // 100 nits of content map to the display's normal white (matches macOS HDR10 & D3DMetal; configurable via dxgi.hdrReferenceWhite).
+    static const float reference_white =
+        std::clamp(Config::getInstance().getOption<float>("dxgi.hdrReferenceWhite", 100.0f), 80.0f, 1000.0f);
+    float headroom = std::max(1.0f, (float)display_edr_value_.maximum_edr_color_component_value);
+    float layer_white = final_colorspace == WMTColorSpaceHDR_PQ ? 100.0f : 80.0f;
+    metadata.edr_scale = layer_white / reference_white;
+    metadata.max_display_luminance = headroom * reference_white;
 
+    float max_content = std::max(2000.0f, (float)display_edr_value_.maximum_potential_edr_color_component_value * 100);
     if (hdr_metadata) {
-      metadata.max_content_luminance = std::max<uint32_t>(
-          {(uint32_t)metadata.max_display_luminance, hdr_metadata->max_content_light_level,
-           hdr_metadata->max_mastering_luminance, hdr_metadata->max_frame_average_light_level}
-      );
+      float mastering = hdr_metadata->max_mastering_luminance > 10000 ? hdr_metadata->max_mastering_luminance / 10000.0f
+                                                                      : (float)hdr_metadata->max_mastering_luminance;
+      float described = std::max(mastering, (float)hdr_metadata->max_content_light_level);
+      if (described >= 100.0f)
+        max_content = described;
     }
-  }
+    metadata.max_content_luminance = std::clamp(max_content, metadata.max_display_luminance, 10000.0f);
 
-  if (final_colorspace == WMTColorSpaceHDR_scRGB)
-    metadata.edr_scale *= 0.8;
+    if (std::abs(headroom - hdr_logged_headroom_) > 0.2f * hdr_logged_headroom_ || final_colorspace != hdr_logged_colorspace_) {
+      hdr_logged_headroom_ = headroom;
+      hdr_logged_colorspace_ = final_colorspace;
+      Logger::info(str::format(
+          "HDR output (", final_colorspace == WMTColorSpaceHDR_PQ ? "HDR10" : "scRGB", "): ", reference_white,
+          " nits normal white, headroom ", display_edr_value_.maximum_edr_color_component_value, "x/",
+          display_edr_value_.maximum_potential_edr_color_component_value, "x, roll-off ",
+          metadata.max_content_luminance, " -> ", metadata.max_display_luminance, " nits"
+      ));
+    }
+  } else if (hdr_logged_colorspace_ != final_colorspace) {
+    hdr_logged_colorspace_ = final_colorspace;
+    hdr_logged_headroom_ = 0;
+  }
 
   return {metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_};
 }
@@ -336,8 +451,38 @@ Presenter::frameStatistics(DXGI_FRAME_STATISTICS *stats, double refresh_rate) {
 }
 
 void
-Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable) {
+Presenter::buildRenderPipelineState(bool is_pq, bool is_hdr, bool is_ms, bool gamma_enable) {
   auto pool = WMT::MakeAutoreleasePool();
+
+  if (is_hdr && !is_ms && !gamma_enable && layer_ && !Is_sRGBVariant(ConvertSwapChainFormat(source_format_))) {
+    if (!hdr_library_tried_) {
+      hdr_library_tried_ = true;
+      WMT::Reference<WMT::Error> error;
+      hdr_library_ = device_.newLibraryWithSource(kHDRPresentSource, error);
+      if (!hdr_library_)
+        Logger::err(str::format(
+            "HDR output: present shaders failed to compile: ", error ? error.description().getUTF8String() : "?"
+        ));
+    }
+    if (hdr_library_) {
+      WMT::Reference<WMT::Error> error;
+      WMTRenderPipelineInfo present_pipeline;
+      WMT::InitializeRenderPipelineInfo(present_pipeline);
+      present_pipeline.colors[0].pixel_format = layer_props_.pixel_format;
+      present_pipeline.vertex_function = hdr_library_.newFunction("vs_hdr_present");
+      present_pipeline.fragment_function = hdr_library_.newFunction(is_pq ? "fs_hdr_pq" : "fs_hdr_scrgb");
+      auto blit = device_.newRenderPipelineState(present_pipeline, error);
+      present_pipeline.fragment_function = hdr_library_.newFunction(is_pq ? "fs_hdr_pq_scaled" : "fs_hdr_scrgb_scaled");
+      auto scale = device_.newRenderPipelineState(present_pipeline, error);
+      if (blit && scale) {
+        present_blit_ = std::move(blit);
+        present_scale_ = std::move(scale);
+        return;
+      }
+      Logger::err("HDR output: present pipelines failed to build");
+    }
+  }
+  const bool with_hdr_metadata = false;
 
   auto library = lib_.getLibrary();
 
