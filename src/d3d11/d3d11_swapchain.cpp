@@ -184,14 +184,19 @@ public:
       // the display's (or the window's) resolution; the factor where the layer has no size yet
       UINT width = backbuffer_desc.Width * scale_factor, height = backbuffer_desc.Height * scale_factor;
       presenter->upscaleOutputSize(desc.Width, desc.Height, width, height);
-      Com<D3D11ResourceCommon> upscaled;
-      Rc<SpatialScaler> scaler;
-      if (HRESULT hr = MakeUpscaler(backbuffer_desc, backbuffers[0]->texture()->pixelFormat(), width, height, upscaled,
-                                    scaler);
-          FAILED(hr))
-        return hr;
-      upscaled_backbuffer_ = std::move(upscaled);
-      metalfx_scaler = std::move(scaler);
+      if (width > desc.Width || height > desc.Height) {
+        Com<D3D11ResourceCommon> upscaled;
+        Rc<SpatialScaler> scaler;
+        if (HRESULT hr = MakeUpscaler(backbuffer_desc, backbuffers[0]->texture()->pixelFormat(), width, height, upscaled,
+                                      scaler);
+            FAILED(hr))
+          return hr;
+        upscaled_backbuffer_ = std::move(upscaled);
+        metalfx_scaler = std::move(scaler);
+      } else {
+        upscaled_backbuffer_ = nullptr;
+        metalfx_scaler = nullptr;
+      }
     }
 
     desc_ = desc;
@@ -235,11 +240,21 @@ public:
   // at. frames already queued keep the scaler and texture they were given
   void
   FollowLayerSize() {
-    if (!metalfx_scaler || !upscaled_backbuffer_ || backbuffers_.empty())
+    if (!metalfx_ || backbuffers_.empty())
       return;
-    UINT width = upscaled_backbuffer_->texture()->width(), height = upscaled_backbuffer_->texture()->height();
-    if (!presenter->upscaleOutputSize(desc_.Width, desc_.Height, width, height) ||
-        (width == upscaled_backbuffer_->texture()->width() && height == upscaled_backbuffer_->texture()->height()))
+    UINT width = 0, height = 0;
+    if (!presenter->upscaleOutputSize(desc_.Width, desc_.Height, width, height))
+      return;
+    if (width == desc_.Width && height == desc_.Height) {
+      if (metalfx_scaler || upscaled_backbuffer_) {
+        metalfx_scaler = nullptr;
+        upscaled_backbuffer_ = nullptr;
+        ApplyLayerProps();
+      }
+      return;
+    }
+    if (upscaled_backbuffer_ && width == upscaled_backbuffer_->texture()->width() &&
+        height == upscaled_backbuffer_->texture()->height())
       return;
     Com<D3D11ResourceCommon> upscaled;
     Rc<SpatialScaler> scaler;
@@ -259,7 +274,7 @@ public:
                               ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                               : colorspace_,
                           LayerSupportEDR());
-    double width = settings_.target_width * scale_factor, height = settings_.target_height * scale_factor;
+    double width = settings_.target_width, height = settings_.target_height;
     // the target scaled as MetalFX scales the buffer: a window the picture keeps its size in has its own size
     if (upscaled_backbuffer_) {
       width = settings_.target_width * double(upscaled_backbuffer_->texture()->width()) / desc_.Width;
