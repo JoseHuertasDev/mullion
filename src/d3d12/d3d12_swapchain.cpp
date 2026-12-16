@@ -226,7 +226,8 @@ public:
       // the display's (or the window's) resolution; the factor where the layer has no size yet
       uint32_t width = uint32_t(backbuffer_desc.Width * scale_factor), height = uint32_t(backbuffer_desc.Height * scale_factor);
       presenter->upscaleOutputSize(uint32_t(backbuffer_desc.Width), backbuffer_desc.Height, width, height);
-      MakeUpscaler(backbuffers[0]->texture->pixelFormat(), backbuffer_desc, width, height, scaler, upscaled);
+      if (width > uint32_t(backbuffer_desc.Width) || height > backbuffer_desc.Height)
+        MakeUpscaler(backbuffers[0]->texture->pixelFormat(), backbuffer_desc, width, height, scaler, upscaled);
     }
 
     desc_ = desc;
@@ -289,11 +290,20 @@ public:
   // display, and kept). the scaler follows the layer, so the frame is upscaled to what it is shown at
   void
   FollowLayerSize() {
-    if (!metalfx_scaler_ || backbuffers_.empty())
+    if (!metalfx_ || backbuffers_.empty())
       return;
-    uint32_t width = upscaled_.width(), height = upscaled_.height();
-    if (!presenter->upscaleOutputSize(uint32_t(backbuffer_desc_.Width), backbuffer_desc_.Height, width, height) ||
-        (width == upscaled_.width() && height == upscaled_.height()))
+    uint32_t width = 0, height = 0;
+    if (!presenter->upscaleOutputSize(uint32_t(backbuffer_desc_.Width), backbuffer_desc_.Height, width, height))
+      return;
+    if (width == uint32_t(backbuffer_desc_.Width) && height == backbuffer_desc_.Height) {
+      if (metalfx_scaler_ || upscaled_) {
+        metalfx_scaler_ = nullptr;
+        upscaled_ = {};
+        ApplyLayerProps();
+      }
+      return;
+    }
+    if (upscaled_ && width == upscaled_.width() && height == upscaled_.height())
       return;
     Rc<SpatialScaler> scaler;
     WMT::Reference<WMT::Texture> upscaled;
@@ -314,8 +324,8 @@ public:
         LayerSupportEDR()
     );
     // the target scaled as MetalFX scales the buffer: a window the picture keeps its size in has its own size
-    double width = settings_.target_width * (upscaled_ ? double(upscaled_.width()) / desc_.Width : scale_factor),
-           height = settings_.target_height * (upscaled_ ? double(upscaled_.height()) / desc_.Height : scale_factor);
+    double width = settings_.target_width * (upscaled_ ? double(upscaled_.width()) / desc_.Width : 1.0),
+           height = settings_.target_height * (upscaled_ ? double(upscaled_.height()) / desc_.Height : 1.0);
     if (presenter->changeLayerProperties(desc_.Format, target_color_space, width, height, desc_.SampleDesc.Count))
       LayerChanged();
   };
