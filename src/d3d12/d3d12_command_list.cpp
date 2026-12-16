@@ -182,6 +182,8 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   viewports[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {{}};
   // where the pass's viewports' depth ranges and raster scale are in the GPU heap, for indirect commands to bind
   uint64_t depth_ranges_ = 0, raster_scale_ = 0;
+  obj_handle_t raster_scale_buffer_ = 0;
+  uint64_t raster_scale_offset_ = 0;
   // what raster_scale_ holds, which the parts of a mesh grid copy (DispatchMesh)
   uint32_t raster_scale_words_[SM50_RASTER_SCALE_WORDS] = {};
 
@@ -872,6 +874,10 @@ public:
 
     num_viewports = {};
     memset(viewports, 0, sizeof(viewports));
+    depth_ranges_ = 0;
+    raster_scale_ = 0;
+    raster_scale_buffer_ = 0;
+    raster_scale_offset_ = 0;
 
     num_scissors = {};
     memset(scissors, 0, sizeof(scissors));
@@ -1605,6 +1611,16 @@ public:
     // a mesh shader pipeline has an object stage (its amplification shader, if any) and a mesh stage
     bool mesh = pso_graphics_->threads_per_patch || Geometry() || pso_graphics_->mesh_shader;
     bool vertex = !mesh;
+    if (mesh) {
+      auto *rd = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+      rd->use_mesh = true;
+      if (pso_graphics_->threads_per_patch)
+        rd->stat_mesh_kinds |= 2;
+      else if (pso_graphics_->mesh_shader)
+        rd->stat_mesh_kinds |= 4;
+      else if (pso_graphics_->geometry_shader)
+        rd->stat_mesh_kinds |= pso_graphics_->mesh_reads_root_arguments ? 1 : 8;
+    }
     // the root arguments and static samplers reach the mesh stage where its function reads them
     // (mesh_reads_root_arguments): not the pass-through mesh stage of a pipeline without a geometry shader
     bool mesh_reads = mesh && pso_graphics_->mesh_reads_root_arguments;
@@ -1730,11 +1746,19 @@ public:
         cmd.viewport_count = count;
         static_cast<RenderEncoderData *>(allocator_->encoder_current)->viewports += count;
       }
-      EncodeBuffer(WMTRenderCommandSetVertexBuffer, scale_offset, SM50_BINDING_INDEX_RASTER_SCALE);
-      EncodeBuffer(WMTRenderCommandSetMeshBuffer, scale_offset, SM50_BINDING_INDEX_RASTER_SCALE);
       raster_scale_ = allocator_->gpu_heap_buffer_address_ + scale_offset;
+      raster_scale_buffer_ = obj_handle_t(allocator_->gpu_heap_buffer_);
+      raster_scale_offset_ = scale_offset;
       std::copy_n((const uint32_t *)scale, SM50_RASTER_SCALE_WORDS, raster_scale_words_);
       dirty_state_.clr(DirtyState::Viewport);
+    }
+    if (raster_scale_buffer_) {
+      if (vertex)
+        EncodeBuffer(WMTRenderCommandSetVertexBuffer, raster_scale_offset_, SM50_BINDING_INDEX_RASTER_SCALE,
+                     raster_scale_buffer_);
+      if (mesh)
+        EncodeBuffer(WMTRenderCommandSetMeshBuffer, raster_scale_offset_, SM50_BINDING_INDEX_RASTER_SCALE,
+                     raster_scale_buffer_);
     }
 
     if (dirty_state_.test(DirtyState::ScissorRect)) {
@@ -1881,6 +1905,9 @@ public:
                      : Type == WMTRenderCommandSetMeshBuffer     ? 2
                      : Type == WMTRenderCommandSetObjectBuffer   ? 3
                                                                  : 4;
+    if ((stage == 2 || stage == 3) && allocator_->encoder_current &&
+        allocator_->encoder_current->type == EncoderType::Render)
+      static_cast<RenderEncoderData *>(allocator_->encoder_current)->use_mesh = true;
     if (stage < 4 && Index < std::size(bound_.buffer[0])) {
       if (bound_.pass != allocator_->encoder_current) {
         bound_.pass = allocator_->encoder_current;
@@ -2146,9 +2173,15 @@ public:
     // not one primitive fits an object threadgroup's payload
     if (!increment)
       return;
-    uint32_t warps = (Count - 1) / increment + 1;
+    const bool pack_instances = Count == 1 && Args.InstanceCount > 1 &&
+                                topology_ == D3D_PRIMITIVE_TOPOLOGY_POINTLIST &&
+                                !pso_graphics_->stream_output && !pso_graphics_->conservative_hull &&
+                                !pso_graphics_->ps_primitive_id && !MeshOnly() &&
+                                pso_graphics_->geometry_shader && pso_graphics_->mesh_reads_root_arguments;
+    uint32_t warps = pack_instances ? (Args.InstanceCount - 1) / vertex_per_warp + 1 : (Count - 1) / increment + 1;
+    uint32_t dispatch_instances = pack_instances ? 1 : Args.InstanceCount;
     auto parts = geometry_draw_parts(
-        warps, Args.InstanceCount,
+        warps, dispatch_instances,
         get_gs_max_object_threadgroups(
             topology_, pso_graphics_->vertex_registers, pso_graphics_->mesh_instances, -1ull, device_->mesh_bytes_per_draw,
             pso_graphics_->gs_mesh_invocations
@@ -2170,15 +2203,24 @@ public:
     EncodeBuffer(stage, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
     EncodeBuffer(stage, Offset + sizeof(View), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
     auto draw = [&] {
+      auto *rd = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+      rd->stat_mesh_draws++;
+      rd->stat_mesh_max_verts = std::max(rd->stat_mesh_max_verts, Count);
+      rd->stat_mesh_max_inst = std::max(rd->stat_mesh_max_inst, Args.InstanceCount);
+      rd->stat_mesh_warps += warps;
+      rd->stat_mesh_groups += uint64_t(warps) * dispatch_instances;
+      if (mesh_only)
+        rd->stat_mesh_kinds |= 16;
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_mullion_geometry_draw>();
       cmd.type = mesh_only ? WMTRenderCommandMullionMeshDraw : WMTRenderCommandMullionGeometryDraw;
       cmd.draw_arguments_offset = Offset + sizeof(View);
       cmd.warp_count = warps;
-      cmd.instance_count = Args.InstanceCount;
+      cmd.instance_count = dispatch_instances;
       cmd.vertex_per_warp = vertex_per_warp;
       cmd.max_object_threadgroups = *parts;
       // a conservative hull's points, a thread each, or a geometry shader's invocations
       cmd.mesh_threads = pso_graphics_->conservative_hull ? SM50_CONSERVATIVE_HULL_POINTS : pso_graphics_->gs_mesh_invocations;
+      cmd.pack_instances = pack_instances ? 1 : 0;
     };
     if (!pso_graphics_->stream_output)
       return draw();
@@ -5156,6 +5198,10 @@ public:
           ),
           UINT32_MAX
       );
+    }
+    if (tessellation) {
+      auto *rd = static_cast<RenderEncoderData *>(allocator_->encoder_current);
+      rd->stat_mesh_indirect += MaxCommandCount;
     }
     if (!encode_binding)
       return;
