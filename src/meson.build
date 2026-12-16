@@ -24,3 +24,7 @@ endif
 if get_option('enable_nvngx')
 subdir('nvngx')
 endif
+
+if get_option('enable_ffxapi') and get_option('enable_d3d12') and cpu_family != 'x86'
+subdir('ffxapi')
+endif
