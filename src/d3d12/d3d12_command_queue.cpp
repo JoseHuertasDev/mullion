@@ -1852,8 +1852,11 @@ public:
               for (const auto &c : rd->colors)
                 if (c.attachment)
                   rts++;
+              const char *ov = rd->overlap == PassOverlap::Ordered     ? (rd->late ? " L" : " O")
+                               : rd->overlap == PassOverlap::Shared    ? " S"
+                                                                       : " I";
               label = str::format("Render ", rd->render_target_width, "x", rd->render_target_height,
-                                  " rt=", rts, rd->depth.attachment ? "+D" : "",
+                                  " rt=", rts, rd->depth.attachment ? "+D" : "", ov,
                                   rd->use_mesh ? " [MESH" : "");
               if (rd->use_mesh) {
                 label += str::format(" d=", rd->stat_mesh_draws, " ind=", rd->stat_mesh_indirect,
@@ -1861,8 +1864,21 @@ public:
                                      " maxV=", rd->stat_mesh_max_verts, " maxI=", rd->stat_mesh_max_inst,
                                      " k=", unsigned(rd->stat_mesh_kinds), "]");
               }
-            } else if (current->type == EncoderType::Compute || current->type == EncoderType::ComputeParts) {
-              label = "Compute";
+            } else if (current->type == EncoderType::Compute) {
+              auto *cd = static_cast<const ComputeEncoderData *>(current);
+              uint32_t disp = 0, bar = 0;
+              for (auto *c = static_cast<const wmtcmd_base *>(cd->cmd_head.next.ptr); c;
+                   c = static_cast<const wmtcmd_base *>(c->next.ptr)) {
+                if (c->type == WMTComputeCommandDispatch || c->type == WMTComputeCommandDispatchIndirect ||
+                    c->type == WMTComputeCommandDispatchThreads)
+                  disp++;
+                else if (c->type == WMTComputeCommandMemoryBarrier)
+                  bar++;
+              }
+              bool conc = DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&cd->cmd_head));
+              label = str::format("Compute d=", disp, " b=", bar, " c=", conc ? 1 : 0);
+            } else if (current->type == EncoderType::ComputeParts) {
+              label = "ComputeParts";
             } else if (current->type == EncoderType::Blit) {
               label = "Blit";
             } else if (current->type == EncoderType::Clear) {
@@ -2384,10 +2400,12 @@ public:
         if (waited++)
           waits[waited - 2].next.set(&op);
       };
+      const WMTRenderStages wait_stage =
+          current->type == EncoderType::Clear ? WMTRenderStageFragment : WMTRenderStagePreRaster;
       for (unsigned i = 0; i < sync.wait_count; i++)
-        wait_for(sync.waits[i], WMTRenderStagePreRaster);
+        wait_for(sync.waits[i], wait_stage);
       if (before_any && sync.update.handle)
-        wait_for(sync.update, WMTRenderStagePreRaster);
+        wait_for(sync.update, wait_stage);
       for (unsigned i = 0; i < sync.pixel_count; i++)
         wait_for(sync.pixels[i], WMTRenderStageFragment);
       if (waited)

@@ -1277,9 +1277,13 @@ public:
         textures[i] = nullptr;
       }
       if (clear->depth.attachment || clear->stencil.attachment) {
-        if (!is_kept(textures.back()) && !render->dsv_readonly_flags &&
-            (!clear->depth.attachment || clear->depth.attachment == render->depth.attachment) &&
-            (!clear->stencil.attachment || clear->stencil.attachment == render->stencil.attachment)) {
+        const bool depth_ok = !clear->depth.attachment ||
+                              (clear->depth.attachment == render->depth.attachment &&
+                               !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH));
+        const bool stencil_ok = !clear->stencil.attachment ||
+                                (clear->stencil.attachment == render->stencil.attachment &&
+                                 !(render->dsv_readonly_flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL));
+        if (!is_kept(textures.back()) && depth_ok && stencil_ok) {
           if (clear->depth.attachment && render->depth.load_action == WMTLoadActionLoad) {
             render->depth.load_action = WMTLoadActionClear;
             render->depth.clear_depth = clear->depth.clear_depth;
@@ -3794,10 +3798,17 @@ public:
       else
         BarrierLeaves(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV ? barrier.UAV.pResource : nullptr,
                       D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
-      if (!clears_.empty())
-        BarrierNames(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.pResource
-                     : barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV      ? barrier.UAV.pResource
-                                                                            : nullptr);
+      if (!clears_.empty()) {
+        // Transitioning into RENDER_TARGET or DEPTH_WRITE prepares a cleared view for drawing, not reading/copying.
+        constexpr auto target_write_states = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        const bool keep_clear_on_target_transition =
+            barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && !begins(barrier) &&
+            barrier.Transition.StateAfter != 0 && (barrier.Transition.StateAfter & ~target_write_states) == 0;
+        if (!keep_clear_on_target_transition)
+          BarrierNames(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? barrier.Transition.pResource
+                       : barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV      ? barrier.UAV.pResource
+                                                                              : nullptr);
+      }
       if (ordered || begins(barrier))
         continue;
       if (KeptByAliasing(barrier)) {
