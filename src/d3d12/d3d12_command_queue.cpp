@@ -56,22 +56,29 @@ namespace mullion {
 constexpr auto kCommandQueueSize = 32u;
 const std::string dump_frames = env::getEnvVar("MULLION_D3D12_DUMP_FRAMES"); // as d3d12_device.hpp declares it
 
-// a pass whose every dispatch waits for the one before (a UAV barrier between each two) runs serially, where Metal
-// orders the dispatches itself and a barrier costs nothing: a concurrent encoder's barriers take longer than that.
-// a pass with two dispatches that may overlap, or an indirect command buffer's, stays concurrent
+// a pass whose barriers equal or outnumber its unbarriered dispatch transitions runs serially, where Metal
+// orders the dispatches itself and barriers cost nothing: a concurrent encoder's barriers take longer than that.
+// a pass with more overlapping dispatches than barriers, or an indirect command buffer's, stays concurrent
 static bool
 DispatchesOverlap(const wmtcmd_base *cmd) {
   bool unordered = false; // a dispatch since the last barrier
+  bool barriered = false; // whether a barrier separated dispatches before the current one
+  uint32_t overlaps = 0, barriers = 0;
   for (; cmd; cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
     switch (cmd->type) {
     case WMTComputeCommandDispatch:
     case WMTComputeCommandDispatchIndirect:
     case WMTComputeCommandDispatchThreads:
       if (unordered)
-        return true;
+        overlaps++;
+      else if (barriered)
+        barriers++;
       unordered = true;
+      barriered = false;
       break;
     case WMTComputeCommandMemoryBarrier:
+      if (unordered)
+        barriered = true;
       unordered = false;
       break;
     case WMTComputeCommandExecuteCommandsInBuffer:
@@ -82,7 +89,7 @@ DispatchesOverlap(const wmtcmd_base *cmd) {
       break;
     }
   }
-  return false;
+  return overlaps > barriers;
 }
 
 const GUID kD3D12CommandQueueDownlevelUUID = {
@@ -842,6 +849,7 @@ private:
     struct StatPass {
       uint32_t first, last;
       std::string label;
+      std::string detail;
     };
     uint32_t stat_samples = 0;
     std::vector<StatPass> stat_passes{};
@@ -859,6 +867,8 @@ private:
     uint64_t enc_render = 0, enc_compute = 0, enc_blit = 0, enc_clear = 0;
     double gpu_ms_total = 0.0;
     std::unordered_map<std::string, std::pair<uint32_t, double>> passes;
+    std::string trace_sample;
+    uint32_t trace_passes = 0;
   } gpu_stats_;
 
   struct ProfileBuffer {
@@ -1038,6 +1048,11 @@ private:
           gpu_stats_.gpu_ms_total += (ge - gs) / 1e6;
         if (has_stat_samples) {
           gpu_stats_.sampled_cmdbufs++;
+          const bool capture_trace = inflight.stat_passes.size() > gpu_stats_.trace_passes;
+          std::string trace;
+          uint32_t valid_trace = 0;
+          if (capture_trace)
+            trace = str::format("[FRAME_TRACE passes=", inflight.stat_passes.size(), "]");
           for (const auto &sp : inflight.stat_passes) {
             if (sp.first < clock.size() && sp.last < clock.size() &&
                 clock[sp.first] != ~uint64_t(0) && clock[sp.last] != ~uint64_t(0) &&
@@ -1046,7 +1061,16 @@ private:
               auto &agg = gpu_stats_.passes[sp.label];
               agg.first++;
               agg.second += ms;
+              if (capture_trace && valid_trace < 48) {
+                trace += str::format("\n  #", valid_trace + 1, " ", sp.label, sp.detail, ": ",
+                                     std::fixed, std::setprecision(2), ms, "ms");
+                valid_trace++;
+              }
             }
+          }
+          if (capture_trace && valid_trace > 0) {
+            gpu_stats_.trace_passes = uint32_t(inflight.stat_passes.size());
+            gpu_stats_.trace_sample = std::move(trace);
           }
         }
         auto now = std::chrono::steady_clock::now();
@@ -1088,11 +1112,15 @@ private:
             }
             WARN(summary);
           }
+          if (!gpu_stats_.trace_sample.empty())
+            WARN(gpu_stats_.trace_sample);
           gpu_stats_.window_start = now;
           gpu_stats_.presents = gpu_stats_.cmdbufs = gpu_stats_.sampled_cmdbufs = 0;
           gpu_stats_.enc_render = gpu_stats_.enc_compute = gpu_stats_.enc_blit = gpu_stats_.enc_clear = 0;
           gpu_stats_.gpu_ms_total = 0.0;
           gpu_stats_.passes.clear();
+          gpu_stats_.trace_sample.clear();
+          gpu_stats_.trace_passes = 0;
         }
       }
       if (profile_) {
@@ -1846,18 +1874,35 @@ public:
             uint32_t last = first + count - 1;
             attachment = {scope.inflight->samples, first, last};
             std::string label;
+            std::string detail;
             if (current->type == EncoderType::Render) {
               auto *rd = static_cast<const RenderEncoderData *>(current);
-              unsigned rts = 0;
+              unsigned rts = 0, loads = 0, clears = 0;
               for (const auto &c : rd->colors)
-                if (c.attachment)
+                if (c.attachment) {
                   rts++;
+                  loads += c.load_action == WMTLoadActionLoad;
+                  clears += c.load_action == WMTLoadActionClear;
+                }
+              uint32_t draws = 0;
+              for (auto *c = static_cast<const wmtcmd_base *>(rd->cmd_head.next.ptr); c;
+                   c = static_cast<const wmtcmd_base *>(c->next.ptr)) {
+                if (c->type == WMTRenderCommandDraw || c->type == WMTRenderCommandDrawIndexed ||
+                    c->type == WMTRenderCommandDrawIndirect || c->type == WMTRenderCommandDrawIndexedIndirect ||
+                    c->type == WMTRenderCommandMullionGeometryDraw || c->type == WMTRenderCommandMullionMeshDraw ||
+                    c->type == WMTRenderCommandExecuteCommandsInBuffer ||
+                    c->type == WMTRenderCommandExecuteCommandsInBufferIndirect)
+                  draws++;
+              }
               const char *ov = rd->overlap == PassOverlap::Ordered     ? (rd->late ? " L" : " O")
                                : rd->overlap == PassOverlap::Shared    ? " S"
                                                                        : " I";
               label = str::format("Render ", rd->render_target_width, "x", rd->render_target_height,
                                   " rt=", rts, rd->depth.attachment ? "+D" : "", ov,
                                   rd->use_mesh ? " [MESH" : "");
+              detail = str::format(" (dr=", draws, " ld=", loads, " cl=", clears,
+                                   rd->depth.attachment ? (rd->depth.load_action == WMTLoadActionLoad ? " D:L" : rd->depth.load_action == WMTLoadActionClear ? " D:C" : " D:DC") : "",
+                                   rd->dsv_readonly_flags ? str::format(" ro=", rd->dsv_readonly_flags) : "", ")");
               if (rd->use_mesh) {
                 label += str::format(" d=", rd->stat_mesh_draws, " ind=", rd->stat_mesh_indirect,
                                      " grp=", rd->stat_mesh_groups, " w=", rd->stat_mesh_warps,
@@ -1882,13 +1927,20 @@ public:
             } else if (current->type == EncoderType::Blit) {
               label = "Blit";
             } else if (current->type == EncoderType::Clear) {
+              auto *rd = static_cast<const RenderEncoderData *>(current);
+              unsigned rts = 0;
+              for (const auto &c : rd->colors)
+                if (c.attachment)
+                  rts++;
               label = "Clear";
+              detail = str::format(" (", rd->render_target_width, "x", rd->render_target_height,
+                                   " rt=", rts, rd->depth.attachment ? "+D" : "", rd->stencil.attachment ? "+S" : "", ")");
             } else {
               label = "Resolve";
             }
             if (current->event_path && current->event_path[0])
               label += str::format(" [", current->event_path, "]");
-            scope.inflight->stat_passes.push_back({first, last, std::move(label)});
+            scope.inflight->stat_passes.push_back({first, last, std::move(label), std::move(detail)});
           }
         }
         if (profile_ &&
