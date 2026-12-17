@@ -1735,6 +1735,9 @@ WINEMETAL_API void MTLTexture_replaceRegion(
 );
 
 WINEMETAL_API void
+MTLCommandBuffer_presentDrawable(obj_handle_t cmdbuf, obj_handle_t drawable);
+
+WINEMETAL_API void
 MTLCommandBuffer_presentDrawableAfterMinimumDuration(obj_handle_t cmdbuf, obj_handle_t drawable, double after);
 
 enum WMTGPUFamily {

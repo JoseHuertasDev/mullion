@@ -1,6 +1,9 @@
 #include <stdatomic.h>
 #include <errno.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <os/lock.h>
@@ -66,6 +69,313 @@ static bool encoder_errors;
 __attribute__((constructor)) static void
 init_encoder_errors(void) {
   encoder_errors = getenv("MULLION_D3D12_GPU_ERRORS") || getenv("DXMT_D3D12_GPU_ERRORS");
+}
+
+#define BW_METRICS_RESERVOIR_CAP 4096
+#define BW_METRICS_FLUSH_INTERVAL_SEC 15.0
+
+struct bw_metrics_timeline {
+  double last_time;
+  double sum_interval_ms;
+  uint64_t valid_intervals;
+  uint64_t stutters_over_50ms;
+  uint64_t sample_count;
+  uint64_t prng_state;
+  float samples[BW_METRICS_RESERVOIR_CAP];
+};
+
+struct bw_metrics_state {
+  char out_path[PATH_MAX];
+  double last_flush_time;
+  uint64_t frames_total;
+  uint64_t width;
+  uint64_t height;
+  bool framegen;
+  bool dirty;
+  struct bw_metrics_timeline presented;
+  struct bw_metrics_timeline completed;
+  struct bw_metrics_timeline sync;
+};
+
+static os_unfair_lock bw_metrics_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic bool bw_metrics_enabled = false;
+static _Atomic uint64_t bw_metrics_pso_compiles = 0;
+static _Atomic bool bw_metrics_metal4 = false;
+static _Atomic bool bw_metrics_metalfx = false;
+static struct bw_metrics_state *bw_metrics = NULL;
+
+static double
+bw_now_sec(void) {
+  double t = CACurrentMediaTime();
+  if (t > 0.0)
+    return t;
+  static mach_timebase_info_data_t tb;
+  if (tb.denom == 0)
+    mach_timebase_info(&tb);
+  return (double)mach_absolute_time() * (double)tb.numer / ((double)tb.denom * 1e9);
+}
+
+static inline uint64_t
+bw_xorshift64(uint64_t *state) {
+  uint64_t x = *state;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  *state = x;
+  return x;
+}
+
+static void
+bw_timeline_push(struct bw_metrics_timeline *tl, double t_sec) {
+  if (t_sec <= 0.0)
+    return;
+  if (tl->last_time > 0.0) {
+    if (t_sec <= tl->last_time)
+      return;
+    double interval_ms = (t_sec - tl->last_time) * 1000.0;
+    tl->last_time = t_sec;
+    if (interval_ms <= 0.0 || interval_ms >= 1000.0)
+      return;
+    tl->valid_intervals++;
+    tl->sum_interval_ms += interval_ms;
+    if (interval_ms > 50.0)
+      tl->stutters_over_50ms++;
+    if (tl->sample_count < BW_METRICS_RESERVOIR_CAP) {
+      tl->samples[tl->sample_count++] = (float)interval_ms;
+    } else {
+      uint64_t j = bw_xorshift64(&tl->prng_state) % tl->valid_intervals;
+      if (j < BW_METRICS_RESERVOIR_CAP)
+        tl->samples[j] = (float)interval_ms;
+    }
+  } else {
+    tl->last_time = t_sec;
+  }
+}
+
+static int
+bw_cmp_float(const void *a, const void *b) {
+  float fa = *(const float *)a;
+  float fb = *(const float *)b;
+  return (fa > fb) - (fa < fb);
+}
+
+static void
+bw_metrics_flush_locked(double now_sec) {
+  if (!bw_metrics || bw_metrics->frames_total == 0)
+    return;
+
+  const struct bw_metrics_timeline *tl = &bw_metrics->sync;
+  if (bw_metrics->presented.valid_intervals > 0 &&
+      bw_metrics->presented.valid_intervals * 4 >= bw_metrics->sync.valid_intervals * 3) {
+    tl = &bw_metrics->presented;
+  } else if (bw_metrics->completed.valid_intervals > 0 &&
+             bw_metrics->completed.valid_intervals * 4 >= bw_metrics->sync.valid_intervals * 3) {
+    tl = &bw_metrics->completed;
+  }
+
+  double fps_avg = 0.0;
+  double ft_p95 = 0.0;
+  double fps_p1 = 0.0;
+  if (tl->valid_intervals > 0 && tl->sum_interval_ms > 0.0)
+    fps_avg = 1000.0 * (double)tl->valid_intervals / tl->sum_interval_ms;
+
+  if (tl->sample_count > 0) {
+    size_t n = (size_t)tl->sample_count;
+    float sorted[BW_METRICS_RESERVOIR_CAP];
+    memcpy(sorted, tl->samples, n * sizeof(float));
+    qsort(sorted, n, sizeof(float), bw_cmp_float);
+    size_t idx_p95 = (n * 95 + 99) / 100;
+    if (idx_p95 > 0)
+      idx_p95--;
+    if (idx_p95 >= n)
+      idx_p95 = n - 1;
+    size_t idx_p99 = (n * 99 + 99) / 100;
+    if (idx_p99 > 0)
+      idx_p99--;
+    if (idx_p99 >= n)
+      idx_p99 = n - 1;
+    ft_p95 = (double)sorted[idx_p95];
+    double ft_p99 = (double)sorted[idx_p99];
+    if (ft_p99 > 0.0)
+      fps_p1 = 1000.0 / ft_p99;
+  }
+
+  if (!isfinite(fps_avg))
+    fps_avg = 0.0;
+  if (!isfinite(fps_p1))
+    fps_p1 = 0.0;
+  if (!isfinite(ft_p95))
+    ft_p95 = 0.0;
+
+  uint64_t pso = atomic_load_explicit(&bw_metrics_pso_compiles, memory_order_relaxed);
+  bool is_m4 = atomic_load_explicit(&bw_metrics_metal4, memory_order_relaxed);
+  bool is_mfx = atomic_load_explicit(&bw_metrics_metalfx, memory_order_relaxed);
+
+  char json[512];
+  int len = snprintf(
+      json, sizeof(json),
+      "{\"frames_total\":%llu,\"fps_avg\":%.2f,\"fps_p1\":%.2f,\"frame_time_p95_ms\":%.2f,"
+      "\"stutters_over_50ms\":%llu,\"pso_compiles\":%llu,\"metal_api\":\"%s\","
+      "\"metalfx\":%s,\"framegen\":%s,\"width\":%llu,\"height\":%llu}\n",
+      (unsigned long long)bw_metrics->frames_total, fps_avg, fps_p1, ft_p95,
+      (unsigned long long)tl->stutters_over_50ms, (unsigned long long)pso,
+      is_m4 ? "metal4" : "metal3",
+      is_mfx ? "true" : "false",
+      bw_metrics->framegen ? "true" : "false",
+      (unsigned long long)bw_metrics->width, (unsigned long long)bw_metrics->height
+  );
+  if (len <= 0 || (size_t)len >= sizeof(json))
+    return;
+
+  char tmp_path[PATH_MAX + 64];
+  int tmp_len = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", bw_metrics->out_path, (int)getpid());
+  if (tmp_len <= 0 || (size_t)tmp_len >= sizeof(tmp_path))
+    return;
+
+  int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd >= 0) {
+    size_t written = 0;
+    bool ok = true;
+    while (written < (size_t)len) {
+      ssize_t w = write(fd, json + written, (size_t)len - written);
+      if (w < 0) {
+        if (errno == EINTR)
+          continue;
+        ok = false;
+        break;
+      }
+      written += (size_t)w;
+    }
+    if (close(fd) != 0)
+      ok = false;
+    if (ok)
+      rename(tmp_path, bw_metrics->out_path);
+    else
+      unlink(tmp_path);
+  }
+  bw_metrics->last_flush_time = now_sec;
+  bw_metrics->dirty = false;
+}
+
+static void
+bw_metrics_flush(void) {
+  if (!atomic_load_explicit(&bw_metrics_enabled, memory_order_acquire))
+    return;
+  double now = bw_now_sec();
+  os_unfair_lock_lock(&bw_metrics_lock);
+  if (bw_metrics && bw_metrics->frames_total > 0 && bw_metrics->dirty)
+    bw_metrics_flush_locked(now);
+  os_unfair_lock_unlock(&bw_metrics_lock);
+}
+
+__attribute__((constructor)) static void
+bw_metrics_init(void) {
+  const char *out = getenv("BLACKWINE_METRICS_OUT");
+  if (!out || !out[0])
+    return;
+  struct bw_metrics_state *state = calloc(1, sizeof(*state));
+  if (!state)
+    return;
+  int n = snprintf(state->out_path, sizeof(state->out_path), "%s", out);
+  if (n <= 0 || (size_t)n >= sizeof(state->out_path)) {
+    free(state);
+    return;
+  }
+  state->presented.prng_state = 0x9e3779b97f4a7c15ULL;
+  state->completed.prng_state = 0x9e3779b97f4a7c15ULL;
+  state->sync.prng_state = 0x9e3779b97f4a7c15ULL;
+  const char *fg = getenv("ALLOY_FRAMEGEN");
+  const char *fg_dis = getenv("BLACKWINE_DISABLE_FRAMEGEN");
+  state->framegen = (fg && strcmp(fg, "1") == 0) && !(fg_dis && strcmp(fg_dis, "1") == 0);
+  bw_metrics = state;
+  atomic_store_explicit(&bw_metrics_enabled, true, memory_order_release);
+}
+
+__attribute__((destructor)) static void
+bw_metrics_fini(void) {
+  bw_metrics_flush();
+}
+
+enum bw_timeline_kind {
+  BW_TL_PRESENTED,
+  BW_TL_COMPLETED,
+};
+
+static void
+bw_metrics_push_async(enum bw_timeline_kind kind, double t_sec) {
+  if (t_sec <= 0.0 || !atomic_load_explicit(&bw_metrics_enabled, memory_order_acquire))
+    return;
+  os_unfair_lock_lock(&bw_metrics_lock);
+  if (bw_metrics) {
+    struct bw_metrics_timeline *tl =
+        kind == BW_TL_PRESENTED ? &bw_metrics->presented : &bw_metrics->completed;
+    bw_timeline_push(tl, t_sec);
+    bw_metrics->dirty = true;
+  }
+  os_unfair_lock_unlock(&bw_metrics_lock);
+}
+
+static void
+bw_metrics_record_present(id<MTLCommandBuffer> cmdbuf, id<MTLDrawable> drawable) {
+  if (!atomic_load_explicit(&bw_metrics_enabled, memory_order_acquire))
+    return;
+  if (cmdbuf && !drawable)
+    return;
+  uint64_t w = 0, h = 0;
+  if (drawable && [drawable respondsToSelector:@selector(texture)]) {
+    id<MTLTexture> tex = [(id<CAMetalDrawable>)drawable texture];
+    if (tex) {
+      w = (uint64_t)tex.width;
+      h = (uint64_t)tex.height;
+    }
+  }
+  if (cmdbuf && [cmdbuf status] < MTLCommandBufferStatusCommitted) {
+    [cmdbuf addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      (void)done;
+      bw_metrics_push_async(BW_TL_COMPLETED, bw_now_sec());
+    }];
+  }
+  if (drawable) {
+    [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+      double pt = d.presentedTime;
+      if (pt > 0.0)
+        bw_metrics_push_async(BW_TL_PRESENTED, pt);
+    }];
+  }
+  double now = bw_now_sec();
+  os_unfair_lock_lock(&bw_metrics_lock);
+  if (bw_metrics) {
+    bw_metrics->frames_total++;
+    if (w > 0 && h > 0) {
+      bw_metrics->width = w;
+      bw_metrics->height = h;
+    }
+    bw_timeline_push(&bw_metrics->sync, now);
+    bw_metrics->dirty = true;
+    if (bw_metrics->last_flush_time == 0.0)
+      bw_metrics->last_flush_time = now;
+    else if (now - bw_metrics->last_flush_time >= BW_METRICS_FLUSH_INTERVAL_SEC)
+      bw_metrics_flush_locked(now);
+  }
+  os_unfair_lock_unlock(&bw_metrics_lock);
+}
+
+static inline void
+bw_metrics_inc_pso(void) {
+  if (__builtin_expect(atomic_load_explicit(&bw_metrics_enabled, memory_order_relaxed), 0))
+    atomic_fetch_add_explicit(&bw_metrics_pso_compiles, 1, memory_order_relaxed);
+}
+
+static inline void
+bw_metrics_mark_metal4(void) {
+  if (__builtin_expect(atomic_load_explicit(&bw_metrics_enabled, memory_order_relaxed), 0))
+    atomic_store_explicit(&bw_metrics_metal4, true, memory_order_relaxed);
+}
+
+static inline void
+bw_metrics_mark_metalfx(void) {
+  if (__builtin_expect(atomic_load_explicit(&bw_metrics_enabled, memory_order_relaxed), 0))
+    atomic_store_explicit(&bw_metrics_metalfx, true, memory_order_relaxed);
 }
 
 static NTSTATUS
@@ -417,6 +727,8 @@ CREATES(_MTLDevice_newComputePipelineState)(void *obj) {
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
   params->ret_pso =
       (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+  if (params->ret_pso)
+    bw_metrics_inc_pso();
   params->ret_error = (obj_handle_t)[err retain];
   if (params->ret_pso && info->keep_for_binary_archive)
     objc_setAssociatedObject((id)params->ret_pso, &archive_descriptor, descriptor, OBJC_ASSOCIATION_RETAIN);
@@ -632,6 +944,8 @@ CREATES(_MTLDevice_newRenderPipelineState)(void *obj) {
                                                                                               options:options
                                                                                            reflection:nil
                                                                                                 error:&err];
+  if (params->ret_pso)
+    bw_metrics_inc_pso();
   params->ret_error = (obj_handle_t)[err retain];
   if (params->ret_pso && info->keep_for_binary_archive)
     objc_setAssociatedObject((id)params->ret_pso, &archive_descriptor, descriptor, OBJC_ASSOCIATION_RETAIN);
@@ -739,6 +1053,8 @@ CREATES(_MTLDevice_newMeshRenderPipelineState)(void *obj) {
                                                                                                   options:options
                                                                                                reflection:nil
                                                                                                     error:&err];
+  if (params->ret_pso)
+    bw_metrics_inc_pso();
   params->ret_error = (obj_handle_t)[err retain];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
@@ -1466,10 +1782,22 @@ _MTLTexture_replaceRegion(void *obj) {
 }
 
 static NTSTATUS
+_MTLCommandBuffer_presentDrawable(void *obj) {
+  struct unixcall_generic_obj_obj_noret *params = obj;
+  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
+  id<MTLDrawable> drawable = (id<MTLDrawable>)params->arg;
+  bw_metrics_record_present(cmdbuf, drawable);
+  [cmdbuf presentDrawable:drawable];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
 _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
   struct unixcall_generic_obj_obj_double_noret *params = obj;
-  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
-                                   afterMinimumDuration:params->arg1];
+  id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
+  id<MTLDrawable> drawable = (id<MTLDrawable>)params->arg0;
+  bw_metrics_record_present(cmdbuf, drawable);
+  [cmdbuf presentDrawable:drawable afterMinimumDuration:params->arg1];
   return STATUS_SUCCESS;
 }
 
@@ -1923,6 +2251,7 @@ _MTLCommandBuffer_encodeTemporalScale(void *obj) {
   scaler.preExposure = props->pre_exposure;
   temporal_scaler_offsets(scaler, props);
   [scaler encodeToCommandBuffer:cmdbuf];
+  bw_metrics_mark_metalfx();
   return STATUS_SUCCESS;
 }
 
@@ -1935,6 +2264,7 @@ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
   scaler.outputTexture = (id<MTLTexture>)params->output;
   scaler.fence = (id<MTLFence>)params->fence;
   [scaler encodeToCommandBuffer:cmdbuf];
+  bw_metrics_mark_metalfx();
   return STATUS_SUCCESS;
 }
 
@@ -2558,6 +2888,8 @@ _ReleaseMetalView(void *obj) {
       [host release];
     });
   }
+
+  bw_metrics_flush();
 
   return STATUS_SUCCESS;
 }
@@ -4723,6 +5055,8 @@ CREATES(_MTLDevice_newTileRenderPipelineState)(void *obj) {
                                                                                                   options:options
                                                                                                reflection:nil
                                                                                                     error:&err];
+  if (params->ret_pso)
+    bw_metrics_inc_pso();
   params->ret_error = (obj_handle_t)[err retain];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
@@ -5130,6 +5464,8 @@ _MTLDevice_newLinkedComputePipelineState(void *obj) {
                                                                                                options:MTLPipelineOptionNone
                                                                                             reflection:nil
                                                                                                  error:&err];
+    if (params->ret_pso)
+      bw_metrics_inc_pso();
     params->ret_error = (obj_handle_t)[err retain];
     [descriptor release];
   }
@@ -5542,6 +5878,7 @@ _MetalDrawable_countPresent(void *obj) {
   uint64_t number = params->arg1;
   if (!params->handle) {
     count_present(data, number, CACurrentMediaTime());
+    bw_metrics_record_present(nil, nil);
     return STATUS_SUCCESS;
   }
   // the copied handler keeps `data` until it runs; a drawable that was never shown has a presentedTime of 0
@@ -6105,6 +6442,7 @@ CREATES(_MTL4CommandBuffer_new)(void *obj) {
       [state->buffer useResidencySet:(id<MTLResidencySet>)p->residency];
     [state->buffer useResidencySet:state->residency];
     p->ret = (obj_handle_t)state;
+    bw_metrics_mark_metal4();
   }
   return STATUS_SUCCESS;
 }
@@ -6500,6 +6838,7 @@ _MTL4CommandBuffer_commit(void *obj) {
         dispatch_group_leave(state->feedback_ready);
         return STATUS_SUCCESS;
       }
+      bool has_drawable = state->drawable != nil;
       [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
         @autoreleasepool {
           @synchronized(state) {
@@ -6516,6 +6855,8 @@ _MTL4CommandBuffer_commit(void *obj) {
               counts[1] = @([(NSNumber *)counts[1] unsignedLongLongValue] + 1);
           }
           dispatch_group_leave(state->feedback_ready);
+          if (has_drawable)
+            bw_metrics_push_async(BW_TL_COMPLETED, bw_now_sec());
         }
       }];
       if (state->wait_event)
@@ -6525,6 +6866,8 @@ _MTL4CommandBuffer_commit(void *obj) {
       [state->queue commit:&state->buffer count:1 options:options];
       [state->queue signalEvent:state->event value:state->value];
       if (state->drawable) {
+        bw_metrics_mark_metal4();
+        bw_metrics_record_present(nil, state->drawable);
         [state->queue signalDrawable:state->drawable];
         state->after > 0 ? [state->drawable presentAfterMinimumDuration:state->after] : [state->drawable present];
       }
@@ -6663,6 +7006,7 @@ _MTL4CommandBuffer_encodeSpatialScale(void *obj) {
     scaler.outputTexture = (id<MTLTexture>)params->output;
     scaler.fence = (id<MTLFence>)params->fence;
     [scaler encodeToCommandBuffer:state->buffer];
+    bw_metrics_mark_metalfx();
   }
   return STATUS_SUCCESS;
 }
@@ -6700,6 +7044,7 @@ _MTL4CommandBuffer_encodeTemporalScale(void *obj) {
     scaler.preExposure = props->pre_exposure;
     temporal_scaler_offsets(scaler, props);
     [scaler encodeToCommandBuffer:state->buffer];
+    bw_metrics_mark_metalfx();
   }
   return STATUS_SUCCESS;
 }
@@ -6754,6 +7099,7 @@ _MTLCommandBuffer_encodeDenoisedScale(void *obj) {
       SET_DENOISED_SCALER(scaler, args);
       [scaler encodeToCommandBuffer:(id<MTLCommandBuffer>)params->cmdbuf];
     }
+    bw_metrics_mark_metalfx();
   }
   return STATUS_SUCCESS;
 }

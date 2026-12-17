@@ -637,6 +637,8 @@ MTLTexture_replaceRegion(
   UNIX_CALL(WMTUnix_MTLTexture_replaceRegion, &params);
 }
 
+WMT_THUNK_VOID(MTLCommandBuffer_presentDrawable, obj_obj_noret, (obj_handle_t cmdbuf, obj_handle_t drawable), .handle = cmdbuf, .arg = drawable)
+
 WMT_THUNK_VOID(MTLCommandBuffer_presentDrawableAfterMinimumDuration, obj_obj_double_noret, (obj_handle_t cmdbuf, obj_handle_t drawable, double after), .handle = cmdbuf, .arg0 = drawable, .arg1 = after)
 
 WINEMETAL_API bool
