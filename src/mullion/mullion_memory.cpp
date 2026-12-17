@@ -63,9 +63,10 @@ Factor(WMT::Device device) {
   static const uint64_t factor = [device] {
     auto value = env::getEnvVar("MULLION_BUDGET_FACTOR");
     if (value.empty()) {
-      // On <= 16 GiB unified-memory Macs (working set <= 13 GiB), cap the default normal-pressure GPU budget at 50%
-      // (~6 GiB on 16 GiB) so D3D12 residency managers leave room for macOS, Wine/FEX, launchers, and game CPU heaps.
-      return device.recommendedMaxWorkingSetSize() <= (uint64_t(13) << 30) ? uint64_t(5000) : uint64_t(7000);
+      // On <= 16 GiB unified-memory Macs (working set <= 13 GiB), cap the default normal-pressure GPU budget at 45%
+      // (~4.8 GiB on 16 GiB) so D3D12 residency managers leave enough unified memory for macOS, Wine/FEX, launchers,
+      // and game CPU heaps while staying above 4 GiB minimum checks.
+      return device.recommendedMaxWorkingSetSize() <= (uint64_t(13) << 30) ? uint64_t(4500) : uint64_t(7000);
     }
     double f = atof(value.c_str());
     if (!(f >= 0.25 && f <= 0.95)) {
