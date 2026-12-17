@@ -476,6 +476,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     decltype(std::declval<MetalCommandBuffer &>().computeCommandEncoder(false)) compute_encoder{};
     WMT::Fence compute_update;
     bool compute_concurrent = false;
+    bool compute_sole_in_group = false;
 
     OpenPass() = default;
     OpenPass(const OpenPass &) = delete;
@@ -498,6 +499,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         compute_encoder = {};
         compute_update = {};
         compute_concurrent = false;
+        compute_sole_in_group = false;
       }
     }
 
@@ -2105,31 +2107,41 @@ public:
         case EncoderType::ComputeParts:
         case EncoderType::Resolve: {
           bool keep_pass = current == kept && unresolved_.empty();
+          const bool was_compute_open = !!open.compute_encoder.handle;
           if constexpr (!Metal4) {
             if (current->type == EncoderType::Compute && !sparse_mappings && !profile_ && !stat_sample_this_commit &&
                 !record_totals_ && !trace::Heavy(trace::Pass) && !isolate && unresolved_.empty()) {
               EncoderData *nxt = current->next;
+              EncoderData *next_head = next_list_head;
               bool blocked = false;
+              bool ordered = false;
               while (true) {
                 while (nxt && nxt->type == EncoderType::Null) {
                   if (nxt->stamps || nxt->start_stamps) {
                     blocked = true;
                     break;
                   }
+                  if (nxt->overlap == PassOverlap::Ordered)
+                    ordered = true;
                   nxt = nxt->next;
                 }
-                if (blocked || nxt || !next_list_head)
+                if (blocked || nxt || !next_head)
                   break;
-                nxt = next_list_head;
-                next_list_head = nullptr;
+                nxt = next_head;
+                next_head = nullptr;
               }
-              if (!blocked && ContinuesCompute(current, nxt))
+              if (nxt && nxt->overlap == PassOverlap::Ordered)
+                ordered = true;
+              const bool sole_in_group = was_compute_open ? open.compute_sole_in_group : (group_count_ == 1);
+              if (!blocked && (!ordered || sole_in_group) && ContinuesCompute(current, nxt))
                 keep_pass = true;
             }
           }
           if (!EncodePass(cmdbuf, current, attachment, sparse_mappings, *scope.inflight, records, sync, open,
                           keep_pass, joined))
             return;
+          if (!was_compute_open && open.compute_encoder.handle)
+            open.compute_sole_in_group = (group_count_ == 1);
           // its encoder began with an aliasing barrier the queue carried (OrderAliases)
           order_aliases_ = false;
           break;
@@ -2381,17 +2393,32 @@ public:
       if constexpr (!Metal4) {
         if (!sparse_mappings) {
           size_t prev_comp = ~size_t(0);
+          bool prev_sole = false;
+          bool ordered_since_prev = false;
           for (size_t k = 0; k < passes.size(); k++) {
             auto *p = passes[k].first;
             if (p->type == EncoderType::Null) {
-              if (p->stamps || p->start_stamps)
+              if (p->stamps || p->start_stamps) {
                 prev_comp = ~size_t(0);
+                prev_sole = false;
+                ordered_since_prev = false;
+              } else if (p->overlap == PassOverlap::Ordered || pass_ordered[k]) {
+                ordered_since_prev = true;
+              }
             } else if (p->type == EncoderType::Compute) {
-              if (prev_comp != ~size_t(0) && ContinuesCompute(passes[prev_comp].first, p))
+              const bool need_order = ordered_since_prev || pass_ordered[k] || p->overlap == PassOverlap::Ordered;
+              if (prev_comp != ~size_t(0) && (!need_order || prev_sole) &&
+                  ContinuesCompute(passes[prev_comp].first, p)) {
                 kept[prev_comp] = 1;
+              } else {
+                prev_sole = need_order;
+              }
               prev_comp = k;
+              ordered_since_prev = false;
             } else {
               prev_comp = ~size_t(0);
+              prev_sole = false;
+              ordered_since_prev = false;
             }
           }
         }
@@ -2415,8 +2442,9 @@ public:
         chain.clear();
         for (auto k = i + 1; k < j && joins[k] && (k == i + 1 || ends[k - 1].first == ends[k - 1].second); k++)
           chain.push_back(ends[k].first);
+        const bool next_boundary = i + 1 < boundaries.size() && boundaries[i + 1];
         encode(encode, recorded[i], keeps.allocators[i].ptr(), chain.empty() ? nullptr : ends[i].second, chain,
-               i + 1 < j ? recorded[i + 1] : nullptr);
+               (i + 1 < j && !next_boundary) ? recorded[i + 1] : nullptr);
       }
       open.EndCompute();
     }
@@ -2889,7 +2917,7 @@ public:
     going = false;
     for (size_t i = 0; i < passes.size(); i++) {
       auto pass = passes[i].first;
-      if (pass_ordered[i])
+      if (pass_ordered[i] && !going)
         order_next_ = true;
       syncs.push_back(going || pass->type == EncoderType::ResolveTimestamps ? PassSync{} : NextSync(pass));
       if (pass->type == EncoderType::Render || pass->type == EncoderType::Compute)

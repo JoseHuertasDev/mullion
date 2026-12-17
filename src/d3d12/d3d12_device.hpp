@@ -1266,6 +1266,7 @@ public:
   WMT::Reference<WMT::ComputePipelineState> acceleration_structure_instances;
   // resizes depth / motion inputs to the MetalFX temporal scaler's input resolution
   WMT::Reference<WMT::ComputePipelineState> resize_upscale_depth;
+  WMT::Reference<WMT::ComputePipelineState> sanitize_upscale_color;
   WMT::Reference<WMT::ComputePipelineState> downscale_motion;
   // a bottom-level structure's geometry transforms as column-major matrices (acceleration_structure_transforms), for
   // a GPU that takes no row-major ones

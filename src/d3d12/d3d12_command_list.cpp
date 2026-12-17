@@ -7079,7 +7079,10 @@ public:
   };
 
   bool
-  EnsureStagingTexture(WMT::Reference<WMT::Texture> &slot, uint32_t w, uint32_t h, WMTPixelFormat fmt) {
+  EnsureStagingTexture(
+      WMT::Reference<WMT::Texture> &slot, uint32_t w, uint32_t h, WMTPixelFormat fmt,
+      WMTTextureUsage usage = WMTTextureUsageShaderRead
+  ) {
     if (slot && slot.width() == w && slot.height() == h && slot.pixelFormat() == fmt)
       return true;
     WMTTextureInfo info{};
@@ -7091,10 +7094,49 @@ public:
     info.array_length = 1;
     info.mipmap_level_count = 1;
     info.sample_count = 1;
-    info.usage = WMTTextureUsageShaderRead;
+    if (fmt == WMTPixelFormatRGBA16Float || fmt == WMTPixelFormatRG11B10Float || fmt == WMTPixelFormatRGBA32Float)
+      usage = WMTTextureUsage(usage | WMTTextureUsageShaderWrite);
+    info.usage = usage;
     info.options = WMTResourceStorageModePrivate;
     slot = device_->GetMTLDevice().newTexture(info);
     return bool(slot);
+  }
+
+  bool
+  SanitizeUpscaleColor(
+      Texture *src, WMT::Texture src_view, WMT::Reference<WMT::Texture> &slot, uint32_t target_w, uint32_t target_h,
+      WMTPixelFormat fmt, uint32_t src_x, uint32_t src_y, uint32_t copy_w, uint32_t copy_h
+  ) {
+    if (!device_->sanitize_upscale_color)
+      return false;
+    if (!EnsureStagingTexture(slot, target_w, target_h, fmt, WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite))
+      return false;
+    uint32_t w = std::min(copy_w, target_w);
+    uint32_t h = std::min(copy_h, target_h);
+    UsedTexture(src);
+    StartComputePass();
+    auto &pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+    pso.type = WMTComputeCommandSetPSO;
+    pso.pso = device_->sanitize_upscale_color;
+    pso.threadgroup_size = {16, 8, 1};
+    auto &from = allocator_->EncodeComputeCommand<wmtcmd_compute_settexture>();
+    from.type = WMTComputeCommandSetTexture;
+    from.texture = src_view.handle;
+    from.index = 0;
+    auto &to = allocator_->EncodeComputeCommand<wmtcmd_compute_settexture>();
+    to.type = WMTComputeCommandSetTexture;
+    to.texture = slot.handle;
+    to.index = 1;
+    const uint32_t rect[4] = {src_x, src_y, w, h};
+    auto &bytes = allocator_->EncodeComputeCommand<wmtcmd_compute_setbytes>();
+    bytes.type = WMTComputeCommandSetBytes;
+    bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(rect), 16), rect, sizeof(rect)));
+    bytes.length = sizeof(rect);
+    bytes.index = 0;
+    auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+    dispatch.type = WMTComputeCommandDispatchThreads;
+    dispatch.size = {w, h, 1};
+    return true;
   }
 
   bool
@@ -7588,16 +7630,28 @@ public:
     WMT::Texture reactive_tex = UpscaleView(reactive, reactive_format);
     WMT::Reference<WMT::Texture> staged_color, staged_depth, staged_motion, staged_reactive;
 
+    const WMTPixelFormat color_fmt = color_tex.pixelFormat();
+    const bool float_color = color_fmt == WMTPixelFormatRGBA16Float || color_fmt == WMTPixelFormatRG11B10Float ||
+                             color_fmt == WMTPixelFormatRGBA32Float;
+    const bool need_color_stage =
+        use_drs_staging &&
+        (color->width() != scaler_in_w || color->height() != scaler_in_h || color_x != 0 || color_y != 0);
+    if (float_color &&
+        SanitizeUpscaleColor(color, color_tex, cache->staging_color, scaler_in_w, scaler_in_h, color_fmt, color_x,
+                             color_y, content_width, content_height)) {
+      staged_color = cache->staging_color;
+      color_tex = staged_color;
+      color_x = color_y = 0;
+    } else if (need_color_stage) {
+      if (!StageUpscaleInput(color, color_tex, cache->staging_color, scaler_in_w, scaler_in_h, color_fmt, color_x,
+                             color_y, content_width, content_height))
+        return E_OUTOFMEMORY;
+      staged_color = cache->staging_color;
+      color_tex = staged_color;
+      color_x = color_y = 0;
+    }
+
     if (use_drs_staging || native_motion) {
-      if (use_drs_staging &&
-          (color->width() != scaler_in_w || color->height() != scaler_in_h || color_x != 0 || color_y != 0)) {
-        if (!StageUpscaleInput(color, color_tex, cache->staging_color, scaler_in_w, scaler_in_h,
-                               color_tex.pixelFormat(), color_x, color_y, content_width, content_height))
-          return E_OUTOFMEMORY;
-        staged_color = cache->staging_color;
-        color_tex = staged_color;
-        color_x = color_y = 0;
-      }
       if (use_drs_staging && !resize_depth &&
           (depth->width() != scaler_in_w || depth->height() != scaler_in_h || depth_x != 0 || depth_y != 0)) {
         if (!StageUpscaleInput(depth, depth_tex, cache->staging_depth, scaler_in_w, scaler_in_h, depth_format, depth_x,

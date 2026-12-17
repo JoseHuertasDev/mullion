@@ -1020,7 +1020,21 @@ struct MullionClearUintMetadata {
   float2 hi_mv = dilated.read(sample_pos).xy;
   float2 hi_mv_pixel = hi_mv * mv_scale;
   float2 lo_mv_pixel = hi_mv_pixel * scale;
+  lo_mv_pixel = select(lo_mv_pixel, float2(0.0f), isnan(lo_mv_pixel) | isinf(lo_mv_pixel));
   downscaled.write(lo_mv_pixel.xyxy, pos); 
+}
+
+[[kernel]] void cs_sanitize_upscale_color(
+  uint2 pos [[thread_position_in_grid]],
+  constant uint4& rect [[buffer(0)]],
+  texture2d<float, access::read> source [[texture(0)]],
+  texture2d<float, access::write> result [[texture(1)]]
+) {
+  if (pos.x >= rect.z || pos.y >= rect.w)
+    return;
+  float4 c = source.read(pos + rect.xy);
+  c = select(c, float4(0.0f), isnan(c) | isinf(c));
+  result.write(c, pos);
 }
 
 [[kernel]] void tile_barrier(ushort2 pos [[thread_position_in_threadgroup]]) {

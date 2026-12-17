@@ -567,6 +567,9 @@ public:
     resize_upscale_depth = GetMTLDevice().newComputePipelineState(
         command_library.getLibrary().newFunction("cs_resize_upscale_depth"), err
     );
+    sanitize_upscale_color = GetMTLDevice().newComputePipelineState(
+        command_library.getLibrary().newFunction("cs_sanitize_upscale_color"), err
+    );
     downscale_motion = GetMTLDevice().newComputePipelineState(
         command_library.getLibrary().newFunction("cs_downscale_dilated_mv"), err
     );
