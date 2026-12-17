@@ -37,6 +37,7 @@ struct MTL_TEMPORAL_UPSCALE_D3D12_DESC {
   ID3D12Resource *ReactiveMask;
   UINT ReactiveMaskOffsetX;
   UINT ReactiveMaskOffsetY;
+  BOOL DynamicResolution;
 };
 
 // a ray-traced frame, upscaled and denoised from its G-buffer (MTLFXTemporalDenoisedScaler; DLSS Ray Reconstruction)

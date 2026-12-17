@@ -1127,11 +1127,14 @@ public:
 
   bool
   UsesMetal4() {
-    static const bool enabled = env::getEnvVar("MULLION_D3D12_METAL4") != "0";
+    static const auto setting = env::getEnvVar("MULLION_D3D12_METAL4");
+    static const bool rays = env::getEnvVar("MULLION_D3D12_RAYTRACING") != "0";
+    if (setting == "0" || !GetMTLDevice().supportsFamily(WMTGPUFamilyMetal4))
+      return false;
     // Metal 4 encoders refuse acceleration structure work on GPUs that emulate ray tracing in software (Apple7 and
-    // Apple8): the builds do nothing and every ray misses, while the device still reports ray tracing tier 1.1
-    return enabled && GetMTLDevice().supportsFamily(WMTGPUFamilyMetal4) &&
-           GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
+    // Apple8): the builds do nothing and every ray misses, while the device still reports ray tracing tier 1.1.
+    // Allow Metal 4 on Apple7/Apple8 when ray tracing is disabled or explicitly forced.
+    return GetMTLDevice().supportsFamily(WMTGPUFamilyApple9) || !rays || setting == "force";
   }
 
   virtual HRESULT RegisterResidency(WMT::Allocation allocation) = 0;

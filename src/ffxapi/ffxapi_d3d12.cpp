@@ -129,9 +129,13 @@ struct UpscaleContext final : Context {
       upscaler->Destroy();
   }
   uint32_t flags = 0;
+  uint32_t max_render_width = 0;
+  uint32_t max_render_height = 0;
+  uint32_t max_upscale_width = 0;
+  uint32_t max_upscale_height = 0;
   ID3D12Device *device = nullptr;
   IMTLD3D12Upscaler *upscaler = nullptr;
-  std::atomic<int> log_left{3};
+  std::atomic<int> log_left{5};
 };
 
 struct FrameGenState {
@@ -244,6 +248,10 @@ ffxCreateContext(ffxContext *context, ffxCreateContextDescHeader *desc, const ff
       return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
     auto *ctx = new UpscaleContext();
     ctx->flags = create->flags;
+    ctx->max_render_width = create->maxRenderSize.width;
+    ctx->max_render_height = create->maxRenderSize.height;
+    ctx->max_upscale_width = create->maxUpscaleSize.width;
+    ctx->max_upscale_height = create->maxUpscaleSize.height;
     ctx->device = device;
     Logger::info(str::format(
         "FSR 3.1 -> MetalFX upscale context (", create->maxRenderSize.width, "x", create->maxRenderSize.height,
@@ -486,11 +494,15 @@ ffxDispatch(ffxContext *context, const ffxDispatchDescHeader *desc) {
     u.JitterOffsetX = d->jitterOffset.x;
     u.JitterOffsetY = d->jitterOffset.y;
     u.MotionVectorJittered = (ctx->flags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) != 0;
+    u.DynamicResolution = (ctx->flags & FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION) != 0;
 
     if (ctx->log_left.load(std::memory_order_relaxed) > 0 && ctx->log_left.fetch_sub(1, std::memory_order_relaxed) > 0)
       Logger::info(str::format(
           "FSR 3.1 -> MetalFX upscale dispatch: ", u.InputContentWidth, "x", u.InputContentHeight,
-          ", reset ", u.InReset, ", depth_rev ", u.DepthReversed
+          ", drs=", u.DynamicResolution, ", mv_disp=", u.MotionVectorInDisplayRes,
+          ", mv_scale=(", u.MotionVectorScaleX, ",", u.MotionVectorScaleY, ")",
+          ", jitter=(", u.JitterOffsetX, ",", u.JitterOffsetY, ")",
+          ", reset=", u.InReset, ", depth_rev=", u.DepthReversed
       ));
 
     HRESULT hr = ext->TemporalUpscale(&u, &ctx->upscaler);

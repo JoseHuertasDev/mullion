@@ -980,6 +980,7 @@ private:
       wait_while(inflight_cmdbuf_seq_, internal_seq, std::memory_order_acquire);
       if (inflight_cmdbuf_stop_.load() == internal_seq)
         break;
+      auto pool = WMT::MakeAutoreleasePool();
       auto &inflight = inflight_cmdbuf_pool_[internal_seq % kCommandQueueSize];
 
       wait_while(inflight.gate->closed, true);
@@ -1102,7 +1103,7 @@ private:
           uint64_t alloc_mb = device_->GetMTLDevice().currentAllocatedSize() >> 20;
           uint64_t budget_mb = memory::Budget(device_->GetMTLDevice()) >> 20;
           WARN(str::format(
-              "[GPU_STATS ", std::fixed, std::setprecision(1), elapsed, "s] fps=", fps,
+              "[GPU_STATS ", Metal4 ? "MTL4 " : "MTL3 ", std::fixed, std::setprecision(1), elapsed, "s] fps=", fps,
               " presents=", gpu_stats_.presents, " cmdbufs=", gpu_stats_.cmdbufs,
               " gpu_ms/frame=", ms_per_frame,
               " enc(R/C/B/Clr)=", gpu_stats_.enc_render, "/", gpu_stats_.enc_compute, "/",
@@ -2060,40 +2061,35 @@ public:
           break;
         }
         case EncoderType::Upscale: {
-          // MetalFX after all the work before it, and the work after it after MetalFX: an encoder that waits for
-          // the queue's fences updates the scaler's, which MetalFX waits for and updates, and one that waits for that
-          // updates the queue's (as the D3D11 context's scaler boundaries)
+          // MetalFX waits for and updates the queue's fence directly; only emit a prelude blit encoder when active
+          // parallel group fences must first be folded into fence_.
           auto data = static_cast<UpscaleEncoderData *>(current);
-          WMT::Fence scaler_fence = data->temporal   ? data->temporal->fence()
-                                    : data->spatial  ? data->spatial->fence()
-                                    : data->denoised ? data->denoised->fence()
-                                                     : data->interpolator->fence();
-          if (diag::trace_encoders)
-            scope.inflight->physical[WMTMetal4Blit] += 2;
-          auto begin = cmdbuf.blitCommandEncoder();
-          WaitAll([&](WMT::Fence fence) { begin.waitForFence(fence); });
-          begin.updateFence(scaler_fence);
-          begin.endEncoding();
+          if (group_count_ > 0) {
+            if (diag::trace_encoders)
+              scope.inflight->physical[WMTMetal4Blit]++;
+            auto begin = cmdbuf.blitCommandEncoder();
+            WaitAll([&](WMT::Fence fence) { begin.waitForFence(fence); });
+            begin.updateFence(WMT::Fence(fence_));
+            begin.endEncoding();
+          } else {
+            previous_count_ = older_count_ = 0;
+          }
           if (data->temporal) {
             cmdbuf.encodeTemporalScale(
                 data->temporal->scaler(), data->color, data->output, data->depth, data->motion, data->exposure,
-                data->reactive, scaler_fence, data->props
+                data->reactive, fence_, data->props
             );
           } else if (data->spatial) {
-            cmdbuf.encodeSpatialScale(data->spatial->scaler(), data->color, data->output, scaler_fence);
+            cmdbuf.encodeSpatialScale(data->spatial->scaler(), data->color, data->output, fence_);
           } else if (data->denoised) {
             auto args = data->denoise;
-            args.fence = scaler_fence.handle;
+            args.fence = fence_.handle;
             cmdbuf.encodeDenoisedScale(data->denoised->scaler(), args);
           } else {
             auto args = data->interpolate;
-            args.fence = scaler_fence.handle;
+            args.fence = fence_.handle;
             cmdbuf.encodeFrameInterpolation(data->interpolator->interpolator(), args);
           }
-          auto end = cmdbuf.blitCommandEncoder();
-          end.waitForFence(scaler_fence);
-          end.updateFence(WMT::Fence(fence_));
-          end.endEncoding();
           break;
         }
         case EncoderType::ResolveTimestamps: {
