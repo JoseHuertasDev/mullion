@@ -198,6 +198,26 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     wmtcmd_render_setpso *command;
   };
   std::vector<PendingPipeline> pending_pipelines_;
+  struct LateRenderPatch {
+    Com<MTLD3D12GraphicsPipelineState, false> state;
+    wmtcmd_render_setpso *command;
+    D3D12_PRIMITIVE_TOPOLOGY topology;
+    uint32_t rtv_mask;
+    uint32_t dsv_planar_flags;
+    WMTPixelFormat dsv_format;
+    std::array<WMTPixelFormat, 8> rtv_formats;
+    bool counting;
+    bool stats;
+    bool queries;
+    bool coarse;
+  };
+  struct LateComputePatch {
+    Com<MTLD3D12ComputePipelineState, false> state;
+    wmtcmd_compute_setpso *command;
+  };
+  std::vector<LateRenderPatch> late_render_patches_;
+  std::vector<LateComputePatch> late_compute_patches_;
+  Stamp *pending_start_stamps_ = nullptr;
   // the graphics pipeline the list set, which pso_graphics_ may be a specialization of (TakeSpecialized)
   Com<MTLD3D12GraphicsPipelineState, false> pso_generic_;
   Com<MTLD3D12RootSignature, false> rootsig_graphics_;
@@ -964,6 +984,10 @@ public:
     predicated_.clear();
     predication_region_ = nullptr;
     left_for_later_ = false;
+    late_left_out = 0;
+    late_render_patches_.clear();
+    late_compute_patches_.clear();
+    pending_start_stamps_ = nullptr;
     events_.clear();
 
     encoder_count = std::numeric_limits<size_t>::max();
@@ -1041,6 +1065,28 @@ public:
     SumQueries();
     EndPredication();
     ZeroVisibility();
+    if (pending_start_stamps_) {
+      EncoderData *first_gpu = nullptr;
+      for (auto *p = entry ? entry->next : nullptr; p; p = p->next) {
+        if (p->type == EncoderType::Render || p->type == EncoderType::Clear ||
+            p->type == EncoderType::Compute || p->type == EncoderType::Blit) {
+          first_gpu = p;
+          break;
+        }
+        if (p->type != EncoderType::Null)
+          break;
+      }
+      if (first_gpu) {
+        Stamp *tail = pending_start_stamps_;
+        while (tail->next)
+          tail = tail->next;
+        tail->next = first_gpu->start_stamps;
+        first_gpu->start_stamps = pending_start_stamps_;
+        pending_start_stamps_ = nullptr;
+      } else {
+        FlushPendingStartStamps();
+      }
+    }
     // the next list of the call follows this one's last pass as a pass of this list would (Overlap), or a pass that
     // encodes nothing orders it after all before
     auto last = allocator_->encoder_current ? allocator_->encoder_current : allocator_->encoder_last;
@@ -1605,6 +1651,7 @@ public:
         cmd_setpso.pso = *pipeline;
       else
         pending_pipelines_.push_back({pso_graphics_, &cmd_setpso});
+      RecordLateRenderPatch(&cmd_setpso, false);
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": graphics pipeline ", pso_graphics_->name);
       if (named)
@@ -2082,6 +2129,102 @@ public:
     });
   }
 
+  void
+  RecordLateRenderPatch(wmtcmd_render_setpso *command, bool counting) {
+    if (!pso_graphics_ || !pso_graphics_->left_out || !rootsig_graphics_ || !rootsig_graphics_->LateSamplers)
+      return;
+    auto pass = static_cast<const RenderEncoderData *>(allocator_->encoder_current);
+    uint32_t mask = 0;
+    std::array<WMTPixelFormat, 8> colors{};
+    if (pass && pass->type == EncoderType::Render) {
+      for (unsigned i = 0; i < std::size(pass->colors); i++)
+        if (pass->colors[i].attachment) {
+          mask |= 1u << i;
+          if (rtvs[i].Texture)
+            colors[i] = rtvs[i].Texture->pixelFormat(rtvs[i].View);
+        }
+    }
+    late_left_out |= pso_graphics_->left_out;
+    late_render_patches_.push_back({
+        pso_graphics_,
+        command,
+        topology_,
+        mask,
+        pass && pass->type == EncoderType::Render ? pass->dsv_planar_flags : 0u,
+        dsv.Texture ? dsv.Texture->pixelFormat(dsv.View) : WMTPixelFormatInvalid,
+        colors,
+        counting,
+        !active_statistics_.empty(),
+        !active_queries_.empty(),
+        CoarseShading(),
+    });
+  }
+
+  void
+  RecordLateComputePatch(wmtcmd_compute_setpso *command) {
+    if (!pso_compute_ || !pso_compute_->left_out || !rootsig_compute_ || !rootsig_compute_->LateSamplers)
+      return;
+    late_left_out |= pso_compute_->left_out;
+    late_compute_patches_.push_back({pso_compute_, command});
+  }
+
+  void
+  ResolveLateSamplers(uint32_t emulations) override {
+    uint32_t remaining = 0;
+    for (auto &patch : late_render_patches_) {
+      if (patch.state->left_out & emulations) {
+        while (patch.state->left_out & emulations) {
+          ID3D12PipelineState *variant = nullptr;
+          if (FAILED(patch.state->Fuller(device_, variant)) || !variant)
+            break;
+          patch.state = Com<MTLD3D12GraphicsPipelineState, false>(
+              static_cast<MTLD3D12GraphicsPipelineState *>(variant)
+          );
+        }
+        auto &s = patch.state;
+        bool adj = s->adjacency && Adjacency(patch.topology);
+        std::optional<WMT::RenderPipelineState> base;
+        if (adj || s->patches)
+          base = s->TopologyPipeline(patch.topology, patch.counting);
+        else if (s->geometry_shader && Strip(patch.topology))
+          base = s->GeometryPipeline(true, patch.counting);
+        else {
+          if (s->deferred)
+            s->deferred->Wait(DeferredPipeline::Use::Immediate);
+          if (patch.counting && s->threads_per_patch)
+            base = s->tessellation_counting;
+          else if (s->geometry_shader && patch.counting)
+            base = s->GeometryPipeline(false, true);
+          else
+            base = s->pso;
+        }
+        if (auto resolved = s->RenderTargets(
+                base, patch.rtv_mask, patch.dsv_planar_flags, patch.stats, patch.queries, patch.coarse,
+                patch.dsv_format, reinterpret_cast<const WMTPixelFormat (&)[8]>(patch.rtv_formats)
+            );
+            resolved && *resolved)
+          patch.command->pso = *resolved;
+      }
+      remaining |= patch.state->left_out;
+    }
+    for (auto &patch : late_compute_patches_) {
+      if (patch.state->left_out & emulations) {
+        while (patch.state->left_out & emulations) {
+          ID3D12PipelineState *variant = nullptr;
+          if (FAILED(patch.state->Fuller(device_, variant)) || !variant)
+            break;
+          patch.state = Com<MTLD3D12ComputePipelineState, false>(
+              static_cast<MTLD3D12ComputePipelineState *>(variant)
+          );
+        }
+        if (auto pipeline = patch.state->WaitPipeline())
+          patch.command->pso = pipeline;
+      }
+      remaining |= patch.state->left_out;
+    }
+    late_left_out = remaining;
+  }
+
   // a sampler that needs what the pipeline leaves out may have come since it was set (MTLD3D12PipelineState::left_out)
   template <typename Pipeline>
   bool
@@ -2322,10 +2465,12 @@ public:
     EncodeBuffer(WMTRenderCommandSetObjectBuffer, TargetsOffset, SM50_BINDING_INDEX_STREAM_OUTPUT0);
     EncodeBuffer(WMTRenderCommandSetMeshBuffer, TargetsOffset, SM50_BINDING_INDEX_STREAM_OUTPUT0);
     EncodeBuffer(WMTRenderCommandSetVertexBuffer, single ? TargetsOffset : ScratchOffset, kCustomBufferArgumentIndex0);
-    auto set_pso = [&](WMT::RenderPipelineState pso) {
+    auto set_pso = [&](WMT::RenderPipelineState pso, bool track_late = false, bool counting = false) {
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = pso;
+      if (track_late)
+        RecordLateRenderPatch(&cmd, counting);
     };
     auto barrier = [&](WMTRenderStages after, WMTRenderStages before) {
       auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_memory_barrier>();
@@ -2342,7 +2487,7 @@ public:
       cmd.vertex_count = std::size(so_views_);
       cmd.instance_count = 1;
       barrier(WMTRenderStageVertex, WMTRenderStagePreRaster);
-      set_pso(Pipeline());
+      set_pso(Pipeline(), true, false);
       draw();
       barrier(WMTRenderStagePreRaster, WMTRenderStages(WMTRenderStagePreRaster | WMTRenderStageFragment));
       return;
@@ -2350,11 +2495,11 @@ public:
     set_pso(device_->GetLib().ZeroWords());
     zero();
     barrier(WMTRenderStageVertex, WMTRenderStagePreRaster);
-    set_pso(Pipeline(true));
+    set_pso(Pipeline(true), true, true);
     draw();
     // without a geometry shader the object stage streams out
     barrier(WMTRenderStagePreRaster, WMTRenderStagePreRaster);
-    set_pso(Pipeline());
+    set_pso(Pipeline(), true, false);
     draw();
     // the next draw may read what this one wrote, as vertices or filled sizes
     barrier(WMTRenderStagePreRaster, WMTRenderStages(WMTRenderStagePreRaster | WMTRenderStageFragment));
@@ -2560,6 +2705,7 @@ public:
       cmd_setpso.type = WMTComputeCommandSetPSO;
       cmd_setpso.pso = pipeline;
       cmd_setpso.threadgroup_size = pso_compute_->threadgroup_size;
+      RecordLateComputePatch(&cmd_setpso);
       dirty_state_.clr(DirtyState::ComputePipelineState);
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": compute pipeline ", pso_compute_->name);
@@ -2879,6 +3025,46 @@ public:
     PredicatedPasses predicated(this);
     if (!pDstBuffer || !pSrcBuffer)
       return;
+    // Small 4-byte-aligned copies during an open Compute pass run inline via copy_words so we do not split
+    // the Metal Compute encoder into Compute -> Blit(4B) -> Compute with two fence stalls.
+    if (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Compute &&
+        !predication_region_ && ByteCount > 0 && ByteCount <= 256 && (ByteCount & 3) == 0 &&
+        (SrcOffset & 3) == 0 && (DstOffset & 3) == 0 && device_->copy_words) {
+      auto *src_res = static_cast<MTLD3D12Resource *>(pSrcBuffer);
+      auto *dst_res = static_cast<MTLD3D12Resource *>(pDstBuffer);
+      if (src_res->buffer && dst_res->buffer && !src_res->buffer->current()->sparse_tile_bytes &&
+          !dst_res->buffer->current()->sparse_tile_bytes) {
+        obj_handle_t src = src_res->buffer->current()->buffer();
+        obj_handle_t dst = dst_res->buffer->current()->buffer();
+        if (src != dst) {
+          allocator_->OrderDispatches();
+          uint32_t words = uint32_t(ByteCount >> 2);
+          auto &cmd_pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+          cmd_pso.type = WMTComputeCommandSetPSO;
+          cmd_pso.pso = device_->copy_words;
+          cmd_pso.threadgroup_size = {std::min<uint64_t>(words, 32), 1, 1};
+          auto &cmd_src = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+          cmd_src.type = WMTComputeCommandSetBuffer;
+          cmd_src.buffer = src;
+          cmd_src.offset = SrcOffset;
+          cmd_src.index = 0;
+          auto &cmd_dst = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+          cmd_dst.type = WMTComputeCommandSetBuffer;
+          cmd_dst.buffer = dst;
+          cmd_dst.offset = DstOffset;
+          cmd_dst.index = 1;
+          auto &cmd_disp = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+          cmd_disp.type = WMTComputeCommandDispatchThreads;
+          cmd_disp.size = {words, 1, 1};
+          allocator_->OrderDispatches();
+          dirty_state_.set(
+              DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature
+          );
+          compute_root_buf_ = 0;
+          return;
+        }
+      }
+    }
     Hoisted hoisted{this};
     if (!PreCopy(hoisted, pDstBuffer, 0, pSrcBuffer, 0))
       return;
@@ -4765,6 +4951,24 @@ public:
       dirty_state_.set(DirtyState::GraphicsPipelineState);
   };
 
+  void
+  FlushPendingStartStamps() {
+    if (!pending_start_stamps_)
+      return;
+    PreBlit();
+    auto pass = allocator_->encoder_current;
+    auto [_, offset] = allocator_->AllocateGPUHeap(sizeof(uint32_t), sizeof(uint32_t));
+    auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
+    fill.type = WMTBlitCommandFillBuffer;
+    fill.buffer = allocator_->gpu_heap_buffer_;
+    fill.offset = offset;
+    fill.length = sizeof(uint32_t);
+    fill.value = 0;
+    pass->stamps = pending_start_stamps_;
+    pending_start_stamps_ = nullptr;
+    allocator_->InvalidateCurrentPass();
+  }
+
   void STDMETHODCALLTYPE
   EndQuery(ID3D12QueryHeap *pHeap, D3D12_QUERY_TYPE Type, UINT Index) {
     auto heap = QueryHeap(pHeap, QueryUse::End, Type, Index);
@@ -4820,7 +5024,12 @@ public:
       }
       allocator_->InvalidateCurrentPass();
       auto pass = allocator_->encoder_last;
-      if (!pass->stamps && pass->type != EncoderType::Render && pass->type != EncoderType::Clear) {
+      if (!pass->stamps && pass->type == EncoderType::Null && pass == entry) {
+        pending_start_stamps_ = new (allocator_->AllocateCommandData<Stamp>(1)) Stamp{heap, Index, pending_start_stamps_};
+        return;
+      }
+      if (!pass->stamps && pass->type != EncoderType::Render && pass->type != EncoderType::Clear &&
+          pass->type != EncoderType::Compute && pass->type != EncoderType::Blit) {
         PreBlit();
         pass = allocator_->encoder_current;
         auto [_, offset] = allocator_->AllocateGPUHeap(sizeof(uint32_t), sizeof(uint32_t));
@@ -4883,6 +5092,7 @@ public:
       // no query sampled: the destination keeps what it holds, and every interval read from it is zero
       if (!device_->timestamp_queries)
         return;
+      FlushPendingStartStamps();
       allocator_->InvalidateCurrentPass();
       auto resolve = allocator_->AllocatePass<ResolveTimestampsData>();
       resolve->type = EncoderType::ResolveTimestamps;
@@ -5082,8 +5292,11 @@ public:
           Isolate(0, 0, 0);
           return;
         }
+        wmtcmd_compute_setpso *indirect_setpso = nullptr;
         cmd = parts ? allocator_->EncodeComputeResolver(sig, MaxCommandCount)
-                    : allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount);
+                    : allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount, &indirect_setpso);
+        if (indirect_setpso)
+          RecordLateComputePatch(indirect_setpso);
         if (!active_statistics_.empty()) {
           // the resolver's threads write a command each
           size_t size = std::max<size_t>(MaxCommandCount, 1) * sizeof(uint64_t);

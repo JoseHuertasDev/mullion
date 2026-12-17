@@ -154,6 +154,9 @@ public:
   // whether a command on an acceleration structure that is not there is left for the queue (LaterEncoderData),
   // which records it on a list that leaves nothing
   bool leaves_for_later = true;
+  // sampler emulation bits left out by LateSamplers pipelines recorded in this list; checked at ExecuteCommandLists
+  uint32_t late_left_out = 0;
+  virtual void ResolveLateSamplers(uint32_t emulations) = 0;
 };
 
 class MTLD3D12CommandAllocator : public ID3D12CommandAllocator {
@@ -1254,6 +1257,7 @@ public:
   // sums occlusion queries' visibility counts into their heaps (sum_occlusion)
   WMT::Reference<WMT::ComputePipelineState> occlusion_sum;
   WMT::Reference<WMT::ComputePipelineState> binary_occlusion_resolve;
+  WMT::Reference<WMT::ComputePipelineState> copy_words;
   // writes pipeline statistics queries' results into their heaps (sum_pipeline_statistics)
   WMT::Reference<WMT::ComputePipelineState> pipeline_statistics_sum;
   // applies a predication region to its draws' and dispatches' arguments (predicate)

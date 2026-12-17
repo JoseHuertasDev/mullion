@@ -163,6 +163,7 @@ struct EncoderData {
   EncoderBarrierState barrier_state;
   // the path of the application's events the pass began in, each name ended by diag::kEventEnd (diag::events)
   const char *event_path = nullptr;
+  Stamp *start_stamps = nullptr;
   Stamp *stamps = nullptr;
   PassOverlap overlap = PassOverlap::Ordered;
   // the commands recorded in a pass of draws, copies or dispatches, counted as they are recorded: what encoding it

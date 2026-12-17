@@ -2550,9 +2550,10 @@ SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out) {
 void
 Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
      const MTLD3D12RootSignature &signature) {
-  // a sampler written after a draw is recorded is not seen by the draw's check (TakeFuller): such a pipeline keeps
-  // every emulation
-  pso.left_out = signature.LateSamplers ? 0 : device->UnusedSamplerEmulations();
+  // Even LateSamplers (volatile/bindless sampler heap) pipelines leave out unused sampler emulations;
+  // command lists record late-sampler PSO patches and ResolveLateSamplers upgrades them at ExecuteCommandLists
+  // if a sampler requiring an omitted emulation is created after recording.
+  pso.left_out = device->UnusedSamplerEmulations();
   pso.archive_key = pso.library_key;
   if (creating_specialized)
     pso.specialized_on = *creating_specialized;

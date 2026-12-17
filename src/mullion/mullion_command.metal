@@ -1062,6 +1062,15 @@ struct VisibilitySlot {
   resolved[i] = results[i] != 0;
 }
 
+// small 4-byte-aligned buffer copy inside an open compute pass so CopyBufferRegion does not split the encoder
+[[kernel]] void copy_words(
+    device const uint *src [[buffer(0)]],
+    device uint *dst [[buffer(1)]],
+    uint i [[thread_position_in_grid]]
+) {
+  dst[i] = src[i];
+}
+
 // a pipeline statistics query's result (D3D12_QUERY_DATA_PIPELINE_STATISTICS or ..._STATISTICS1, `size` counts): the
 // counts known when its work was recorded, plus its GPU draw counts and indirect dispatches
 struct PipelineStatisticsSum {

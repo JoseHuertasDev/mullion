@@ -608,7 +608,10 @@ MTLD3D12CommandAllocatorImpl::AcquireICB(
 }
 
 IndirectComputeCommandData *
-MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount) {
+MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(
+    MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount,
+    wmtcmd_compute_setpso **out_setpso
+) {
   WMTIndirectCommandBufferInfo info;
   info.inherit_buffers = !pCmdSig->UpdateRootArguments;
   info.inherit_pso = 1;
@@ -652,6 +655,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
   cmd_setpso.type = WMTComputeCommandSetPSO;
   cmd_setpso.pso = pPSO->pso;
   cmd_setpso.threadgroup_size = pPSO->threadgroup_size; // not really used
+  if (out_setpso)
+    *out_setpso = &cmd_setpso;
   if (device_->NamesPasses())
     device_->NamePass(encoder_current, pPSO->name, pPSO->pso);
 

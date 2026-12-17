@@ -453,7 +453,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     EncoderData *first = nullptr, *last = nullptr;
     bool open = true;
     for (auto pass = list; pass; pass = pass->next) {
-      bool orders = pass->type == EncoderType::Null && (pass->overlap == PassOverlap::Ordered || pass->stamps);
+      bool orders = pass->type == EncoderType::Null &&
+                    (pass->overlap == PassOverlap::Ordered || pass->stamps || pass->start_stamps);
       if (pass->type != EncoderType::Null && !first && open)
         first = pass;
       open = open && !orders;
@@ -472,6 +473,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     decltype(std::declval<MetalCommandBuffer &>().renderCommandEncoder(std::declval<WMTRenderPassInfo &>())) encoder{};
     WMT::Fence update;
     uint32_t scissors = 0, viewports = 0;
+    decltype(std::declval<MetalCommandBuffer &>().computeCommandEncoder(false)) compute_encoder{};
+    WMT::Fence compute_update;
+    bool compute_concurrent = false;
 
     OpenPass() = default;
     OpenPass(const OpenPass &) = delete;
@@ -485,13 +489,43 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       viewports = 0;
     }
 
+    void
+    EndCompute() {
+      if (compute_encoder.handle) {
+        if (compute_update.handle)
+          compute_encoder.updateFence(compute_update);
+        compute_encoder.endEncoding();
+        compute_encoder = {};
+        compute_update = {};
+        compute_concurrent = false;
+      }
+    }
+
     ~OpenPass() {
       if (encoder.handle) {
         encoder.endEncoding();
         encoder = {};
       }
+      if (compute_encoder.handle) {
+        compute_encoder.endEncoding();
+        compute_encoder = {};
+      }
     }
   };
+
+  static bool
+  ContinuesCompute(const EncoderData *a, const EncoderData *b) {
+    if constexpr (Metal4)
+      return false;
+    if (!a || !b || a->type != EncoderType::Compute || b->type != EncoderType::Compute ||
+        a->stamps || b->start_stamps || b->stamps)
+      return false;
+    auto *x = static_cast<const ComputeEncoderData *>(a), *y = static_cast<const ComputeEncoderData *>(b);
+    if (x->rays || y->rays)
+      return false;
+    return DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&x->cmd_head)) ==
+           DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&y->cmd_head));
+  }
 
   // whether render pass `b`, a list's first, goes on in the encoder of `a`, the last of the list before, as one pass
   // of Metal's: their draws may run in order in one ("the second command list (D) may begin executing work before all
@@ -502,7 +536,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   static bool
   Continues(const EncoderData *a, const EncoderData *b, uint32_t scissors, uint32_t viewports) {
     if (!a || !b || a->type != EncoderType::Render || b->type != EncoderType::Render ||
-        b->overlap == PassOverlap::Ordered || a->stamps || b->stamps)
+        b->overlap == PassOverlap::Ordered || a->stamps || b->stamps || b->start_stamps)
       return false;
     auto x = static_cast<const RenderEncoderData *>(a), y = static_cast<const RenderEncoderData *>(b);
     auto same = [](auto &p, auto &q) {
@@ -1720,8 +1754,11 @@ public:
     // what the lists recorded, which is theirs no longer: the application may record them again at once
     std::vector<EncoderData *> recorded(Count);
     std::vector<Com<MTLD3D12CommandAllocator>> allocators(Count);
+    const uint32_t sampler_emulations = device_->sampler_emulations.load(std::memory_order_acquire);
     for (UINT i = 0; i < Count; i++) {
       auto list = static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i]);
+      if (list->late_left_out & sampler_emulations)
+        list->ResolveLateSamplers(sampler_emulations);
       recorded[i] = list->entry;
       if ((allocators[i] = list->recorded_on))
         allocators[i]->pending++;
@@ -1776,7 +1813,7 @@ public:
     if (profile_)
       for (auto list : recorded)
         for (auto pass = list; pass; pass = pass->next)
-          queries += !!pass->stamps;
+          queries += !!pass->stamps + !!pass->start_stamps;
     // ends the command buffer and waits for it: what the work so far leaves in memory is then there
     auto settle = [&] {
       std::shared_ptr<GPURecordChecks> checks;
@@ -1819,7 +1856,8 @@ public:
     OpenPass open;
     // a list's passes, and those of the list the queue records on. `kept` goes on in the next list's first
     auto encode = [&](auto &encode, EncoderData *current, MTLD3D12CommandAllocator *allocator,
-                      const EncoderData *kept = nullptr, std::span<EncoderData *const> joined = {}) -> void {
+                      const EncoderData *kept = nullptr, std::span<EncoderData *const> joined = {},
+                      EncoderData *next_list_head = nullptr) -> void {
       auto records = record_totals_
                          ? static_cast<MTLD3D12CommandAllocatorImpl *>(allocator)->GPURecordsFor(current) : nullptr;
       // records commands on the queue's list, which is free once what it recorded before has run, as are that
@@ -1862,15 +1900,20 @@ public:
       };
       const uint32_t *decided = nullptr;
       while (current) {
+        if (current->type != EncoderType::Null && current->type != EncoderType::Compute)
+          open.EndCompute();
         // with MULLION_D3D12_ISOLATE set every pass is a command buffer that is waited for, and the trace names each:
         // the last one named is the one the GPU does not finish
         if (isolate) {
+          open.EndCompute();
           settle();
           Trace("pass ", current->id, " of kind ", uint32_t(current->type), " starts");
         }
         // indirect dimensions and bindings are read only after their resolver has finished
-        if (current->type == EncoderType::ComputeParts && static_cast<ComputePartsEncoderData *>(current)->indirect)
+        if (current->type == EncoderType::ComputeParts && static_cast<ComputePartsEncoderData *>(current)->indirect) {
+          open.EndCompute();
           settle();
+        }
         if (record_totals_ && current->type != EncoderType::Render && current->type != EncoderType::Compute)
           SnapshotGPURecords(records, current, "unlabelled", scope.inflight->records);
         scope.inflight->encoders[size_t(current->type)]++;
@@ -1878,14 +1921,16 @@ public:
         typename ProfileBuffer::Pass *profiled = nullptr;
         auto &pool = device_->timestamp_samples;
         // a command buffer has one buffer of samples: when it is full the next begins
-        if (current->stamps && scope.inflight->samples && scope.inflight->sampled.size() == pool.limit) {
+        const size_t stamp_slots = size_t(!!current->start_stamps) + size_t(!!current->stamps);
+        if (stamp_slots && scope.inflight->samples && scope.inflight->sampled.size() + stamp_slots > pool.limit) {
+          open.EndCompute();
           scope.End();
           scope.Start();
           cmdbuf = scope.inflight->cmdbuf;
         }
         // a pass in the open encoder is in its events
         std::string event;
-        if (diag::events && !open.encoder.handle)
+        if (diag::events && !open.encoder.handle && !open.compute_encoder.handle)
           scope.inflight->groups.Enter(cmdbuf, event = queue_events_ + (current->event_path ? current->event_path : ""));
         if (stat_sample_this_commit && !profile_ &&
             (current->type == EncoderType::Clear || current->type == EncoderType::Render ||
@@ -1953,7 +1998,42 @@ public:
             } else if (current->type == EncoderType::ComputeParts) {
               label = "ComputeParts";
             } else if (current->type == EncoderType::Blit) {
+              auto *bd = static_cast<const BlitEncoderData *>(current);
+              uint32_t b2b = 0, fill = 0, t2t = 0, b2t = 0, t2b = 0, other = 0;
+              uint64_t b2b_bytes = 0, fill_bytes = 0;
+              for (auto *c = static_cast<const wmtcmd_base *>(bd->cmd_head.next.ptr); c;
+                   c = static_cast<const wmtcmd_base *>(c->next.ptr)) {
+                switch (c->type) {
+                case WMTBlitCommandCopyFromBufferToBuffer:
+                  b2b++;
+                  b2b_bytes += reinterpret_cast<const wmtcmd_blit_copy_from_buffer_to_buffer *>(c)->copy_length;
+                  break;
+                case WMTBlitCommandFillBuffer:
+                  fill++;
+                  fill_bytes += reinterpret_cast<const wmtcmd_blit_fillbuffer *>(c)->length;
+                  break;
+                case WMTBlitCommandCopyFromTextureToTexture:
+                case WMTBlitCommandCopyTexture:
+                  t2t++;
+                  break;
+                case WMTBlitCommandCopyFromBufferToTexture:
+                case WMTBlitCommandCopyFromScratchToTexture:
+                  b2t++;
+                  break;
+                case WMTBlitCommandCopyFromTextureToBuffer:
+                case WMTBlitCommandCopyFromTextureToScratch:
+                  t2b++;
+                  break;
+                default:
+                  other++;
+                  break;
+                }
+              }
               label = "Blit";
+              detail = str::format(" (b2b=", b2b, ":", b2b_bytes, "B fill=", fill, ":", fill_bytes,
+                                   "B t2t=", t2t, " b2t=", b2t, " t2b=", t2b,
+                                   other ? str::format(" o=", other) : "",
+                                   current->stamps ? " STAMP" : "", ")");
             } else if (current->type == EncoderType::Clear) {
               auto *rd = static_cast<const RenderEncoderData *>(current);
               unsigned rts = 0;
@@ -1993,9 +2073,9 @@ public:
                                    uint32_t(attachment.end_of_encoder_sample_index), diag::Now(), event});
           profiled = &buffer.passes.back();
         }
-        if (current->stamps) {
+        if (current->start_stamps || current->stamps) {
           if (profile_)
-            queries--;
+            queries -= size_t(!!current->start_stamps) + size_t(!!current->stamps);
           Sample(*scope.inflight, current, attachment);
         }
         // what a pass of Metal's waits for and updates, in the order the passes are submitted. one of none orders the
@@ -2010,7 +2090,7 @@ public:
         case EncoderType::ComputeParts:
         case EncoderType::Resolve:
           // a pass that goes on in the open encoder is ordered as the one it goes on in
-          sync = open.encoder.handle ? PassSync{} : NextSync(current);
+          sync = (open.encoder.handle || open.compute_encoder.handle) ? PassSync{} : NextSync(current);
           break;
         default:
           break;
@@ -2023,13 +2103,37 @@ public:
         case EncoderType::Blit:
         case EncoderType::Compute:
         case EncoderType::ComputeParts:
-        case EncoderType::Resolve:
+        case EncoderType::Resolve: {
+          bool keep_pass = current == kept && unresolved_.empty();
+          if constexpr (!Metal4) {
+            if (current->type == EncoderType::Compute && !sparse_mappings && !profile_ && !stat_sample_this_commit &&
+                !record_totals_ && !trace::Heavy(trace::Pass) && !isolate && unresolved_.empty()) {
+              EncoderData *nxt = current->next;
+              bool blocked = false;
+              while (true) {
+                while (nxt && nxt->type == EncoderType::Null) {
+                  if (nxt->stamps || nxt->start_stamps) {
+                    blocked = true;
+                    break;
+                  }
+                  nxt = nxt->next;
+                }
+                if (blocked || nxt || !next_list_head)
+                  break;
+                nxt = next_list_head;
+                next_list_head = nullptr;
+              }
+              if (!blocked && ContinuesCompute(current, nxt))
+                keep_pass = true;
+            }
+          }
           if (!EncodePass(cmdbuf, current, attachment, sparse_mappings, *scope.inflight, records, sync, open,
-                          current == kept && unresolved_.empty(), joined))
+                          keep_pass, joined))
             return;
           // its encoder began with an aliasing barrier the queue carried (OrderAliases)
           order_aliases_ = false;
           break;
+        }
         case EncoderType::AccelerationStructure: {
           // which structures are built is the device's, and another queue's builds change it
           wait_while(gate_->closed, true);
@@ -2251,7 +2355,10 @@ public:
         auto first = passes.size();
         auto pass = recorded[j];
         bool boundary = j < boundaries.size() && boundaries[j];
-        for (bool first_in_list = true; pass && Parallel(pass) && (!pass->stamps || ++stamped <= samples);
+        for (bool first_in_list = true;
+             pass && Parallel(pass) &&
+             (!(pass->stamps || pass->start_stamps) ||
+              (stamped += size_t(!!pass->stamps) + size_t(!!pass->start_stamps)) <= samples);
              pass = pass->next, first_in_list = false) {
           commands += passes.emplace_back(pass, Commands(pass)).second;
           kept.push_back(j + 1 < recorded.size() && joins[j + 1] && pass == ends[j].second);
@@ -2271,7 +2378,26 @@ public:
                                         [](auto &pass) { return pass.first->type; });
           last != passes.rend())
         kept[passes.rend() - last - 1] = false;
+      if constexpr (!Metal4) {
+        if (!sparse_mappings) {
+          size_t prev_comp = ~size_t(0);
+          for (size_t k = 0; k < passes.size(); k++) {
+            auto *p = passes[k].first;
+            if (p->type == EncoderType::Null) {
+              if (p->stamps || p->start_stamps)
+                prev_comp = ~size_t(0);
+            } else if (p->type == EncoderType::Compute) {
+              if (prev_comp != ~size_t(0) && ContinuesCompute(passes[prev_comp].first, p))
+                kept[prev_comp] = 1;
+              prev_comp = k;
+            } else {
+              prev_comp = ~size_t(0);
+            }
+          }
+        }
+      }
       if (commands >= kParallelCommands && passes.size() > 1) {
+        open.EndCompute();
         auto encoded = EncodeParallel(scope, passes, kept, pass_ordered, commands, sparse_mappings);
         if (encoded == Parts::Lost)
           return;
@@ -2289,8 +2415,10 @@ public:
         chain.clear();
         for (auto k = i + 1; k < j && joins[k] && (k == i + 1 || ends[k - 1].first == ends[k - 1].second); k++)
           chain.push_back(ends[k].first);
-        encode(encode, recorded[i], keeps.allocators[i].ptr(), chain.empty() ? nullptr : ends[i].second, chain);
+        encode(encode, recorded[i], keeps.allocators[i].ptr(), chain.empty() ? nullptr : ends[i].second, chain,
+               i + 1 < j ? recorded[i + 1] : nullptr);
       }
+      open.EndCompute();
     }
   };
 
@@ -2522,6 +2650,20 @@ public:
     }
     case EncoderType::Compute: {
       auto data = static_cast<ComputeEncoderData *>(current);
+      if constexpr (!Metal4) {
+        if (open.compute_encoder.handle) {
+          if (open.compute_concurrent) {
+            wmtcmd_compute_memory_barrier barrier{};
+            barrier.type = WMTComputeCommandMemoryBarrier;
+            barrier.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
+            open.compute_encoder.encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&barrier));
+          }
+          open.compute_encoder.encodeCommands(&data->cmd_head);
+          if (!keep)
+            open.EndCompute();
+          break;
+        }
+      }
       if (diag::trace_encoders)
         inflight.physical[WMTMetal4Compute]++;
       // Metal 4: a pass with no label is one call of the bridge's (encodeComputePass)
@@ -2564,6 +2706,14 @@ public:
         encoder.encodeCommands(reinterpret_cast<const wmtcmd_compute_nop *>(&binding));
       }
       encoder.encodeCommands(&data->cmd_head);
+      if constexpr (!Metal4) {
+        if (keep) {
+          open.compute_encoder = encoder;
+          open.compute_update = sync.update;
+          open.compute_concurrent = concurrent;
+          break;
+        }
+      }
       end(encoder);
       break;
     }
@@ -2658,13 +2808,27 @@ public:
       ERR("EndQuery: Metal has no counter sample buffer for a timestamp");
       return;
     }
-    // the profile's sample of the pass's end is the queries' too
-    if (!attachment.sample_buffer)
-      attachment = {inflight.samples, ~0ull /* MTLCounterDontSample */, inflight.sampled.size()};
-    auto &[slot, taken] = inflight.sampled.emplace_back();
-    slot = attachment.end_of_encoder_sample_index;
-    for (auto stamp = pass->stamps; stamp; stamp = stamp->next)
-      taken.push_back({stamp->heap, stamp->query});
+    if (pass->start_stamps) {
+      if (!attachment.sample_buffer)
+        attachment = {inflight.samples, inflight.sampled.size(), ~0ull /* MTLCounterDontSample */};
+      else if (attachment.start_of_encoder_sample_index == ~0ull)
+        attachment.start_of_encoder_sample_index = inflight.sampled.size();
+      auto &[slot, taken] = inflight.sampled.emplace_back();
+      slot = attachment.start_of_encoder_sample_index;
+      for (auto stamp = pass->start_stamps; stamp; stamp = stamp->next)
+        taken.push_back({stamp->heap, stamp->query});
+    }
+    if (pass->stamps) {
+      // the profile's sample of the pass's end is the queries' too
+      if (!attachment.sample_buffer)
+        attachment = {inflight.samples, ~0ull /* MTLCounterDontSample */, inflight.sampled.size()};
+      else if (attachment.end_of_encoder_sample_index == ~0ull)
+        attachment.end_of_encoder_sample_index = inflight.sampled.size();
+      auto &[slot, taken] = inflight.sampled.emplace_back();
+      slot = attachment.end_of_encoder_sample_index;
+      for (auto stamp = pass->stamps; stamp; stamp = stamp->next)
+        taken.push_back({stamp->heap, stamp->query});
+    }
   }
 
   // a resolve into a readback buffer, of the queries as the command buffer's samples so far leave them
@@ -2696,7 +2860,7 @@ public:
     uint64_t sum = 0;
     bool going = false;
     for (size_t i = 0; i + 1 < passes.size() && bounds.size() < parts; i++) {
-      if (passes[i].first->type == EncoderType::Render)
+      if (passes[i].first->type == EncoderType::Render || passes[i].first->type == EncoderType::Compute)
         going = kept[i];
       if ((sum += passes[i].second) * parts >= commands * bounds.size() && !going)
         bounds.push_back(i + 1);
@@ -2711,7 +2875,7 @@ public:
     for (unsigned k = 0; k < parts; k++) {
       auto &samples = (k ? own[k] : *scope.inflight).samples;
       if (!samples && std::any_of(passes.begin() + bounds[k], passes.begin() + bounds[k + 1],
-                                  [](auto &pass) { return pass.first->stamps; }) &&
+                                  [](auto &pass) { return pass.first->stamps || pass.first->start_stamps; }) &&
           !(samples = device_->timestamp_samples.Take(device_->GetMTLDevice(), false, Metal4))) {
         for (auto &part : own)
           if (part.samples)
@@ -2728,7 +2892,7 @@ public:
       if (pass_ordered[i])
         order_next_ = true;
       syncs.push_back(going || pass->type == EncoderType::ResolveTimestamps ? PassSync{} : NextSync(pass));
-      if (pass->type == EncoderType::Render)
+      if (pass->type == EncoderType::Render || pass->type == EncoderType::Compute)
         going = kept[i];
     }
     std::vector<WMT::Reference<MetalCommandBuffer>> buffers(parts);
@@ -2773,11 +2937,11 @@ public:
       std::vector<EncoderData *> chain;
       auto &open = k ? groups[k] : scope.inflight->groups;
       for (auto i = bounds[k]; i < bounds[k + 1] && !lost; i++) {
-        if (diag::events && !render.encoder.handle)
+        if (diag::events && !render.encoder.handle && !render.compute_encoder.handle)
           open.Enter(buffers[k], queue_events_ + (passes[i].first->event_path ? passes[i].first->event_path : ""));
         // the passes that go on in one this opens: the next of each kept pass
         chain.clear();
-        for (auto q = i + 1; kept[i] && !render.encoder.handle && q < bounds[k + 1]; q++)
+        for (auto q = i + 1; kept[i] && !render.encoder.handle && passes[i].first->type == EncoderType::Render && q < bounds[k + 1]; q++)
           if (passes[q].first->type != EncoderType::Null) {
             chain.push_back(passes[q].first);
             if (!kept[q])
@@ -2785,7 +2949,7 @@ public:
           }
         auto pass = passes[i].first;
         WMTSampleBufferAttachmentInfo attachment{};
-        if (pass->stamps)
+        if (pass->start_stamps || pass->stamps)
           Sample(inflight, pass, attachment);
         if (pass->type == EncoderType::ResolveTimestamps)
           ReadBack(inflight, static_cast<const ResolveTimestampsData *>(pass));
@@ -2793,6 +2957,7 @@ public:
                              chain))
           lost = true;
       }
+      render.EndCompute();
     };
     {
       std::lock_guard<mullion::mutex> lock(encode_mutex_);
