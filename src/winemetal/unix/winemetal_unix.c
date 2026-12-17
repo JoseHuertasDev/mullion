@@ -3234,8 +3234,29 @@ _MetalLayer_setColorSpace(void *obj) {
   struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
   CAMetalLayer *layer = (CAMetalLayer *)params->handle;
   enum WMTColorSpace colorspace = params->arg;
-  CFStringRef name = GetColorSpaceName(colorspace);
   params->ret = false;
+  /* On macOS Display P3 panels, explicitly tagging a CAMetalLayer with kCGColorSpaceSRGB
+   * forces WindowServer to fall back from Direct-to-Display to Composited every frame to
+   * perform sRGB -> Display P3 color matching. Leave layer.colorspace as nil for SDR sRGB
+   * (unless explicitly opted out) so macOS can promote fullscreen presentation to Direct. */
+  if (colorspace == WMTColorSpaceSRGB) {
+    static int force_srgb_cs = -1;
+    if (force_srgb_cs < 0)
+      force_srgb_cs = getenv("MULLION_FORCE_SRGB_COLORSPACE") != NULL;
+    if (!force_srgb_cs) {
+      if (layer.colorspace == NULL && !layer.wantsExtendedDynamicRangeContent) {
+        params->ret = true;
+        return STATUS_SUCCESS;
+      }
+      execute_on_main(^{
+        layer.colorspace = nil;
+        layer.wantsExtendedDynamicRangeContent = NO;
+      });
+      params->ret = true;
+      return STATUS_SUCCESS;
+    }
+  }
+  CFStringRef name = GetColorSpaceName(colorspace);
   if (!name)
     return STATUS_SUCCESS;
   CFStringRef current = layer.colorspace ? CGColorSpaceGetName(layer.colorspace) : NULL;

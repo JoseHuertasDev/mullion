@@ -55,6 +55,8 @@ ProbeSupport(ID3D12Device *device, bool want_fg) {
           0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.ptr(), nullptr, IID_PPV_ARGS(&list)
       )))
     return false;
+  if (want_fg && getenv("MULLION_FFX_FRAMEGEN") == nullptr)
+    return false;
   auto ext = GetExt(list.ptr());
   bool ok = ext && (want_fg ? ext->SupportsFrameInterpolation() : ext->SupportsTemporalUpscale());
   list->Close();
