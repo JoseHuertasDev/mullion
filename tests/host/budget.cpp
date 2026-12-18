@@ -33,7 +33,7 @@ main() {
   {
     const uint64_t ws = (uint64_t(16) << 30) / 3 * 2;
     const uint64_t limit = ws / 20 * 19;
-    const uint64_t share = ws / 10000 * 4500;
+    const uint64_t share = ws / 10000 * 3400;
     const uint64_t allocated = uint64_t(3600) << 20;
     const uint64_t warning = mullion::memory::BudgetAt(limit, share, 2, allocated, 0);
     const uint64_t critical = mullion::memory::BudgetAt(limit, share, 4, allocated, 0);
@@ -42,6 +42,26 @@ main() {
       wrong++;
       printf("16 GiB pressure contraction failed: allocated=%llu warning=%llu critical=%llu\n",
              (unsigned long long)allocated, (unsigned long long)warning, (unsigned long long)critical);
+    }
+  }
+  // Warning-pressure contraction on a 16 GiB macOS 27 M1 working set (~12,122 MiB, 34% = ~4,121 MiB) with realistic
+  // free+purgeable available memory (200 MiB) must still pull the budget cleanly below current GPU allocations.
+  {
+    const uint64_t ws = uint64_t(12122) << 20;
+    const uint64_t limit = ws / 20 * 19;
+    const uint64_t share = ws / 10000 * 3400;
+    const uint64_t available = uint64_t(200) << 20;
+    for (uint64_t allocated : {uint64_t(4100) << 20, uint64_t(3000) << 20}) {
+      const uint64_t normal = mullion::memory::BudgetAt(limit, share, 1, allocated, available);
+      const uint64_t warning = mullion::memory::BudgetAt(limit, share, 2, allocated, available);
+      const uint64_t critical = mullion::memory::BudgetAt(limit, share, 4, allocated, available);
+      checked++;
+      if (!(normal >= (uint64_t(4) << 30) && warning < allocated && critical < warning)) {
+        wrong++;
+        printf("16 GiB warning contraction failed: normal=%llu allocated=%llu warning=%llu critical=%llu\n",
+               (unsigned long long)normal, (unsigned long long)allocated, (unsigned long long)warning,
+               (unsigned long long)critical);
+      }
     }
   }
   printf("%u of %u wrong\n", wrong, checked);

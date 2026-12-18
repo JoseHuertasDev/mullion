@@ -63,10 +63,10 @@ Factor(WMT::Device device) {
   static const uint64_t factor = [device] {
     auto value = env::getEnvVar("MULLION_BUDGET_FACTOR");
     if (value.empty()) {
-      // On <= 16 GiB unified-memory Macs (working set <= 13 GiB), cap the default normal-pressure GPU budget at 45%
-      // (~4.8 GiB on 16 GiB) so D3D12 residency managers leave enough unified memory for macOS, Wine/FEX, launchers,
-      // and game CPU heaps while staying above 4 GiB minimum checks.
-      return device.recommendedMaxWorkingSetSize() <= (uint64_t(13) << 30) ? uint64_t(4500) : uint64_t(7000);
+      // On <= 16 GiB unified-memory Macs (working set <= 13 GiB), cap the default normal-pressure GPU budget at 34%
+      // (~4,121 MiB on macOS 27 M1) so D3D12 residency managers leave enough unified memory for macOS, Wine/FEX,
+      // launchers, and game CPU heaps while staying above 4 GiB minimum-VRAM checks.
+      return device.recommendedMaxWorkingSetSize() <= (uint64_t(13) << 30) ? uint64_t(3400) : uint64_t(7000);
     }
     double f = atof(value.c_str());
     if (!(f >= 0.25 && f <= 0.95)) {
@@ -94,12 +94,19 @@ Compute(WMT::Device device, uint64_t &pressure_out) {
   if (!fixed)
     WMTGetMemoryState(&pressure, &available);
   pressure_out = pressure;
-  const uint64_t factor = Factor(device);
-  const uint64_t share = factor == 9500 ? limit : device.recommendedMaxWorkingSetSize() / 10000 * factor;
+  const uint64_t share = NormalBudget(device);
   return BudgetAt(limit, share, pressure, pressure >= 2 ? device.currentAllocatedSize() : 0, available);
 }
 
 } // namespace
+
+uint64_t
+NormalBudget(WMT::Device device) {
+  const uint64_t limit = Limit(device);
+  const uint64_t factor = Factor(device);
+  const uint64_t share = factor == 9500 ? limit : device.recommendedMaxWorkingSetSize() / 10000 * factor;
+  return std::min(limit, share);
+}
 
 uint64_t
 Budget(WMT::Device device) {

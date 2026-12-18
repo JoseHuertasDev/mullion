@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 182
+#define AIRCONV_VERSION 183
 
 #ifdef __cplusplus
 #include <string>
@@ -620,6 +620,9 @@ enum SM50_SHADER_FLAG {
      0 is never loaded (AGXMetalG14G, XPC_ERROR_CONNECTION_INTERRUPTED; before Apple9): geometry and mesh stages load
      it once */
   SM50_SHADER_FLAG_TOUCH_INDIRECT_BUFFERS = 1 << 14,
+  /* no placement-sparse typed texel buffer view has been created on the device: typed buffer loads/stores omit the
+     non-inlined mullion.sparse_texel_read / write fallback path */
+  SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER = 1 << 15,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */

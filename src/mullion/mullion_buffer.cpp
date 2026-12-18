@@ -59,16 +59,18 @@ BufferAllocation::BufferAllocation(
   kept_ = heartbeat::Keep(obj_, info_.length);
 };
 
-BufferAllocation::BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t offset) :
-    info_{.length = length, .options = Buffer::placement_options},
+BufferAllocation::BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t offset, bool private_storage) :
+    info_{.length = length, .options = Buffer::placement_options(private_storage)},
     flags_(BufferAllocationFlag::AllocatedOnHeap),
     suballocation_size_(length) {
+  if (private_storage)
+    flags_.set(BufferAllocationFlag::CpuInvisible);
   fenceTrackers.resize(suballocation_count_);
   obj_ = heap.newBuffer(info_, offset);
   if (diag::profile && obj_)
     diag::Write(diag::Line("buffer", diag::Now(), obj_.handle, info_.length));
   gpuAddress_ = info_.gpu_address;
-  mappedMemory_ = info_.memory.get_accessible_or_null();
+  mappedMemory_ = private_storage ? nullptr : info_.memory.get_accessible_or_null();
 }
 
 BufferAllocation::BufferAllocation(
@@ -245,8 +247,8 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t names, std::shared_
 };
 
 Rc<BufferAllocation>
-Buffer::place(WMT::Heap heap, uint64_t offset) {
-  return new BufferAllocation(length_, heap, offset);
+Buffer::place(WMT::Heap heap, uint64_t offset, bool private_storage) {
+  return new BufferAllocation(length_, heap, offset, private_storage);
 }
 
 Rc<BufferAllocation>

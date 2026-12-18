@@ -370,14 +370,25 @@ _CacheReader_alloc_init(void *obj) {
   return 0;
 }
 
+static void
+append_cache_env(NSMutableData *key) {
+  const char *skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP"));
+  if (skip)
+    [key appendBytes:skip length:strlen(skip)];
+  const char *temp_o2 = getenv("DXMT_TEMP_O2");
+  if (temp_o2) {
+    static const char tag[] = "\0o2=";
+    [key appendBytes:tag length:sizeof(tag) - 1];
+    [key appendBytes:temp_o2 length:strlen(temp_o2)];
+  }
+}
+
 int
 _CacheReader_get(void *obj) {
   struct unixcall_cache_get *params = obj;
   NSMutableData *key = [[NSMutableData alloc] initWithBytes:&params->key_length length:sizeof(params->key_length)];
   [key appendBytes:params->key.ptr length:params->key_length];
-  const char *skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP"));
-  if (skip)
-    [key appendBytes:skip length:strlen(skip)];
+  append_cache_env(key);
   CacheReader *reader = (CacheReader *)params->cache;
   params->ret_data = (obj_handle_t)[reader get:key];
   [key release];
@@ -399,9 +410,7 @@ _CacheWriter_set(void *obj) {
   // airconv reads the Unix environment, which Windows environment changes do not update
   NSMutableData *key = [[NSMutableData alloc] initWithBytes:&params->key_length length:sizeof(params->key_length)];
   [key appendBytes:params->key.ptr length:params->key_length];
-  const char *skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP"));
-  if (skip)
-    [key appendBytes:skip length:strlen(skip)];
+  append_cache_env(key);
   CacheWriter *writer = (CacheWriter *)params->cache;
   [writer set:key value:(dispatch_data_t)params->value_data];
   [key release];

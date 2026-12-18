@@ -510,12 +510,12 @@ public:
   }
 
   // a view min-LOD clamp past the view's last mip removes every mip (D3D11.3 5.8.5), so a sample returns 0; the
-  // runtime stores the mip count for such a clamp
+  // runtime stores 32.0f (past D3D12_REQ_MIP_LEVELS = 15) as a sentinel for such a clamp so shaders need no
+  // texture query to detect it
   llvm::Value *
   ClampSample(const TextureResourceHandle &Tex, llvm::Value *Value) {
-    auto Mips = air.CreateTextureQuery(Tex.Texture, Tex.Handle, llvm::air::Texture::num_mip_levels, ir.getInt32(0));
     auto Empty = ir.CreateFCmpOGE(
-        DecodeTextureMinLODClamp(Tex.Metadata), air.CreateConvertToFloat(Mips, llvm::air::Signedness::Unsigned)
+        DecodeTextureMinLODClamp(Tex.Metadata), llvm::ConstantFP::get(air.getFloatTy(), 32.0f)
     );
     return ir.CreateSelect(Empty, llvm::Constant::getNullValue(Value->getType()), Value);
   }

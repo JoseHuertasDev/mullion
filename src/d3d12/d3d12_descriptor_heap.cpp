@@ -159,6 +159,7 @@ class MTLD3D12DescriptorHeapImpl final : public MTLD3D12Pageable<MTLD3D12Descrip
   Rc<Buffer> buffer_;
   ShaderVisibleDescriptorGPUStorage *mapped_argument_buffer_ = nullptr;
   uint64_t argument_buffer_gpu_address_ = 0;
+  std::atomic<bool> has_sparse_texel_buffer_{false};
 
 public:
   MTLD3D12DescriptorHeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12DescriptorHeap>(pDevice) {}
@@ -342,6 +343,12 @@ public:
         uint32_t low = buffer_view.gpu_resource_id
             ? uint32_t(first)
             : (SM50_TEXEL_BUFFER_METADATA_SPARSE | uint32_t(ORIGINAL_FORMAT(UAVBuffer->pixelFormat(View))));
+        if (!buffer_view.gpu_resource_id) {
+          has_sparse_texel_buffer_.store(true, std::memory_order_release);
+          if ((desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
+              (SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER & ~device_->sampler_emulations))
+            device_->sampler_emulations |= SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER;
+        }
         gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
         gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | low;
         gpu_storage.UAVTexelBuffer.padding[0] = UAVBuffer->current()->gpuAddress();
@@ -394,6 +401,12 @@ public:
         uint32_t low = buffer_view.gpu_resource_id
             ? uint32_t(first)
             : (SM50_TEXEL_BUFFER_METADATA_SPARSE | uint32_t(ORIGINAL_FORMAT(Buffer->pixelFormat(View))));
+        if (!buffer_view.gpu_resource_id) {
+          has_sparse_texel_buffer_.store(true, std::memory_order_release);
+          if ((desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
+              (SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER & ~device_->sampler_emulations))
+            device_->sampler_emulations |= SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER;
+        }
         gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
         gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | low;
         gpu_storage.UAVTexelBuffer.padding[1] = Buffer->current()->gpuAddress() + Slice.byteOffset;
@@ -513,6 +526,16 @@ public:
     return descriptors_[Index];
   }
 
+  uint64_t
+  GetGPUAddress() const override {
+    return argument_buffer_gpu_address_;
+  }
+
+  UINT
+  GetDescriptorCount() const override {
+    return desc_.NumDescriptors;
+  }
+
   static std::tuple<MTLD3D12DescriptorHeapImpl *, UINT>
   Find(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
     auto [heap, index] = GetShaderVisibleDescriptorHeap(pDevice, Handle);
@@ -533,6 +556,20 @@ public:
         &pHeapTo->mapped_argument_buffer_[DescriptorTo], &mapped_argument_buffer_[From],
         CopyCount * sizeof(mapped_argument_buffer_[0])
     );
+    if (has_sparse_texel_buffer_.load(std::memory_order_acquire)) {
+      for (UINT i = DescriptorTo; i < DescriptorTo + CopyCount; i++) {
+        auto type = pHeapTo->descriptors_[i].type;
+        if ((type == ShaderVisibleDescriptorType::SRVTexelBuffer ||
+             type == ShaderVisibleDescriptorType::UAVTexelBuffer) &&
+            (pHeapTo->mapped_argument_buffer_[i].UAVTexelBuffer.metadata & SM50_TEXEL_BUFFER_METADATA_SPARSE)) {
+          pHeapTo->has_sparse_texel_buffer_.store(true, std::memory_order_release);
+          if ((pHeapTo->desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
+              (SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER & ~device_->sampler_emulations))
+            device_->sampler_emulations |= SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER;
+          break;
+        }
+      }
+    }
   }
 
   // whether the heap has `Count` descriptors from `First`, and any: a run Direct3D defines
@@ -641,6 +678,7 @@ class MTLD3D12SamplerDescriptorHeapImpl final : public MTLD3D12Pageable<MTLD3D12
   D3D12_DESCRIPTOR_HEAP_DESC desc_;
 
   std::vector<Rc<Sampler>> samplers_;
+  std::vector<uint32_t> slot_emulations_;
 
   Rc<Buffer> buffer_;
   SamplerGPUStorage *mapped_argument_buffer_ = nullptr;
@@ -679,6 +717,7 @@ public:
       return FAIL(E_INVALIDARG);
     }
     samplers_.resize(pDesc->NumDescriptors);
+    slot_emulations_.resize(pDesc->NumDescriptors);
 
     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
       buffer_ = new Buffer(samplers_.size() * 2 * sizeof(SamplerGPUStorage), device_->GetMTLDevice());
@@ -720,6 +759,7 @@ public:
       if (FAILED(hr))
         return hr;
       std::fill(samplers_.begin() + 1, samplers_.end(), samplers_[0]);
+      std::fill(slot_emulations_.begin() + 1, slot_emulations_.end(), slot_emulations_[0]);
       std::fill_n(mapped_argument_buffer_ + 1, samplers_.size() - 1, mapped_argument_buffer_[0]);
     }
 
@@ -778,7 +818,9 @@ public:
     if (FAILED(hr))
       return hr;
     auto &sampler = cached.sampler;
-    if (cached.emulations & ~device_->sampler_emulations)
+    slot_emulations_[Index] = cached.emulations;
+    if ((desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
+        (cached.emulations & ~device_->sampler_emulations))
       device_->sampler_emulations |= cached.emulations;
     if (trace::On(trace::Shader) &&
         (cached.emulations || (D3D12_DECODE_IS_ANISOTROPIC_FILTER(pDesc->Filter) && pDesc->MipLODBias != 0)))
@@ -809,10 +851,18 @@ public:
     if (uint64_t(From) + CopyCount > samplers_.size() || uint64_t(DescriptorTo) + CopyCount > pHeapTo->samplers_.size())
       return;
     std::copy_n(samplers_.begin() + From, CopyCount, pHeapTo->samplers_.begin() + DescriptorTo);
+    std::copy_n(slot_emulations_.begin() + From, CopyCount, pHeapTo->slot_emulations_.begin() + DescriptorTo);
     std::copy_n(mapped_argument_buffer_ + From, CopyCount, pHeapTo->mapped_argument_buffer_ + DescriptorTo);
     std::copy_n(borders_ + From, CopyCount, pHeapTo->borders_ + DescriptorTo);
     for (UINT i = DescriptorTo; i < DescriptorTo + CopyCount; i++)
       pHeapTo->mapped_argument_buffer_[i].border = pHeapTo->BorderAddress(i);
+    if (pHeapTo->desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+      uint32_t copied = 0;
+      for (UINT i = DescriptorTo; i < DescriptorTo + CopyCount; i++)
+        copied |= pHeapTo->slot_emulations_[i];
+      if (copied & ~device_->sampler_emulations)
+        device_->sampler_emulations |= copied;
+    }
   }
 };
 

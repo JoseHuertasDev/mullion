@@ -505,6 +505,20 @@ public:
   // with D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, a directly indexed sampler heap), later than a draw can
   // check what the device's samplers need (MTLD3D12PipelineState::left_out)
   bool LateSamplers = false;
+  // bounded CBV/SRV/UAV descriptor table layout for queue-time buffer-read tracking during blit/render coalescing
+  struct ResourceTableRange {
+    uint32_t offset;
+    uint32_t count;
+    D3D12_DESCRIPTOR_RANGE_TYPE type;
+  };
+  struct ResourceTableSlot {
+    uint32_t slot;
+    uint32_t first_range;
+    uint32_t range_count;
+  };
+  bool HasUnboundedBufferTable = false;
+  std::vector<ResourceTableRange> ResourceTableRanges;
+  std::vector<ResourceTableSlot> ResourceTableSlots;
   // the root argument holding the lock table of 64-bit atomics (MTLD3D12Device::GetAtomicLocks), in every one
   uint32_t AtomicLocksQword;
   // the most any root signature uploads: a qword per parameter (a DWORD of root cost at least), then the two heaps and
@@ -887,11 +901,13 @@ public:
     std::unordered_set<std::shared_ptr<Reached>> values;
   } fences;
 
-  // what the device's samplers have needed of kSamplerEmulations: a border color Metal lacks (PopulateWMTSamplerInfo),
-  // a minimum or maximum filter Metal's sampler does not apply (mullion::Sampler). pipelines made from now on emulate
-  // it (MTLD3D12PipelineState::left_out)
+  // what the device's samplers/views have needed of kSamplerEmulations: a border color Metal lacks
+  // (PopulateWMTSamplerInfo), a minimum or maximum filter Metal's sampler does not apply (mullion::Sampler), or a
+  // placement-sparse typed texel buffer view (AddShaderResourceView/AddUnorderedAccessView). pipelines made from now on
+  // emulate it (MTLD3D12PipelineState::left_out)
   static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
-                                                 SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS;
+                                                 SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
+                                                 SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER;
   std::atomic<unsigned> sampler_emulations{0};
   uint32_t
   UnusedSamplerEmulations() const {

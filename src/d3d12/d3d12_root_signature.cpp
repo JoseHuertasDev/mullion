@@ -712,6 +712,41 @@ public:
     SlotQwordOffsets = qword_offsets_.data();
     SlotTypes = slot_types_.data();
     SlotConstants = slot_constants_.data();
+    // Bounded CBV/SRV/UAV descriptor table layout for queue-time buffer-read tracking.
+    // All root signature versions (1.0, 1.1, 1.2) are normalized into `desc` (desc_1_1_.Desc_1_1).
+    constexpr uint32_t kMaxTrackedRangeDescriptors = 1024;
+    HasUnboundedBufferTable = (ResourceHeapQword != ~0u);
+    ResourceTableRanges.clear();
+    ResourceTableSlots.clear();
+    for (UINT i = 0; i < desc.NumParameters && i < ParameterSlots; i++) {
+      const auto &parameter = desc.pParameters[i];
+      if (parameter.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+        continue;
+      const uint32_t first_range = uint32_t(ResourceTableRanges.size());
+      uint32_t next_offset = 0;
+      uint32_t slot_total = 0;
+      for (UINT j = 0; j < parameter.DescriptorTable.NumDescriptorRanges; j++) {
+        const auto &range = parameter.DescriptorTable.pDescriptorRanges[j];
+        if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
+          break;
+        const uint32_t offset = range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+                                    ? next_offset
+                                    : range.OffsetInDescriptorsFromTableStart;
+        if (range.NumDescriptors == UINT_MAX || range.NumDescriptors > kMaxTrackedRangeDescriptors ||
+            range.NumDescriptors > UINT32_MAX - offset || slot_total + range.NumDescriptors > kMaxTrackedRangeDescriptors * 2) {
+          HasUnboundedBufferTable = true;
+          break;
+        }
+        if (range.NumDescriptors > 0) {
+          ResourceTableRanges.push_back({offset, range.NumDescriptors, range.RangeType});
+          slot_total += range.NumDescriptors;
+        }
+        next_offset = offset + range.NumDescriptors;
+      }
+      const uint32_t range_count = uint32_t(ResourceTableRanges.size()) - first_range;
+      if (range_count > 0)
+        ResourceTableSlots.push_back({i, first_range, range_count});
+    }
     // the first parameter of constants a pixel shader can read, which a pipeline is specialized on
     for (UINT i = 0; i < desc.NumParameters && i < ParameterSlots; i++) {
       auto visibility = desc.pParameters[i].ShaderVisibility;

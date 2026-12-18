@@ -118,21 +118,38 @@ public:
     }
     buffer = new Buffer(length, device_->GetMTLDevice());
 
+    const bool create_not_resident = !pHeap && !Reserved && (HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT);
     Flags<BufferAllocationFlag> flags;
+    if (create_not_resident)
+      flags.set(BufferAllocationFlag::CreateNotResident);
     if (Reserved)
       buffer->rename(buffer->allocate(flags, device_->GetSparsePageSize()));
     else if (memory)
       buffer->rename(buffer->allocate(flags, 0, std::move(memory)));
     else if (pHeap)
-      buffer->rename(buffer->place(pHeap->heap, Offset));
-    else
+      buffer->rename(buffer->place(pHeap->heap, Offset, pHeap->private_storage));
+    else {
+      if (!IsCpuVisibleHeap(pHeapProps) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED))
+        flags.set(BufferAllocationFlag::CpuInvisible);
+      else if (pHeapProps->Type == D3D12_HEAP_TYPE_UPLOAD ||
+               pHeapProps->Type == sdk::D3D12_HEAP_TYPE_GPU_UPLOAD ||
+               (pHeapProps->Type == D3D12_HEAP_TYPE_CUSTOM &&
+                pHeapProps->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE))
+        flags.set(BufferAllocationFlag::CpuWriteCombined);
       buffer->rename(buffer->allocate(flags));
+    }
     if (!buffer->current()->buffer())
       return FAIL(E_OUTOFMEMORY);
     if (!pHeap && !Reserved) {
       residency_bytes_ = buffer->current()->info().length;
       device_->resource_stats.committed_buffers.fetch_add(1, std::memory_order_relaxed);
       device_->resource_stats.committed_buffer_bytes.fetch_add(int64_t(residency_bytes_), std::memory_order_relaxed);
+      if (create_not_resident) {
+        residency_ref_.store(0, std::memory_order_relaxed);
+        device_->PooledMemory(int64_t(residency_bytes_));
+        device_->resource_stats.evicted_objects.fetch_add(1, std::memory_order_relaxed);
+        device_->resource_stats.evicted_bytes.fetch_add(int64_t(residency_bytes_), std::memory_order_relaxed);
+      }
     }
     device_->RegisterResidencyAndVA(buffer->current());
     if ((imported_ = pHeap && pHeap->memory))
@@ -403,7 +420,9 @@ CreatePlacedBuffer(
     return FAIL(E_INVALIDARG);
 
   if (!pHeap->memory && pHeap->fitting_buffer_width.load(std::memory_order_relaxed) != pDesc->Width) {
-    auto native = pDevice->GetMTLDevice().heapBufferSizeAndAlign(pDesc->Width, Buffer::placement_options);
+    auto native = pDevice->GetMTLDevice().heapBufferSizeAndAlign(
+        pDesc->Width, Buffer::placement_options(pHeap->private_storage)
+    );
     if (!native.align || Offset % native.align || native.size > align(heap_desc.SizeInBytes, heap_desc.Alignment) - Offset)
       return FAIL(E_INVALIDARG);
     // every valid offset is a multiple of placement and the Metal heap ends on that boundary

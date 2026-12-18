@@ -1951,7 +1951,8 @@ void
 Converter::WriteTexel(
     const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *Value
 ) {
-  if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range) {
+  if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range &&
+      !air.Has(SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER)) {
     auto From = ir.GetInsertBlock();
     auto Done = SplitAtInsertPoint(ir, From);
     auto SparseBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
@@ -1978,7 +1979,8 @@ Converter::ReadTexel(
     const TextureResourceHandle &Tex, llvm::Value *Address, llvm::Value *ArrayIndex, llvm::Value *SampleIndex,
     llvm::Value *Level, mask_t Used
 ) {
-  if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range) {
+  if (Tex.Logical == llvm::air::Texture::texture_buffer && Tex.Range &&
+      !air.Has(SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER)) {
     auto From = ir.GetInsertBlock();
     auto Done = SplitAtInsertPoint(ir, From);
     auto SparseBB = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
@@ -2121,10 +2123,12 @@ Converter::TexelAddress(
   llvm::Value *OOB = nullptr;
   if (Tex.Logical == llvm::air::Texture::texture_buffer) {
     OOB = ir.CreateICmpUGE(ir.CreateAdd(Address, OffsetValue), DecodeTextureBufferElement(Tex.Metadata));
-    auto Sparse = DecodeTextureBufferSparse(Tex.Metadata);
     auto Texels = ir.CreateSelect(DecodeTextureBufferRGB32(Tex.Metadata), air.getInt(3), air.getInt(1));
     auto HWAddr = ir.CreateAdd(ir.CreateMul(Address, Texels), DecodeTextureBufferOffset(Tex.Metadata));
-    Address = ir.CreateSelect(Sparse, Address, HWAddr);
+    if (!air.Has(SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER))
+      Address = ir.CreateSelect(DecodeTextureBufferSparse(Tex.Metadata), Address, HWAddr);
+    else
+      Address = HWAddr;
   } else if (!Tex.IsUAV && Level && Info.is_mipmaped) {
     // the view keeps the mip that holds its min-LOD clamp and every smaller one, and has no mip past its last ("out
     // of the range [0...(num miplevels in resource-1)]", ld): Metal reads a texture of one mip at any level as that mip

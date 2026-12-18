@@ -12,12 +12,15 @@ uint64_t Limit(WMT::Device device);
 // whether the macOS release faults on going past recommendedMaxWorkingSetSize (macOS 26 and earlier)
 bool OverLimitPanics();
 
-// the budget an application is told (DXGI's QueryVideoMemoryInfo): Limit while macOS has memory to spare, and less as
-// it runs short, as Windows lowers a budget under memory pressure so a game shrinks its pools before the system pages
-// (BudgetAt, mullion_budget.hpp). Asked of macOS at most every 250 ms, since a game polls it each frame
-// (MULLION_MEMORY_BUDGET=fixed keeps it at Limit). The budget at normal pressure is 0.7 of
-// recommendedMaxWorkingSetSize, for a game that fills whatever it is told it has; MULLION_BUDGET_FACTOR=f (0.25 to
-// 0.95) makes it f, and the lower budgets of pressure scale from it
+// the normal-pressure budget for `device`: 34% of recommendedMaxWorkingSetSize on <= 16 GiB unified-memory Macs
+// (working set <= 13 GiB, ~4.12 GiB on macOS 27 M1), 70% on larger Macs, or MULLION_BUDGET_FACTOR (0.25 to 0.95)
+// when set, capped at Limit(device)
+uint64_t NormalBudget(WMT::Device device);
+
+// the budget an application is told (DXGI's QueryVideoMemoryInfo): NormalBudget while macOS has memory to spare, and
+// less as it runs short, as Windows lowers a budget under memory pressure so a game shrinks its pools before the
+// system pages (BudgetAt, mullion_budget.hpp). Asked of macOS at most every 250 ms, since a game polls it each frame
+// (MULLION_MEMORY_BUDGET=fixed keeps it at NormalBudget)
 uint64_t Budget(WMT::Device device);
 
 // whether the budget is lowered for memory pressure (Budget), when nothing more is held back for reuse

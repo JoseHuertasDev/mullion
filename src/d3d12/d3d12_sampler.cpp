@@ -132,11 +132,27 @@ PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLE
     c[i] = IntegerBorder ? double(std::bit_cast<uint32_t>(Desc.BorderColor[i])) : Desc.BorderColor[i];
   bool border = Desc.AddressU == D3D12_TEXTURE_ADDRESS_MODE_BORDER || Desc.AddressV == D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
                 Desc.AddressW == D3D12_TEXTURE_ADDRESS_MODE_BORDER;
-  bool black = !c[0] && !c[1] && !c[2], white = c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1;
-  InfoOut.border_color = !border || white     ? WMTSamplerBorderColorOpaqueWhite
-                         : black && c[3] == 1 ? WMTSamplerBorderColorOpaqueBlack
-                                              : WMTSamplerBorderColorTransparentBlack;
-  bool custom = border && !white && !(black && (c[3] == 0 || c[3] == 1));
+  bool custom;
+  if (border && D3D12_DECODE_IS_COMPARISON_FILTER(Desc.Filter)) {
+    // D3D12 comparison filters only ever read channel 0 (R) of BorderColor; e.g. shadow-map samplers with
+    // (1, 0, 0, 0) or (0, 0, 0, 1) match Metal's OpaqueWhite / TransparentBlack without custom border emulation
+    if (c[0] == 0.0) {
+      InfoOut.border_color = WMTSamplerBorderColorTransparentBlack;
+      custom = false;
+    } else if (c[0] == 1.0) {
+      InfoOut.border_color = WMTSamplerBorderColorOpaqueWhite;
+      custom = false;
+    } else {
+      InfoOut.border_color = WMTSamplerBorderColorTransparentBlack;
+      custom = true;
+    }
+  } else {
+    bool black = !c[0] && !c[1] && !c[2], white = c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1;
+    InfoOut.border_color = !border || white     ? WMTSamplerBorderColorOpaqueWhite
+                           : black && c[3] == 1 ? WMTSamplerBorderColorOpaqueBlack
+                                                : WMTSamplerBorderColorTransparentBlack;
+    custom = border && !white && !(black && (c[3] == 0 || c[3] == 1));
+  }
 
   InfoOut.support_argument_buffers = true;
   InfoOut.normalized_coords = true;

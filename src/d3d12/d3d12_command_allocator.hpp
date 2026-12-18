@@ -20,6 +20,7 @@
 
 #include "d3d12_pageable.hpp"
 #include <deque>
+#include <type_traits>
 #include "airconv_ray.h"
 #include "mullion_command_clear.hpp"
 #include "mullion_command_feedback.hpp"
@@ -157,6 +158,39 @@ struct GPURecording;
 struct GPUListRecords;
 struct GPURecordChecks;
 struct GPURecordTotals;
+
+// Allocator-backed linked-list nodes for queue-time hazard-verified Blit/Render coalescing.
+struct BufferReadRange {
+  BufferReadRange *next = nullptr;
+  uint64_t va_start = 0, va_end = 0;
+};
+
+struct DescriptorTableRef {
+  DescriptorTableRef *next = nullptr;
+  MTLD3D12DescriptorHeap *heap = nullptr;
+  uint64_t gpu_handle = 0;
+  const MTLD3D12RootSignature *rootsig = nullptr;
+  uint32_t slot = 0;
+};
+
+struct B2BCopyRange {
+  B2BCopyRange *next = nullptr;
+  uint64_t dst_start = 0, dst_end = 0, src_start = 0, src_end = 0;
+};
+
+// D3D12-extended Render/Blit encoder payloads (trivial extra fields; allocated by AllocatePass).
+struct D3D12RenderEncoderData : RenderEncoderData {
+  bool read_trackable = false;
+  bool aliasing_after = false;
+  BufferReadRange *buffer_reads = nullptr;
+  DescriptorTableRef *table_refs = nullptr;
+};
+
+struct D3D12BlitEncoderData : BlitEncoderData {
+  bool pure_b2b = true;
+  bool aliasing_before = false;
+  B2BCopyRange *b2b_copies = nullptr;
+};
 std::shared_ptr<GPURecordTotals> CreateGPURecordTotals();
 void SnapshotGPURecords(
     const GPUListRecords *List, EncoderData *Pass, const std::string &Label, std::shared_ptr<GPURecordChecks> &Checks
@@ -263,6 +297,9 @@ private:
   std::vector<std::shared_ptr<AccelerationStructure>> acceleration_structures_;
   // and the inputs they kept, which a rebuilt structure replaces
   std::vector<std::shared_ptr<const AccelerationStructureInputs>> acceleration_structure_inputs_;
+  // descriptor heaps and root signatures referenced by DescriptorTableRef nodes, kept alive until Reset/completion
+  std::vector<Com<MTLD3D12DescriptorHeap>> tracked_heaps_;
+  std::vector<Com<MTLD3D12RootSignature, false>> tracked_rootsigs_;
 
   WMT::Reference<WMT::ComputePipelineState> d24_copy_pso_[2];
   RGB32Copy<MTLD3D12CommandAllocatorImpl, WMTComputeCommandSetScratch> rgb32_copy_{*this};
@@ -404,10 +441,40 @@ public:
     settle_after_ = encoder_current;
   }
 
+  void
+  RetainDescriptorHeap(MTLD3D12DescriptorHeap *heap) {
+    if (!heap)
+      return;
+    for (const auto &h : tracked_heaps_)
+      if (h.ptr() == heap)
+        return;
+    tracked_heaps_.emplace_back(heap);
+  }
+
+  void
+  RetainRootSignature(MTLD3D12RootSignature *rootsig) {
+    if (!rootsig)
+      return;
+    for (const auto &r : tracked_rootsigs_)
+      if (r.ptr() == rootsig)
+        return;
+    tracked_rootsigs_.emplace_back(rootsig);
+  }
+
   HRESULT
   StartRecord(EncoderData **pStartEncoder) {
     if (encoder_last)
       return FAIL(E_INVALIDARG);
+    if (encoder_lists_.empty()) {
+      if (pending.load(std::memory_order_acquire)) {
+        if (!tracked_heaps_.empty())
+          OutlastCommandQueues(device_, std::make_shared<decltype(tracked_heaps_)>(std::move(tracked_heaps_)));
+        if (!tracked_rootsigs_.empty())
+          OutlastCommandQueues(device_, std::make_shared<decltype(tracked_rootsigs_)>(std::move(tracked_rootsigs_)));
+      }
+      tracked_heaps_.clear();
+      tracked_rootsigs_.clear();
+    }
     *pStartEncoder = encoder_last = &encoder_lists_.emplace_back(EncoderType::Null, nullptr);
     // a list's start orders nothing: the lists of one ExecuteCommandLists may overlap, each call's work follows all of
     // the call before (MTLD3D12CommandQueue's Commit), and a list ends with what orders the next where it must (Close)
@@ -500,7 +567,10 @@ public:
   template <typename T>
   T *
   AllocatePass() {
-    auto p = (new (AllocateCPUHeap(sizeof(T), alignof(T))) T());
+    using AllocT = std::conditional_t<
+        std::is_same_v<T, RenderEncoderData>, D3D12RenderEncoderData,
+        std::conditional_t<std::is_same_v<T, BlitEncoderData>, D3D12BlitEncoderData, T>>;
+    auto p = (new (AllocateCPUHeap(sizeof(AllocT), alignof(AllocT))) AllocT());
     p->id = ++passes_;
     p->event_path = event;
     encoder_current = p;
@@ -539,11 +609,13 @@ public:
     return *storage;
   }
 
-  template <typename cmd_struct>
+  template <typename cmd_struct, bool TrackedB2B = false>
   cmd_struct &
   EncodeBlitCommand() {
     assert(encoder_current->type == EncoderType::Blit);
-    auto encoder = static_cast<BlitEncoderData *>(encoder_current);
+    auto encoder = static_cast<D3D12BlitEncoderData *>(encoder_current);
+    if constexpr (!TrackedB2B)
+      encoder->pure_b2b = false;
     auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
     encoder->cmd_tail->next.set(storage);
     encoder->cmd_tail = (wmtcmd_base *)storage;

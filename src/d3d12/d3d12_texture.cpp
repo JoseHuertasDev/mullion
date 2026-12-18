@@ -699,9 +699,13 @@ public:
       // a small texture's memory is the kernel's to wire quickly, and Metal suballocates it where the device's count
       // shows nothing: only textures of 256 KiB and more are pooled. committed RTs and DSVs without CREATE_NOT_ZEROED
       // are also pooled and lazily zeroed if read before a full clear or discard
+      const bool create_not_resident =
+          !pHeap && !pTexture && !Reserved && (HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT);
+      if (create_not_resident && !plane)
+        residency_ref_.store(0, std::memory_order_relaxed);
       const bool target =
           desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
-      bool pooled = poolable_ && !pHeap && !Reserved && !pTexture && planes == 1 &&
+      bool pooled = poolable_ && !pHeap && !Reserved && !pTexture && !create_not_resident && planes == 1 &&
                           flags.test(TextureAllocationFlag::CpuInvisible) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED) &&
                           ((HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) || target) &&
                           !(desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
@@ -741,8 +745,14 @@ public:
         if (!plane)
           device_->resource_stats.committed_textures.fetch_add(1, std::memory_order_relaxed);
         device_->resource_stats.committed_texture_bytes.fetch_add(int64_t(tex_bytes), std::memory_order_relaxed);
+        if (create_not_resident) {
+          device_->PooledMemory(int64_t(tex_bytes));
+          if (!plane)
+            device_->resource_stats.evicted_objects.fetch_add(1, std::memory_order_relaxed);
+          device_->resource_stats.evicted_bytes.fetch_add(int64_t(tex_bytes), std::memory_order_relaxed);
+        }
       }
-      if (!pHeap && !resident)
+      if (!pHeap && !resident && !create_not_resident)
         device_->RegisterResidency(storage->current()->texture());
       if (deferred_format_view && planes == 1 && !plane) {
         cast_twin_eligible_ = true;
@@ -898,7 +908,8 @@ public:
         twin->rename(twin->allocate(cast_twin_flags_));
         if (!twin->current()->texture())
           return FAIL(E_OUTOFMEMORY);
-        device_->RegisterResidency(twin->current()->texture());
+        if (residency_ref_.load(std::memory_order_acquire) > 0)
+          device_->RegisterResidency(twin->current()->texture());
         twin->cast_owner = tex;
         tex->cast_twin = std::move(twin);
       }
@@ -968,7 +979,8 @@ public:
     planes->rename(planes->allocate(flags));
     if (!planes->current()->texture())
       return FAIL(E_OUTOFMEMORY);
-    device_->RegisterResidency(planes->current()->texture());
+    if (residency_ref_.load(std::memory_order_acquire) > 0)
+      device_->RegisterResidency(planes->current()->texture());
     planes->plane_count = desc_.SampleDesc.Count;
     planes->centered = texture->centered;
     planes->paired = texture->paired;
@@ -1550,10 +1562,10 @@ public:
     // into the view's mip numbering, keeping the fraction (D3D12_TEX2D_SRV: a clamp of 0.5 is not 0)
     ResourceMinLODClamp -= view_descriptor.firstMiplevel;
     // a clamp past the view's last mip removes every mip of the view (D3D11.3 5.8.5), and a load of any reads zeros:
-    // Windows has that with the clamp counted in 256ths, rounded (vkd3d-proton, test_view_min_lod). the count of the
-    // view's mips stands for such a clamp: every mip is below it
+    // Windows has that with the clamp counted in 256ths, rounded (vkd3d-proton, test_view_min_lod). 32.0f (past
+    // D3D12_REQ_MIP_LEVELS = 15) stands for such a clamp so ClampSample needs no num_mip_levels texture query
     if (std::floor(ResourceMinLODClamp * 256 + 0.5f) > (view_descriptor.miplevelCount - 1) * 256.0f)
-      ResourceMinLODClamp = view_descriptor.miplevelCount;
+      ResourceMinLODClamp = 32.0f;
 
     return Heap->AddShaderResourceView(
         Index, texture, View, ResourceMinLODClamp, BorderColorRange(metal_format),

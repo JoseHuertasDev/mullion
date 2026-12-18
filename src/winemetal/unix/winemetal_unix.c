@@ -4178,10 +4178,11 @@ _WMTGetMemoryState(void *obj) {
   mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
   vm_size_t page = 0;
   params->ret_available = 0;
+  // Exclude inactive and speculative pages: under macOS warning memory pressure they commonly remain 1-3 GiB and
+  // would otherwise mask real memory scarcity in BudgetAt().
   if (host_page_size(mach_host_self(), &page) == KERN_SUCCESS &&
       host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&stats, &count) == KERN_SUCCESS)
-    params->ret_available =
-        ((uint64_t)stats.free_count + stats.inactive_count + stats.purgeable_count + stats.speculative_count) * page;
+    params->ret_available = ((uint64_t)stats.free_count + stats.purgeable_count) * page;
   return STATUS_SUCCESS;
 }
 

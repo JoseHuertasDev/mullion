@@ -295,48 +295,90 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   std::map<std::array<uint64_t, 7>, std::pair<bool, std::pair<uint64_t, uint64_t>>> sparse_tails_;
   // allocations were added or removed since the set was last committed (CommitResidency)
   bool residency_dirty_ = false;
-  // the allocations added to the set since it was last committed, each kept until then: making a resource takes only
-  // this lock, never residency_lock_, which a queue holds across the set's commit (a kernel call that makes the new
-  // memory resident, about 1 ms for 64 MiB), so that a thread streaming textures in waits for no queue. a removal
-  // takes back an addition still listed, or leaves the set at once: nothing released is kept for a later commit
+  // the allocations added to or removed from the set since it was last committed, each retained until the commit
+  // completes: creating, evicting, or releasing a resource takes only this lock, never residency_lock_, which a
+  // queue holds across the set's commit (a kernel call, about 1 ms for 64 MiB), so streaming/GC threads never stall
+  // behind a queue. resident_allocations_ mirrors the logical set of allocations currently resident (or pending add)
+  // for O(1) evicted-byte accounting in EnqueueMakeResident(DENY_OVERBUDGET).
   mullion::mutex residency_changes_lock_;
   std::vector<WMT::Reference<WMT::Allocation>> residency_additions_;
+  std::vector<WMT::Reference<WMT::Allocation>> residency_removals_;
+  std::unordered_set<obj_handle_t> resident_allocations_;
 
   void
   AddResidency(WMT::Allocation allocation) {
+    if (!allocation)
+      return;
+    WMT::Reference<WMT::Allocation> dropped;
     std::unique_lock<mullion::mutex> lock(residency_changes_lock_);
+    resident_allocations_.insert(allocation.handle);
+    auto removed = std::find_if(residency_removals_.begin(), residency_removals_.end(),
+                                [&](auto &entry) { return entry.handle == allocation.handle; });
+    if (removed != residency_removals_.end()) {
+      dropped = std::move(*removed);
+      if (removed + 1 != residency_removals_.end())
+        *removed = std::move(residency_removals_.back());
+      residency_removals_.pop_back();
+      return;
+    }
     residency_additions_.emplace_back(allocation);
   }
 
   void
   RemoveResidency(WMT::Allocation allocation) {
-    {
-      std::unique_lock<mullion::mutex> lock(residency_changes_lock_);
-      auto listed = std::find_if(residency_additions_.begin(), residency_additions_.end(),
-                                 [&](auto &added) { return added.handle == allocation.handle; });
-      if (listed != residency_additions_.end()) {
-        residency_additions_.erase(listed);
-        return;
-      }
+    if (!allocation)
+      return;
+    WMT::Reference<WMT::Allocation> dropped;
+    std::unique_lock<mullion::mutex> lock(residency_changes_lock_);
+    resident_allocations_.erase(allocation.handle);
+    auto added = std::find_if(residency_additions_.begin(), residency_additions_.end(),
+                              [&](auto &entry) { return entry.handle == allocation.handle; });
+    if (added != residency_additions_.end()) {
+      dropped = std::move(*added);
+      if (added + 1 != residency_additions_.end())
+        *added = std::move(residency_additions_.back());
+      residency_additions_.pop_back();
+      return;
     }
-    std::unique_lock<mullion::mutex> lock(residency_lock_);
-    residency_set_.removeAllocations(&allocation, 1);
-    residency_dirty_ = true;
+    residency_removals_.emplace_back(allocation);
   }
 
-  // the additions listed since, under residency_lock_
+  bool
+  IsResidentHandle(obj_handle_t handle) {
+    std::unique_lock<mullion::mutex> lock(residency_changes_lock_);
+    return resident_allocations_.contains(handle);
+  }
+
+  bool
+  HasPendingResidencyRemovals() {
+    std::unique_lock<mullion::mutex> lock(residency_changes_lock_);
+    return !residency_removals_.empty();
+  }
+
+  // the additions and removals listed since, under residency_lock_. Retained allocations are moved into `retired`
+  // so they stay alive across residency_set_.commit() and are released after residency_lock_ is dropped.
   void
-  ApplyResidencyChanges() {
-    std::vector<WMT::Reference<WMT::Allocation>> additions;
+  ApplyResidencyChanges(std::vector<WMT::Reference<WMT::Allocation>> &retired) {
+    std::vector<WMT::Reference<WMT::Allocation>> additions, removals;
     {
       std::unique_lock<mullion::mutex> lock(residency_changes_lock_);
       additions.swap(residency_additions_);
+      removals.swap(residency_removals_);
     }
-    if (additions.empty())
-      return;
-    std::vector<WMT::Allocation> run(additions.begin(), additions.end());
-    residency_set_.addAllocations(run.data(), run.size());
-    residency_dirty_ = true;
+    if (!removals.empty()) {
+      std::vector<WMT::Allocation> run(removals.begin(), removals.end());
+      residency_set_.removeAllocations(run.data(), run.size());
+      residency_dirty_ = true;
+      for (auto &entry : removals)
+        retired.push_back(std::move(entry));
+    }
+    if (!additions.empty()) {
+      std::vector<WMT::Allocation> run(additions.begin(), additions.end());
+      residency_set_.addAllocations(run.data(), run.size());
+      residency_dirty_ = true;
+      for (auto &entry : additions)
+        retired.push_back(std::move(entry));
+    }
   }
   // the buffers by GPU address and the sparse ones' mapped tiles, under a lock of their own: every index buffer, root
   // view and immediate write looks an address up, and none of them should wait on residency_lock_, which a queue holds
@@ -502,12 +544,15 @@ public:
     heartbeat_ = heartbeat::Watch([this](bool resident) {
       // an idle GPU: the pooled textures no target is made from go back
       AgeTexturePool();
-      std::unique_lock<mullion::mutex> lock(residency_lock_);
-      ApplyResidencyChanges();
-      if (std::exchange(residency_dirty_, false))
-        residency_set_.commit();
-      if (resident)
-        residency_set_.requestResidency();
+      std::vector<WMT::Reference<WMT::Allocation>> retired;
+      {
+        std::unique_lock<mullion::mutex> lock(residency_lock_);
+        ApplyResidencyChanges(retired);
+        if (std::exchange(residency_dirty_, false))
+          residency_set_.commit();
+        if (resident)
+          residency_set_.requestResidency();
+      }
     });
     format_inspector_.Inspect(GetMTLDevice());
     MaximizeConcurrentCompilation(GetMTLDevice());
@@ -2510,8 +2555,72 @@ public:
       D3D12_RESIDENCY_FLAGS Flags, UINT NumObjects, ID3D12Pageable *const *ppObjects, ID3D12Fence *pFence,
       UINT64 FenceValue
   ) {
+    if (!pFence)
+      return FAIL(E_INVALIDARG);
+    if ((Flags & D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET) && NumObjects && ppObjects) {
+      auto sat_add = [](uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UINT64_MAX : a + b; };
+      uint64_t needed = 0;
+      std::unordered_set<obj_handle_t> seen;
+      for (UINT i = 0; i < NumObjects; i++) {
+        if (!ppObjects[i])
+          continue;
+        Com<ID3D12Resource> res;
+        if (SUCCEEDED(ppObjects[i]->QueryInterface(__uuidof(ID3D12Resource), (void **)&res))) {
+          auto *mtl_res = static_cast<MTLD3D12Resource *>(res.ptr());
+          if (mtl_res->buffer && mtl_res->buffer->current()) {
+            auto *alloc = mtl_res->buffer->current();
+            if (!alloc->flags().test(BufferAllocationFlag::AllocatedOnHeap) && !alloc->sparse_tile_bytes &&
+                alloc->buffer()) {
+              obj_handle_t h = alloc->buffer().handle;
+              if (!IsResidentHandle(h) && seen.insert(h).second)
+                needed = sat_add(needed, alloc->info().length);
+            }
+          } else if (mtl_res->texture && mtl_res->texture->current()) {
+            auto *alloc = mtl_res->texture->current();
+            if (!alloc->flags().test(TextureAllocationFlag::AllocatedOnHeap) && !mtl_res->texture->isSparse() &&
+                !mtl_res->dense_tiles && alloc->texture()) {
+              obj_handle_t h = alloc->texture().handle;
+              if (!IsResidentHandle(h) && seen.insert(h).second) {
+                for (auto *storage = mtl_res->texture.ptr(); storage; storage = storage->chroma.ptr()) {
+                  WMTTextureInfo info = storage->info();
+                  needed = sat_add(needed, GetMTLDevice().heapTextureSizeAndAlign(info).size);
+                }
+              }
+            }
+          }
+          continue;
+        }
+        Com<ID3D12Heap> heap;
+        if (SUCCEEDED(ppObjects[i]->QueryInterface(__uuidof(ID3D12Heap), (void **)&heap))) {
+          auto *mtl_heap = static_cast<MTLD3D12Heap *>(heap.ptr());
+          if (mtl_heap->heap) {
+            obj_handle_t h = mtl_heap->heap.handle;
+            if (!IsResidentHandle(h) && seen.insert(h).second) {
+              D3D12_HEAP_DESC hd = mtl_heap->GetDesc();
+              uint64_t alignment = hd.Alignment ? hd.Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+              needed = sat_add(needed, align(hd.SizeInBytes, alignment));
+            }
+          }
+        }
+      }
+      if (needed > 0) {
+        auto over_budget = [&] {
+          DXGI_QUERY_VIDEO_MEMORY_INFO mem_info{};
+          if (FAILED(adapter_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mem_info)))
+            return false;
+          return mem_info.CurrentUsage > mem_info.Budget || needed > mem_info.Budget - mem_info.CurrentUsage;
+        };
+        if (over_budget()) {
+          // Flush any batched removals so destroyed resources don't cause a false over-budget refusal.
+          if (HasPendingResidencyRemovals())
+            CommitResidency();
+          if (over_budget())
+            return E_OUTOFMEMORY;
+        }
+      }
+    }
     MakeResident(NumObjects, ppObjects);
-    return pFence ? pFence->Signal(FenceValue) : FAIL(E_INVALIDARG);
+    return pFence->Signal(FenceValue);
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -3004,10 +3113,13 @@ public:
   void
   CommitResidency() final {
     heartbeat::Submitted();
-    std::unique_lock<mullion::mutex> lock(residency_lock_);
-    ApplyResidencyChanges();
-    if (std::exchange(residency_dirty_, false))
-      residency_set_.commit();
+    std::vector<WMT::Reference<WMT::Allocation>> retired;
+    {
+      std::unique_lock<mullion::mutex> lock(residency_lock_);
+      ApplyResidencyChanges(retired);
+      if (std::exchange(residency_dirty_, false))
+        residency_set_.commit();
+    }
   }
 
   WMT::ResidencySet
@@ -3112,7 +3224,8 @@ public:
         cached_sparse_mappings_ = nullptr;
       }
     }
-    if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+    if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap) ||
+        allocation->flags().test(BufferAllocationFlag::CreateNotResident))
       return S_OK;
     AddResidency(allocation->buffer());
     return S_OK;

@@ -171,6 +171,9 @@ public:
   virtual HRESULT AddUnorderedAccessView(UINT Index, D3D12_UNORDERED_ACCESS_VIEW_DESC const *pDesc) = 0;
 
   virtual ShaderVisibleDescriptorCPUStorage const &GetDescriptor(UINT Index) = 0;
+
+  virtual uint64_t GetGPUAddress() const = 0;
+  virtual UINT GetDescriptorCount() const = 0;
 };
 
 class alignas(MULLION_PAGE_SIZE) MTLD3D12SamplerDescriptorHeap : public ID3D12DescriptorHeap {

@@ -116,24 +116,25 @@ public:
     }
 
     WMTHeapInfo info;
-    info.options = {}; // FIXME: ensure this agrees with {Buffer|Texture}AllocationFlag?
-    // render targets and depth buffers placed in a heap that holds no buffers and that the CPU never reaches are
-    // private, as committed ones are: Metal keeps a private texture compressed from the start (MTLD3D12Texture)
-    private_storage = (pDesc->Flags & D3D12_HEAP_FLAG_DENY_BUFFERS) && !(pDesc->Flags & D3D12_HEAP_FLAG_SHARED) &&
-                      !IsCpuVisibleHeap(&desc_.Properties);
-    if (private_storage)
-      info.options = WMTResourceStorageModePrivate;
+    // Non-shared heaps that the CPU never reaches are private (including Tier-2 DEFAULT heaps): Metal keeps placed
+    // textures compressed from creation and avoids shared-page overhead for GPU-only buffers, with Untracked matching
+    // placed textures and buffers.
+    private_storage = !(pDesc->Flags & D3D12_HEAP_FLAG_SHARED) && !IsCpuVisibleHeap(&desc_.Properties);
+    info.options = WMTResourceOptions(
+        WMTResourceHazardTrackingModeUntracked | (private_storage ? WMTResourceStorageModePrivate : 0)
+    );
     info.size = size_aligned;
     // the tiles of reserved resources can live in any heap
     info.sparse_page_size = device_->GetSparsePageSize();
     info.type = WMTHeapTypePlacement;
 
     auto fits = [&] { return memory::Admit(device_->GetMTLDevice(), [&] { return uint64_t(info.size); }); };
-    if (!fits() && (device_->AgeTexturePool(0), !fits()))
+    if (!fits() && (device_->AgeTexturePool(0), device_->CommitResidency(), !fits()))
       return FAIL(E_OUTOFMEMORY);
     heap = device_->GetMTLDevice().newHeap(info);
     if (!heap) {
       device_->AgeTexturePool(0);
+      device_->CommitResidency();
       heap = device_->GetMTLDevice().newHeap(info);
     }
     // Metal makes no heap of a size it cannot give
@@ -143,7 +144,14 @@ public:
     residency_bytes_ = info.size;
     device_->resource_stats.heaps.fetch_add(1, std::memory_order_relaxed);
     device_->resource_stats.heap_bytes.fetch_add(int64_t(residency_bytes_), std::memory_order_relaxed);
-    device_->RegisterResidency(heap);
+    if (pDesc->Flags & D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT) {
+      residency_ref_.store(0, std::memory_order_relaxed);
+      device_->PooledMemory(int64_t(residency_bytes_));
+      device_->resource_stats.evicted_objects.fetch_add(1, std::memory_order_relaxed);
+      device_->resource_stats.evicted_bytes.fetch_add(int64_t(residency_bytes_), std::memory_order_relaxed);
+    } else {
+      device_->RegisterResidency(heap);
+    }
 
     return S_OK;
   }

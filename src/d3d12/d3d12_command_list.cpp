@@ -231,6 +231,19 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
 
   // GPU addresses of the bound CBV/SRV/UAV and sampler heaps (SetDescriptorHeaps)
   uint64_t resource_heap_ = 0, sampler_heap_ = 0;
+  Com<MTLD3D12DescriptorHeap> cbv_srv_uav_heap_;
+  // Bitmask of graphics root parameter slots explicitly bound since SetGraphicsRootSignature / heap switch
+  uint64_t rootarg_graphics_bound_mask_ = 0;
+  // Per-render-pass deduplication cache for Layer 2 buffer-read tracking
+  std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> tracked_vbs_{};
+  uint32_t tracked_vb_mask_ = 0;
+  uint64_t tracked_ib_va_ = 0;
+  uint32_t tracked_ib_size_ = 0;
+  const MTLD3D12RootSignature *tracked_rootsig_ = nullptr;
+  uint64_t tracked_root_slot_mask_ = 0;
+  std::array<uint64_t, D3D12_MAX_ROOT_COST> tracked_root_values_{};
+  std::array<const MTLD3D12DescriptorHeap *, D3D12_MAX_ROOT_COST> tracked_table_heaps_{};
+  bool pending_aliasing_ = false;
 
   // a bundle keeps its calls, and ExecuteBundle replays them on the calling list: they read the state the caller set and
   // leave theirs set, as bundles inherit and pass state
@@ -454,16 +467,22 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     uint64_t serial;
   };
   std::unordered_map<ID3D12Resource *, Named> named_;
-  // ResourceBarrier calls so far, and how many there had been when the open render pass began
-  uint64_t barrier_serial_ = 0, render_serial_ = 0;
+  // ResourceBarrier calls so far, how many there had been when the open render pass began, and when named_ was cleared
+  uint64_t barrier_serial_ = 0, render_serial_ = 0, named_clear_serial_ = 0;
   // the blit pass before the render pass hoisted_for_ that copies hoisted out of it run in
   BlitEncoderData *hoisted_ = nullptr;
   const EncoderData *hoisted_for_ = nullptr;
 
   void
+  ClearNamed() {
+    named_.clear();
+    named_clear_serial_ = barrier_serial_;
+  }
+
+  void
   BarrierLeaves(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state) {
     if (!resource)
-      named_.clear();
+      ClearNamed();
     else
       named_[resource] = {subresource, state, barrier_serial_};
   }
@@ -929,6 +948,13 @@ public:
     rootsig_graphics_ = nullptr;
     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
     rootarg_graphics_uploaded_ = {};
+    cbv_srv_uav_heap_ = nullptr;
+    rootarg_graphics_bound_mask_ = 0;
+    tracked_vb_mask_ = 0;
+    tracked_ib_va_ = 0;
+    tracked_ib_size_ = 0;
+    tracked_rootsig_ = nullptr;
+    tracked_root_slot_mask_ = 0;
 
     rootsig_compute_ = nullptr;
     memset(rootarg_compute_staging_, 0, sizeof(rootarg_compute_staging_));
@@ -965,7 +991,8 @@ public:
     plain_pass_ = nullptr;
     order_serial_ = 0;
     overlap_targets_.clear();
-    named_.clear();
+    ClearNamed();
+    pending_aliasing_ = false;
     hoisted_ = nullptr;
     hoisted_for_ = nullptr;
     structure_run_ = {};
@@ -1470,6 +1497,13 @@ public:
       allocator_->InvalidateCurrentPass();
       auto render = allocator_->AllocatePass<RenderEncoderData>();
       render->type = EncoderType::Render;
+      static_cast<D3D12RenderEncoderData *>(render)->read_trackable = true;
+      pending_aliasing_ = false;
+      tracked_vb_mask_ = 0;
+      tracked_ib_va_ = 0;
+      tracked_ib_size_ = 0;
+      tracked_rootsig_ = nullptr;
+      tracked_root_slot_mask_ = 0;
       render->render_target_count = num_rtvs;
 
       unsigned render_target_width = 16384, render_target_height = 16384, render_target_array_length = 0;
@@ -2131,7 +2165,10 @@ public:
 
   void
   RecordLateRenderPatch(wmtcmd_render_setpso *command, bool counting) {
-    if (!pso_graphics_ || !pso_graphics_->left_out || !rootsig_graphics_ || !rootsig_graphics_->LateSamplers)
+    if (!pso_graphics_ || !pso_graphics_->left_out)
+      return;
+    const bool late_samplers = rootsig_graphics_ && rootsig_graphics_->LateSamplers;
+    if (!late_samplers && !(pso_graphics_->left_out & SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER))
       return;
     auto pass = static_cast<const RenderEncoderData *>(allocator_->encoder_current);
     uint32_t mask = 0;
@@ -2162,7 +2199,10 @@ public:
 
   void
   RecordLateComputePatch(wmtcmd_compute_setpso *command) {
-    if (!pso_compute_ || !pso_compute_->left_out || !rootsig_compute_ || !rootsig_compute_->LateSamplers)
+    if (!pso_compute_ || !pso_compute_->left_out)
+      return;
+    const bool late_samplers = rootsig_compute_ && rootsig_compute_->LateSamplers;
+    if (!late_samplers && !(pso_compute_->left_out & SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER))
       return;
     late_left_out |= pso_compute_->left_out;
     late_compute_patches_.push_back({pso_compute_, command});
@@ -2505,6 +2545,124 @@ public:
     barrier(WMTRenderStagePreRaster, WMTRenderStages(WMTRenderStagePreRaster | WMTRenderStageFragment));
   }
 
+  void
+  RecordRenderReads(bool indexed) {
+    auto *render = static_cast<D3D12RenderEncoderData *>(allocator_->encoder_current);
+    if (!render || render->type != EncoderType::Render || !render->read_trackable)
+      return;
+    if (!pso_graphics_ || pso_graphics_->uses_uav || pso_graphics_->stream_output ||
+        predication_region_ || !rootsig_graphics_ || rootsig_graphics_->HasUnboundedBufferTable) {
+      render->read_trackable = false;
+      return;
+    }
+    const uint64_t null_buf = device_->GetNullBuffer();
+    auto add_read = [&](uint64_t va_start, uint64_t va_end) {
+      if (!va_start || va_end <= va_start || va_start == null_buf)
+        return;
+      auto *node = new (allocator_->AllocateCPUHeap(sizeof(BufferReadRange), alignof(BufferReadRange)))
+          BufferReadRange{render->buffer_reads, va_start, va_end};
+      render->buffer_reads = node;
+    };
+
+    for (uint32_t mask = pso_graphics_->slot_mask; mask; mask &= mask - 1) {
+      const unsigned slot = std::countr_zero(mask);
+      if (slot >= vertex_buffers_.size())
+        break;
+      const auto &vb = vertex_buffers_[slot];
+      if (!vb.BufferLocation || !vb.SizeInBytes)
+        continue;
+      if ((tracked_vb_mask_ & (1u << slot)) &&
+          tracked_vbs_[slot].BufferLocation == vb.BufferLocation &&
+          tracked_vbs_[slot].SizeInBytes == vb.SizeInBytes)
+        continue;
+      if (vb.SizeInBytes > UINT64_MAX - vb.BufferLocation) {
+        render->read_trackable = false;
+        return;
+      }
+      add_read(vb.BufferLocation, vb.BufferLocation + vb.SizeInBytes);
+      tracked_vbs_[slot] = vb;
+      tracked_vb_mask_ |= 1u << slot;
+    }
+
+    if (indexed && index_view_.BufferLocation && index_view_.SizeInBytes) {
+      if (tracked_ib_va_ != index_view_.BufferLocation || tracked_ib_size_ != index_view_.SizeInBytes) {
+        if (index_view_.SizeInBytes > UINT64_MAX - index_view_.BufferLocation) {
+          render->read_trackable = false;
+          return;
+        }
+        add_read(index_view_.BufferLocation, index_view_.BufferLocation + index_view_.SizeInBytes);
+        tracked_ib_va_ = index_view_.BufferLocation;
+        tracked_ib_size_ = index_view_.SizeInBytes;
+      }
+    }
+
+    const auto *rs = rootsig_graphics_.ptr();
+    if (tracked_rootsig_ != rs) {
+      tracked_rootsig_ = rs;
+      tracked_root_slot_mask_ = 0;
+    }
+
+    for (uint32_t slot = 0; slot < rs->ParameterSlots && slot < D3D12_MAX_ROOT_COST; slot++) {
+      const auto type = rs->SlotTypes[slot];
+      if (type != D3D12_ROOT_PARAMETER_TYPE_CBV && type != D3D12_ROOT_PARAMETER_TYPE_SRV &&
+          type != D3D12_ROOT_PARAMETER_TYPE_UAV)
+        continue;
+      if (!(rootarg_graphics_bound_mask_ & (uint64_t(1) << slot)))
+        continue;
+      if (type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+        render->read_trackable = false;
+        return;
+      }
+      const uint64_t va = rootarg_graphics_staging_[rs->SlotQwordOffsets[slot]];
+      if (!va || va == null_buf)
+        continue;
+      if ((tracked_root_slot_mask_ & (uint64_t(1) << slot)) && tracked_root_values_[slot] == va)
+        continue;
+      uint64_t offset = 0;
+      auto *alloc = LookupBuffer(va, &offset);
+      if (!alloc || alloc->sparse_tile_bytes) {
+        render->read_trackable = false;
+        return;
+      }
+      const uint64_t buf_end = alloc->gpuAddress() + alloc->info().length;
+      if (va >= buf_end) {
+        render->read_trackable = false;
+        return;
+      }
+      const uint64_t end = type == D3D12_ROOT_PARAMETER_TYPE_CBV
+                               ? std::min<uint64_t>(buf_end, va + 65536ull)
+                               : buf_end;
+      add_read(va, end);
+      tracked_root_values_[slot] = va;
+      tracked_root_slot_mask_ |= uint64_t(1) << slot;
+    }
+
+    for (const auto &slot_info : rs->ResourceTableSlots) {
+      const uint32_t slot = slot_info.slot;
+      if (slot >= D3D12_MAX_ROOT_COST || !(rootarg_graphics_bound_mask_ & (uint64_t(1) << slot)))
+        continue;
+      const uint64_t gpu_handle = rootarg_graphics_staging_[rs->SlotQwordOffsets[slot]];
+      if (!gpu_handle)
+        continue;
+      auto *heap = cbv_srv_uav_heap_.ptr();
+      if (!heap) {
+        render->read_trackable = false;
+        return;
+      }
+      if ((tracked_root_slot_mask_ & (uint64_t(1) << slot)) &&
+          tracked_root_values_[slot] == gpu_handle && tracked_table_heaps_[slot] == heap)
+        continue;
+      allocator_->RetainDescriptorHeap(heap);
+      allocator_->RetainRootSignature(rootsig_graphics_.ptr());
+      auto *ref = new (allocator_->AllocateCPUHeap(sizeof(DescriptorTableRef), alignof(DescriptorTableRef)))
+          DescriptorTableRef{render->table_refs, heap, gpu_handle, rs, slot};
+      render->table_refs = ref;
+      tracked_root_values_[slot] = gpu_handle;
+      tracked_table_heaps_[slot] = heap;
+      tracked_root_slot_mask_ |= uint64_t(1) << slot;
+    }
+  }
+
   void STDMETHODCALLTYPE
   DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation) {
     if (Bundled() && Record([=](auto *l) { l->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation); }))
@@ -2521,6 +2679,7 @@ public:
     DrawCallStatus status = PreDraw();
     if (status == DrawCallStatus::Invalid)
       return;
+    RecordRenderReads(false);
     CountDraw(VertexCountPerInstance, InstanceCount);
     if (pso_graphics_->threads_per_patch) {
       EncodeTessellationDraw(
@@ -2575,6 +2734,7 @@ public:
     DrawCallStatus status = PreDraw();
     if (status == DrawCallStatus::Invalid)
       return;
+    RecordRenderReads(true);
     CountDraw(IndexCountPerInstance, InstanceCount, true, StartVertexLocation);
     if (pso_graphics_->threads_per_patch) {
       EncodeTessellationDraw(
@@ -2816,6 +2976,7 @@ public:
       render->cmd_head.type = WMTBlitCommandNop;
       render->cmd_head.next.set(0);
       render->cmd_tail = (wmtcmd_base *)&render->cmd_head;
+      static_cast<D3D12BlitEncoderData *>(render)->aliasing_before = std::exchange(pending_aliasing_, false);
     }
     return true;
   }
@@ -2992,11 +3153,23 @@ public:
   ) {
     auto render = allocator_->encoder_current;
     D3D12_HEAP_PROPERTIES heap{};
-    if (!render || render->type != EncoderType::Render || render != targets_pass_ ||
-        predication_region_ || !LeftBefore(pDst, DstSubresource, D3D12_RESOURCE_STATE_COPY_DEST) ||
-        !((SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) ||
-          LeftBefore(pSrc, SrcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE)))
+    if (!render || render->type != EncoderType::Render || render != targets_pass_ || predication_region_)
       return PreBlit();
+    bool dst_ok = LeftBefore(pDst, DstSubresource, D3D12_RESOURCE_STATE_COPY_DEST);
+    bool dst_implicit_buf = false;
+    if (!dst_ok && pDst->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+        render != uav_draw_pass_ && named_clear_serial_ <= render_serial_ &&
+        named_.find(pDst) == named_.end()) {
+      dst_ok = true;
+      dst_implicit_buf = true;
+    }
+    const bool src_ok =
+        (SUCCEEDED(pSrc->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD) ||
+        LeftBefore(pSrc, SrcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (!dst_ok || !src_ok)
+      return PreBlit();
+    if (dst_implicit_buf)
+      named_[pDst] = {D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, render_serial_};
     if (!stores_.empty())
       stores_.clear();
     if (hoisted_for_ != render || hoisted_ != allocator_->encoder_last) {
@@ -3007,13 +3180,53 @@ public:
       hoisted_->cmd_head.type = WMTBlitCommandNop;
       hoisted_->cmd_head.next.set(0);
       hoisted_->cmd_tail = (wmtcmd_base *)&hoisted_->cmd_head;
+      static_cast<D3D12BlitEncoderData *>(hoisted_)->aliasing_before = std::exchange(pending_aliasing_, false);
       allocator_->InvalidateCurrentPass();
       hoisted_for_ = render;
     }
+    render->overlap = PassOverlap::Ordered;
+    render->late = false;
     hoisted.list = this;
     hoisted.render = render;
     allocator_->encoder_current = hoisted_;
     return true;
+  }
+
+  void
+  RecordB2BCopy(MTLD3D12Resource *pDst, UINT64 DstOffset, MTLD3D12Resource *pSrc, UINT64 SrcOffset, UINT64 ByteCount) {
+    auto *blit = static_cast<D3D12BlitEncoderData *>(allocator_->encoder_current);
+    if (!blit || blit->type != EncoderType::Blit || !blit->pure_b2b)
+      return;
+    if (!ByteCount)
+      return;
+    auto *src_alloc = pSrc->buffer ? pSrc->buffer->current() : nullptr;
+    auto *dst_alloc = pDst->buffer ? pDst->buffer->current() : nullptr;
+    if (!src_alloc || !dst_alloc || src_alloc->sparse_tile_bytes || dst_alloc->sparse_tile_bytes) {
+      blit->pure_b2b = false;
+      return;
+    }
+    const uint64_t src_base = src_alloc->gpuAddress();
+    const uint64_t dst_base = dst_alloc->gpuAddress();
+    if (!src_base || !dst_base || SrcOffset > UINT64_MAX - src_base || DstOffset > UINT64_MAX - dst_base) {
+      blit->pure_b2b = false;
+      return;
+    }
+    const uint64_t src_start = src_base + SrcOffset;
+    const uint64_t dst_start = dst_base + DstOffset;
+    if (ByteCount > UINT64_MAX - src_start || ByteCount > UINT64_MAX - dst_start) {
+      blit->pure_b2b = false;
+      return;
+    }
+    const uint64_t src_end = src_start + ByteCount;
+    const uint64_t dst_end = dst_start + ByteCount;
+    if (blit->b2b_copies && blit->b2b_copies->dst_end == dst_start && blit->b2b_copies->src_end == src_start) {
+      blit->b2b_copies->dst_end = dst_end;
+      blit->b2b_copies->src_end = src_end;
+      return;
+    }
+    auto *node = new (allocator_->AllocateCPUHeap(sizeof(B2BCopyRange), alignof(B2BCopyRange)))
+        B2BCopyRange{blit->b2b_copies, dst_start, dst_end, src_start, src_end};
+    blit->b2b_copies = node;
   }
 
   void STDMETHODCALLTYPE
@@ -3069,8 +3282,11 @@ public:
     if (!PreCopy(hoisted, pDstBuffer, 0, pSrcBuffer, 0))
       return;
 
-    obj_handle_t src = static_cast<MTLD3D12Resource *>(pSrcBuffer)->buffer->current()->buffer();
-    obj_handle_t dst = static_cast<MTLD3D12Resource *>(pDstBuffer)->buffer->current()->buffer();
+    auto *src_res = static_cast<MTLD3D12Resource *>(pSrcBuffer);
+    auto *dst_res = static_cast<MTLD3D12Resource *>(pDstBuffer);
+    obj_handle_t src = src_res->buffer->current()->buffer();
+    obj_handle_t dst = dst_res->buffer->current()->buffer();
+    RecordB2BCopy(dst_res, DstOffset, src_res, SrcOffset, ByteCount);
     // a copy that goes on where the pass's last command, a copy between the same two buffers, ended in both is that
     // copy made longer: Metal runs each copy as a blit of its own, and titles upload small blocks one after another
     // (per-object constants). the buffers differ, so neither part reads what the other writes
@@ -3082,7 +3298,7 @@ public:
       last->copy_length += ByteCount;
       return;
     }
-    auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+    auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer, true>();
     cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
     cmd_cp.src = src;
     cmd_cp.dst = dst;
@@ -3494,7 +3710,8 @@ public:
       return;
 
     if (DstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-      auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
+      RecordB2BCopy(pDst, 0, pSrc, 0, SrcDesc.Width);
+      auto &cmd_cp = allocator_->EncodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer, true>();
       cmd_cp.type = WMTBlitCommandCopyFromBufferToBuffer;
       cmd_cp.copy_length = SrcDesc.Width;
       cmd_cp.src = pSrc->buffer->current()->buffer();
@@ -3985,6 +4202,15 @@ public:
       OrderingPoint(scope >= Scope::All);
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, draw_writes = uav | D3D12_RESOURCE_STATE_RENDER_TARGET |
                        D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_STREAM_OUT;
+    if (scope == Scope::Aliasing) {
+      if (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render)
+        static_cast<D3D12RenderEncoderData *>(allocator_->encoder_current)->aliasing_after = true;
+      else if (allocator_->encoder_last && allocator_->encoder_last->type == EncoderType::Render)
+        static_cast<D3D12RenderEncoderData *>(allocator_->encoder_last)->aliasing_after = true;
+      if (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Blit)
+        static_cast<D3D12BlitEncoderData *>(allocator_->encoder_current)->aliasing_before = true;
+      pending_aliasing_ = true;
+    }
     // Metal orders passes that reach one memory through a reserved buffer, or through two buffers over the
     // application's memory, and through another resource only with what the queue encodes for an aliasing barrier
     // between them (EncoderType::Settle; d3d12_sparse_remap, d3d12_alias_imported)
@@ -3995,13 +4221,15 @@ public:
       // many barriers it has (Starfield's 300 a frame were as many passes, each loading and storing its targets)
       if (std::ranges::all_of(std::span(barriers, Count), [&](auto &barrier) { return KeptByAliasing(barrier); })) {
         clears_.clear();
-        named_.clear();
+        barrier_serial_++;
+        ClearNamed();
         allocator_->encoder_current->late = false;
         allocator_->SettleAround();
         return;
       }
       clears_.clear();
-      named_.clear();
+      barrier_serial_++;
+      ClearNamed();
       allocator_->InvalidateCurrentPass();
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Settle;
       allocator_->InvalidateCurrentPass();
@@ -4012,13 +4240,26 @@ public:
     for (auto &barrier : std::span(barriers, Count)) {
       if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
         clear_joinable_ = false, va_found_ = nullptr;
-      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
-        BarrierLeaves(barrier.Transition.pResource, barrier.Transition.Subresource,
-                      barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY ? D3D12_RESOURCE_STATES(0)
-                                                                            : barrier.Transition.StateAfter);
-      else
+      if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+        const auto &t = barrier.Transition;
+        if (!(barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) &&
+            t.StateBefore == D3D12_RESOURCE_STATE_COMMON &&
+            (t.StateAfter & D3D12_RESOURCE_STATE_COPY_DEST) && t.pResource &&
+            named_clear_serial_ <= render_serial_) {
+          auto it = named_.find(t.pResource);
+          if (it == named_.end() || it->second.serial <= render_serial_)
+            named_[t.pResource] = {t.Subresource, t.StateAfter, std::min(render_serial_, barrier_serial_)};
+          else
+            BarrierLeaves(t.pResource, t.Subresource, t.StateAfter);
+        } else {
+          BarrierLeaves(t.pResource, t.Subresource,
+                        barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY ? D3D12_RESOURCE_STATES(0)
+                                                                               : t.StateAfter);
+        }
+      } else {
         BarrierLeaves(barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV ? barrier.UAV.pResource : nullptr,
                       D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATES(0));
+      }
       if (!clears_.empty()) {
         // Transitioning into RENDER_TARGET or DEPTH_WRITE prepares a cleared view for drawing, not reading/copying.
         constexpr auto target_write_states = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE;
@@ -4073,12 +4314,28 @@ public:
     if (Bundled() && Record([heaps = std::vector<Com<ID3D12DescriptorHeap>>(Heaps, Heaps + HeapCount)](auto *l) { l->SetDescriptorHeaps(heaps.size(), reinterpret_cast<ID3D12DescriptorHeap *const *>(heaps.data())); }))
       return;
     // tables carry their full address in their root argument; only directly indexed heaps need the heaps
+    MTLD3D12DescriptorHeap *new_cbv_srv_uav_heap = nullptr;
     for (unsigned i = 0; i < HeapCount; i++) {
       D3D12_DESCRIPTOR_HEAP_DESC desc;
       D3D12_GPU_DESCRIPTOR_HANDLE start;
       Heaps[i]->GetDesc(&desc);
       Heaps[i]->GetGPUDescriptorHandleForHeapStart(&start);
-      (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? sampler_heap_ : resource_heap_) = start.ptr;
+      if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        sampler_heap_ = start.ptr;
+      } else {
+        resource_heap_ = start.ptr;
+        if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+          new_cbv_srv_uav_heap = static_cast<MTLD3D12DescriptorHeap *>(Heaps[i]);
+      }
+    }
+    if (cbv_srv_uav_heap_.ptr() != new_cbv_srv_uav_heap) {
+      cbv_srv_uav_heap_ = new_cbv_srv_uav_heap;
+      if (rootsig_graphics_) {
+        for (const auto &slot_info : rootsig_graphics_->ResourceTableSlots)
+          if (slot_info.slot < D3D12_MAX_ROOT_COST)
+            rootarg_graphics_bound_mask_ &= ~(uint64_t(1) << slot_info.slot);
+      }
     }
     WriteHeapArguments(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments);
     WriteHeapArguments(rootsig_compute_.ptr(), rootarg_compute_staging_, DirtyState::ComputeRootArguments);
@@ -4117,6 +4374,7 @@ public:
     } else {
       rootsig_graphics_ = nullptr;
     }
+    rootarg_graphics_bound_mask_ = 0;
     // another root signature uploads another number of arguments
     RootArgumentsChanged(DirtyState::GraphicsRootArguments);
     dirty_state_.set(DirtyState::GraphicsRootSignature);
@@ -4165,6 +4423,8 @@ public:
   SetGraphicsRootDescriptorTable(UINT Index, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) {
     if (Bundled() && Record([=](auto *l) { l->SetGraphicsRootDescriptorTable(Index, BaseDescriptor); }))
       return;
+    if (rootsig_graphics_ && Index < rootsig_graphics_->ParameterSlots && Index < D3D12_MAX_ROOT_COST)
+      rootarg_graphics_bound_mask_ |= uint64_t(1) << Index;
     SetRootQword(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments, Index, BaseDescriptor.ptr);
   };
 
@@ -4208,6 +4468,8 @@ public:
   SetGraphicsRootConstantBufferView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
     if (Bundled() && Record([=](auto *l) { l->SetGraphicsRootConstantBufferView(Index, VA); }))
       return;
+    if (rootsig_graphics_ && Index < rootsig_graphics_->ParameterSlots && Index < D3D12_MAX_ROOT_COST)
+      rootarg_graphics_bound_mask_ |= uint64_t(1) << Index;
     SetRootQword(
         rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments, Index,
         VA ? VA : device_->GetNullBuffer()
@@ -4224,6 +4486,8 @@ public:
   SetGraphicsRootShaderResourceView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
     if (Bundled() && Record([=](auto *l) { l->SetGraphicsRootShaderResourceView(Index, VA); }))
       return;
+    if (rootsig_graphics_ && Index < rootsig_graphics_->ParameterSlots && Index < D3D12_MAX_ROOT_COST)
+      rootarg_graphics_bound_mask_ |= uint64_t(1) << Index;
     SetRootQword(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments, Index, VA);
   };
 
@@ -4237,6 +4501,8 @@ public:
   SetGraphicsRootUnorderedAccessView(UINT Index, D3D12_GPU_VIRTUAL_ADDRESS VA) {
     if (Bundled() && Record([=](auto *l) { l->SetGraphicsRootUnorderedAccessView(Index, VA); }))
       return;
+    if (rootsig_graphics_ && Index < rootsig_graphics_->ParameterSlots && Index < D3D12_MAX_ROOT_COST)
+      rootarg_graphics_bound_mask_ |= uint64_t(1) << Index;
     SetRootQword(rootsig_graphics_.ptr(), rootarg_graphics_staging_, DirtyState::GraphicsRootArguments, Index, VA);
   };
 
@@ -5390,6 +5656,8 @@ public:
     DrawCallStatus status = PreDraw(DeferredPipeline::Use::Immediate, encode_binding, sig->UpdateRootArguments);
     if (status == DrawCallStatus::Invalid)
       return;
+    if (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render)
+      static_cast<D3D12RenderEncoderData *>(allocator_->encoder_current)->read_trackable = false;
     if (status != DrawCallStatus::Ordinary) {
       IMPLEMENT_ME // TODO: (potential) emulated pipeline
     }
@@ -6835,6 +7103,7 @@ public:
       return;
     if (PreDraw() == DrawCallStatus::Invalid)
       return;
+    RecordRenderReads(false);
     CountDraw(0, 0);
     // the groups are the amplification shader's, or without one the mesh shader's
     auto size = [](const uint32_t threads[3]) { return WMTSize{threads[0], threads[1], threads[2]}; };
@@ -6983,11 +7252,19 @@ public:
         aliasing |= before == D3D12_BARRIER_ACCESS_NO_ACCESS || after == D3D12_BARRIER_ACCESS_NO_ACCESS;
         activates |= before == D3D12_BARRIER_ACCESS_NO_ACCESS;
       }
-    if (aliasing)
+    if (aliasing) {
       clear_joinable_ = false, va_found_ = nullptr;
+      if (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Render)
+        static_cast<D3D12RenderEncoderData *>(allocator_->encoder_current)->aliasing_after = true;
+      else if (allocator_->encoder_last && allocator_->encoder_last->type == EncoderType::Render)
+        static_cast<D3D12RenderEncoderData *>(allocator_->encoder_last)->aliasing_after = true;
+      if (allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Blit)
+        static_cast<D3D12BlitEncoderData *>(allocator_->encoder_current)->aliasing_before = true;
+      pending_aliasing_ = true;
+    }
     if (activates && (device_->HasSparseBuffers() || device_->ImportedAliases())) {
       clears_.clear();
-      named_.clear();
+      ClearNamed();
       allocator_->InvalidateCurrentPass();
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Settle;
       allocator_->InvalidateCurrentPass();
