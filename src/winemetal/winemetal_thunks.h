@@ -443,6 +443,14 @@ struct unixcall_mtldevice_newbinaryarchive {
   obj_handle_t ret_error;
 };
 
+struct unixcall_mtldevice_openbinaryarchives {
+  obj_handle_t device;
+  struct WMTConstMemoryPointer prefix;
+  struct WMTMemoryPointer ret_archives;
+  uint32_t max_count;
+  uint32_t ret_count;
+};
+
 struct unixcall_mtlbinaryarchive_serialize {
   obj_handle_t archive;
   struct WMTConstMemoryPointer url;

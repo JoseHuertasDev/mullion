@@ -1577,6 +1577,11 @@ public:
     return Reference<BinaryArchive>(MTLDevice_newBinaryArchive(handle, url, error.out()));
   }
 
+  uint32_t
+  openBinaryArchives(const char *prefix, obj_handle_t *out, uint32_t max_count) {
+    return MTLDevice_openBinaryArchives(handle, prefix, out, max_count);
+  }
+
   bool
   supportsFXSpatialScaler() {
     return MTLDevice_supportsFXSpatialScaler(handle);

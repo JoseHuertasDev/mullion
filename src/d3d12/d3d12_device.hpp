@@ -973,6 +973,10 @@ public:
   virtual void WaitForArchiveBackpressure(size_t limit) = 0;
   // whether the archive holds a Metal pipeline made for a D3D12 pipeline of this key
   virtual bool InArchive(const Sha1Digest &key, size_t shards = SIZE_MAX) = 0;
+  // shard index recorded for `key` (UINT16_MAX for legacy 1-byte markers), or empty if unmarked
+  virtual std::optional<uint16_t> ArchivedShard(const Sha1Digest &key) = 0;
+  // key under which `key` is stored in ShaderCache's archive marker table for this device
+  virtual Sha1Digest MakeArchiveKey(const Sha1Digest &key) = 0;
   // Metal's compile of a D3D12 pipeline of this key ahead of its first draw, on the compile threads, unless the
   // archive holds it: then its first draw makes it from there, which is a lookup, and one the application never draws
   // is never made. a Metal pipeline costs the process its memory from when it is made to the process's end, released

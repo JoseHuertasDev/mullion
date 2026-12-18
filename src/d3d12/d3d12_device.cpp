@@ -761,12 +761,14 @@ public:
       archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "_");
       WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str());
       // shards are read in order up to the first one Metal cannot read (none yet, or a damaged one), where this
-      // launch's shards start
-      while (archives_.size() + 1 < kMaxArchives)
-        if (auto read = GetMTLDevice().newBinaryArchive(ShardPath(archives_.size()).c_str(), error))
-          archives_.push_back(std::move(read));
-        else
-          break;
+      // launch's shards start. Open them in a single unix call (GCD QOS_CLASS_USER_INITIATED when > 4 shards)
+      // while preserving the exact contiguous prefix [0 .. first miss).
+      size_t limit = kMaxArchives - 1;
+      std::vector<obj_handle_t> opened(limit);
+      uint32_t count = GetMTLDevice().openBinaryArchives(archive_path_.c_str(), opened.data(), uint32_t(limit));
+      archives_.reserve(count + 1);
+      for (uint32_t i = 0; i < count; i++)
+        archives_.emplace_back(opened[i]);
       persisted_shards_ = archives_.size();
       archives_.push_back(std::move(added));
       for (auto &archive : archives_)
@@ -816,6 +818,18 @@ public:
     h.update(uint32_t(shader_flags_));
     h.update(UsesMetal4());
     return h.final();
+  }
+
+  Sha1Digest
+  MakeArchiveKey(const Sha1Digest &key) override {
+    return ArchiveKey(key);
+  }
+
+  std::optional<uint16_t>
+  ArchivedShard(const Sha1Digest &key) override {
+    if (!archive_opener_)
+      return std::nullopt;
+    return ShaderCache::getInstance(WMTMetalVersion(metal_version_)).archivedShard(ArchiveKey(key));
   }
 
   bool

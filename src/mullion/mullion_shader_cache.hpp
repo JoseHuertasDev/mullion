@@ -4,9 +4,11 @@
 #include "airconv_public.h"
 #include "mullion_format.hpp"
 #include "sha1/sha1_util.hpp"
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace mullion {
@@ -84,8 +86,10 @@ public:
   // whether the program's pipeline archive holds a pipeline of this key, as a device recorded once the archive's file
   // that holds it was written, in this process or an earlier one. kept in the cache's table, as the functions the
   // pipeline is made of are
+  std::optional<uint16_t> archivedShard(const Sha1Digest &pipeline);
   bool isArchived(const Sha1Digest &pipeline, size_t shards);
   void setArchived(const Sha1Digest &pipeline, uint16_t shard);
+  void seedArchived(std::span<const std::pair<Sha1Digest, uint16_t>> entries);
 
   ShaderCache(WMTMetalVersion metal_version);
   ShaderCache(const ShaderCache &copy) = delete;

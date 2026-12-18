@@ -163,6 +163,7 @@
   X(SharedEventListener_destroy)                                                                                       \
   X(WMTGetOSVersion)                                                                                                   \
   X(MTLDevice_newBinaryArchive)                                                                                        \
+  X(MTLDevice_openBinaryArchives)                                                                                      \
   X(MTLBinaryArchive_serialize)                                                                                        \
   G(DispatchData_alloc_init, obj_handle_t, obj_uint64_obj_ret, (uint64_t native_ptr, uint64_t length),                 \
       (native_ptr, length), dispatch_data_create((void *)params->handle, params->arg, NULL, NULL))                     \

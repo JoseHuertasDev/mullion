@@ -31,14 +31,82 @@ namespace {
 
 constexpr char kRecordMagic[] = "REPLAYPS";
 constexpr char kListMagic[] = "REPLAYLS";
+constexpr char kIndexMagic[] = "REPLAYIX";
 constexpr uint32_t kFormat = 1;
+constexpr uint32_t kIndexFormat = 1;
 // a list part holds this many keys: each new pipeline writes the part it lands in again, not the whole list
 constexpr uint32_t kPart = 256;
 // cap pending archive additions during replay to 4 shards (128 pipelines) so faster multi-threaded replay
 // cannot accumulate unbounded retained Metal descriptors/functions on 16 GB unified-memory Macs
 constexpr size_t kReplayMaxPendingArchive = 128;
 
+// Compact per-recorded-pipeline shard cache entry persisted under kIndexMagic so warm launches verify
+// thousands of already-archived pipelines in a single SQLite read instead of N*2 point lookups.
+constexpr uint16_t kShardUnknown = 0xFFFF;
+constexpr uint16_t kShardLegacy = 0xFFFE;
+constexpr uint8_t kIndexFlagSamplerVariant = 1;
+
+struct IndexHeader {
+  uint32_t format;
+  uint32_t count;
+};
+
+struct IndexEntry {
+  uint16_t shard;
+  uint8_t flags;
+  uint8_t reserved;
+};
+static_assert(sizeof(IndexEntry) == 4);
+
 thread_local bool replaying = false;
+
+Sha1Digest
+IndexKey(MTLD3D12Device *device, uint32_t unused_samplers) {
+  Sha1HashState h;
+  h.update(kIndexMagic, sizeof(kIndexMagic));
+  h.update(uint32_t(device->GetShaderFlags()));
+  h.update(device->UsesMetal4());
+  h.update(unused_samplers);
+  return h.final();
+}
+
+std::vector<IndexEntry>
+LoadIndex(WMT::CacheReader reader, const Sha1Digest &key, size_t total) {
+  std::vector<IndexEntry> entries(total, IndexEntry{kShardUnknown, 0, 0});
+  auto stored = reader.get(key);
+  if (!stored)
+    return entries;
+  size_t raw_size = stored.getBytes(nullptr, 0);
+  if (raw_size < sizeof(IndexHeader) + sizeof(Sha1Digest))
+    return entries;
+  std::string bytes(raw_size, '\0');
+  stored.getBytes(bytes.data(), bytes.size());
+  size_t body = bytes.size() - sizeof(Sha1Digest);
+  if (memcmp(Sha1HashState::compute(bytes.data(), body).data, bytes.data() + body, sizeof(Sha1Digest)))
+    return entries;
+  IndexHeader header{};
+  memcpy(&header, bytes.data(), sizeof(header));
+  if (header.format != kIndexFormat || header.count > total ||
+      body != sizeof(header) + size_t(header.count) * sizeof(IndexEntry))
+    return entries;
+  if (header.count)
+    memcpy(entries.data(), bytes.data() + sizeof(header), size_t(header.count) * sizeof(IndexEntry));
+  return entries;
+}
+
+void
+SaveIndex(WMT::CacheWriter writer, const Sha1Digest &key, const std::vector<IndexEntry> &entries) {
+  if (!writer || entries.empty())
+    return;
+  IndexHeader header{kIndexFormat, uint32_t(entries.size())};
+  std::string bytes;
+  bytes.reserve(sizeof(header) + entries.size() * sizeof(IndexEntry) + sizeof(Sha1Digest));
+  bytes.append(reinterpret_cast<const char *>(&header), sizeof(header));
+  bytes.append(reinterpret_cast<const char *>(entries.data()), entries.size() * sizeof(IndexEntry));
+  auto digest = Sha1HashState::compute(bytes.data(), bytes.size());
+  bytes.append(reinterpret_cast<const char *>(digest.data), sizeof(digest));
+  writer.set(key, WMT::MakeDispatchData(bytes.data(), bytes.size()));
+}
 
 Sha1Digest
 RecordKey(const Sha1Digest &pipeline) {
@@ -313,31 +381,111 @@ Prebuild(MTLD3D12Device *device) {
     if (parsed > 0)
       threads = std::clamp<int>(parsed, 1, hw);
   }
-  auto next = std::make_shared<std::atomic<size_t>>(0);
-  auto made = std::make_shared<std::atomic<size_t>>(0), failed = std::make_shared<std::atomic<size_t>>(0);
-  auto running = std::make_shared<std::atomic<int>>(threads);
   WARN("pipeline replay: checking ", keys->size(), " recorded pipelines on ", threads, " threads");
   Com<MTLD3D12Device> held = device;
-  for (int i = 0; i < threads; i++) {
-    mullion::thread([=]() mutable {
+  auto writer = recorder.writer;
+  auto metal_version = WMTMetalVersion(device->GetMetalVersion());
+  mullion::thread([=]() mutable {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    qos::Compile();
+    replaying = true;
+    auto start = std::chrono::steady_clock::now();
+    size_t reopened;
+    {
+      std::shared_lock lock(held->archive_lock);
+      // the last shard is the new writer, even after losing every file from an earlier run
+      auto archives = held->PipelineArchives();
+      reopened = archives.empty() ? 0 : archives.size() - 1;
+    }
+    auto t_archives = std::chrono::steady_clock::now();
+
+    uint32_t unused = held->UnusedSamplerEmulations();
+    Sha1Digest index_key = IndexKey(held.ptr(), unused);
+    auto index = std::make_shared<std::vector<IndexEntry>>(LoadIndex(reader, index_key, keys->size()));
+    auto pending = std::make_shared<std::vector<size_t>>();
+    auto index_dirty = std::make_shared<std::atomic<bool>>(false);
+
+    std::vector<std::pair<Sha1Digest, uint16_t>> to_seed;
+    to_seed.reserve(keys->size());
+    for (size_t i = 0; i < keys->size(); i++) {
+      auto &e = (*index)[i];
+      if (reopened && (e.shard == kShardLegacy || e.shard < reopened)) {
+        uint16_t shard = (e.shard == kShardLegacy) ? UINT16_MAX : e.shard;
+        const Sha1Digest &k = (*keys)[i];
+        Sha1Digest effective = (e.flags & kIndexFlagSamplerVariant) ? SamplerVariantKey(k, unused) : k;
+        to_seed.emplace_back(held->MakeArchiveKey(effective), shard);
+      } else {
+        if (e.shard != kShardUnknown) {
+          e = IndexEntry{kShardUnknown, 0, 0};
+          index_dirty->store(true, std::memory_order_relaxed);
+        }
+        pending->push_back(i);
+      }
+    }
+    if (!to_seed.empty())
+      ShaderCache::getInstance(metal_version).seedArchived(to_seed);
+    auto t_index = std::chrono::steady_clock::now();
+    DEBUG("pipeline replay: reopened=", reopened, " archives_ms=",
+          std::chrono::duration_cast<std::chrono::milliseconds>(t_archives - start).count(),
+          " index_ms=", std::chrono::duration_cast<std::chrono::milliseconds>(t_index - t_archives).count(),
+          " indexed=", to_seed.size(), " pending=", pending->size());
+
+    if (pending->empty()) {
+      WARN(
+          "pipeline replay: made 0 pipelines, 0 failed, ", keys->size(), " already marked, in ",
+          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
+          " ms"
+      );
+      return;
+    }
+
+    int worker_count = std::min<int>(threads, int(pending->size()));
+    auto next = std::make_shared<std::atomic<size_t>>(0);
+    auto made = std::make_shared<std::atomic<size_t>>(0), failed = std::make_shared<std::atomic<size_t>>(0);
+    auto running = std::make_shared<std::atomic<int>>(worker_count);
+    auto prefer_variant = std::make_shared<std::atomic<bool>>(unused != 0);
+
+    auto run_worker = [=]() mutable {
       SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
       qos::Compile();
       replaying = true;
-      auto start = std::chrono::steady_clock::now();
-      size_t reopened;
-      {
-        std::shared_lock lock(held->archive_lock);
-        // the last shard is the new writer, even after losing every file from an earlier run
-        auto archives = held->PipelineArchives();
-        reopened = archives.empty() ? 0 : archives.size() - 1;
-      }
-      for (size_t at; (at = next->fetch_add(1)) < keys->size();) {
+      auto is_present = [reopened](std::optional<uint16_t> shard) {
+        return shard && (*shard == UINT16_MAX || *shard < reopened);
+      };
+      for (size_t p; (p = next->fetch_add(1, std::memory_order_relaxed)) < pending->size();) {
+        size_t at = (*pending)[p];
         auto &key = (*keys)[at];
         // a marker saves replay work only. the first draw still asks Metal and compiles on a miss
-        if (reopened &&
-            (held->InArchive(key, reopened) ||
-             held->InArchive(SamplerVariantKey(key, held->UnusedSamplerEmulations()), reopened)))
-          continue;
+        if (reopened) {
+          bool try_variant_first = unused && prefer_variant->load(std::memory_order_relaxed);
+          std::optional<uint16_t> shard;
+          bool matched_variant = false;
+          if (try_variant_first) {
+            shard = held->ArchivedShard(SamplerVariantKey(key, unused));
+            if (is_present(shard)) {
+              matched_variant = true;
+            } else {
+              shard = held->ArchivedShard(key);
+              if (is_present(shard))
+                prefer_variant->store(false, std::memory_order_relaxed);
+            }
+          } else {
+            shard = held->ArchivedShard(key);
+            if (!is_present(shard) && unused) {
+              shard = held->ArchivedShard(SamplerVariantKey(key, unused));
+              if (is_present(shard)) {
+                matched_variant = true;
+                prefer_variant->store(true, std::memory_order_relaxed);
+              }
+            }
+          }
+          if (is_present(shard)) {
+            uint16_t stored_shard = (*shard == UINT16_MAX) ? kShardLegacy : *shard;
+            (*index)[at] = IndexEntry{stored_shard, matched_variant ? kIndexFlagSamplerVariant : uint8_t(0), 0};
+            index_dirty->store(true, std::memory_order_relaxed);
+            continue;
+          }
+        }
         held->WaitForArchiveBackpressure(kReplayMaxPendingArchive);
         auto stored = reader.get(RecordKey(key));
         bool ok = false;
@@ -352,17 +500,24 @@ Prebuild(MTLD3D12Device *device) {
             }
           }
         }
-        (ok ? made : failed)->fetch_add(1);
+        (ok ? made : failed)->fetch_add(1, std::memory_order_relaxed);
       }
-      if (running->fetch_sub(1) == 1)
+      if (running->fetch_sub(1) == 1) {
+        if (index_dirty->load(std::memory_order_acquire))
+          SaveIndex(writer, index_key, *index);
         WARN(
             "pipeline replay: made ", made->load(), " pipelines, ", failed->load(), " failed, ",
             keys->size() - made->load() - failed->load(), " already marked, in ",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
             " ms"
         );
-    }).detach();
-  }
+      }
+    };
+
+    for (int i = 1; i < worker_count; i++)
+      mullion::thread(run_worker).detach();
+    run_worker();
+  }).detach();
 }
 
 } // namespace mullion::replay

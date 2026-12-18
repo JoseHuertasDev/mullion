@@ -952,6 +952,20 @@ MTLDevice_newBinaryArchive(obj_handle_t device, const char *url, obj_handle_t *e
   return params.ret_archive;
 }
 
+WINEMETAL_API uint32_t
+MTLDevice_openBinaryArchives(obj_handle_t device, const char *prefix, obj_handle_t *out, uint32_t max_count) {
+  if (!prefix || !out || !max_count)
+    return 0;
+  struct unixcall_mtldevice_openbinaryarchives params;
+  params.device = device;
+  WMT_MEMPTR_SET(params.prefix, prefix);
+  WMT_MEMPTR_SET(params.ret_archives, out);
+  params.max_count = max_count;
+  params.ret_count = 0;
+  UNIX_CALL(WMTUnix_MTLDevice_openBinaryArchives, &params);
+  return params.ret_count;
+}
+
 WINEMETAL_API bool
 MTLBinaryArchive_serialize(obj_handle_t archive, const char *url, obj_handle_t *err_out) {
   struct unixcall_mtlbinaryarchive_serialize params;

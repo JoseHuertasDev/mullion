@@ -4233,6 +4233,118 @@ CREATES(_MTLDevice_newBinaryArchive)(void *obj) {
   return STATUS_SUCCESS;
 }
 
+struct open_archives_ctx {
+  id<MTLDevice> dev;
+  NSString *resolved;
+  id<MTLBinaryArchive> *opened;
+  uint32_t found;
+  _Atomic uint32_t next;
+};
+
+static void *
+open_archives_worker(void *arg) {
+  struct open_archives_ctx *ctx = arg;
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+  @autoreleasepool {
+    for (;;) {
+      uint32_t i = atomic_fetch_add_explicit(&ctx->next, 1, memory_order_relaxed);
+      if (i >= ctx->found)
+        break;
+      NSString *path = [NSString stringWithFormat:@"%@%u.metallib", ctx->resolved, i];
+      MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
+      desc.url = [NSURL fileURLWithPath:path];
+      NSError *err = nil;
+      ctx->opened[i] = [ctx->dev newBinaryArchiveWithDescriptor:desc error:&err];
+      [desc release];
+    }
+  }
+  return NULL;
+}
+
+static NTSTATUS
+CREATES(_MTLDevice_openBinaryArchives)(void *obj) {
+  struct unixcall_mtldevice_openbinaryarchives *params = obj;
+  params->ret_count = 0;
+  if (!params->prefix.ptr || !params->ret_archives.ptr || !params->max_count)
+    return STATUS_SUCCESS;
+  NSString *prefix_str = [[NSString alloc] initWithCString:params->prefix.ptr encoding:NSUTF8StringEncoding];
+  NSString *resolved = resolve_cache_dir(prefix_str, true);
+  if (!resolved) {
+    [prefix_str release];
+    return STATUS_SUCCESS;
+  }
+
+  const char *base_fs = resolved.fileSystemRepresentation;
+  uint32_t found = 0;
+  char path_buf[PATH_MAX];
+  while (found < params->max_count) {
+    int n = snprintf(path_buf, sizeof(path_buf), "%s%u.metallib", base_fs, found);
+    if (n <= 0 || (size_t)n >= sizeof(path_buf) || access(path_buf, R_OK) != 0)
+      break;
+    found++;
+  }
+  if (!found) {
+    [prefix_str release];
+    return STATUS_SUCCESS;
+  }
+
+  id<MTLBinaryArchive> *opened = calloc(found, sizeof(id<MTLBinaryArchive>));
+  if (!opened) {
+    [prefix_str release];
+    return STATUS_SUCCESS;
+  }
+
+  id<MTLDevice> dev = (id<MTLDevice>)params->device;
+  if (found <= 4) {
+    for (uint32_t i = 0; i < found; i++) {
+      NSString *path = [NSString stringWithFormat:@"%@%u.metallib", resolved, i];
+      MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
+      desc.url = [NSURL fileURLWithPath:path];
+      NSError *err = nil;
+      opened[i] = [dev newBinaryArchiveWithDescriptor:desc error:&err];
+      [desc release];
+      if (!opened[i])
+        break;
+    }
+  } else {
+    struct open_archives_ctx ctx = {dev, resolved, opened, found, 0};
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t nthreads = (uint32_t)(ncpu > 8 ? 8 : (ncpu < 2 ? 2 : ncpu));
+    if (nthreads > found)
+      nthreads = found;
+    pthread_t threads[8];
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+    uint32_t started = 0;
+    for (uint32_t t = 0; t < nthreads; t++) {
+      if (pthread_create(&threads[started], &attr, open_archives_worker, &ctx) == 0)
+        started++;
+    }
+    pthread_attr_destroy(&attr);
+    if (!started)
+      open_archives_worker(&ctx);
+    for (uint32_t t = 0; t < started; t++)
+      pthread_join(threads[t], NULL);
+  }
+
+  obj_handle_t *dst = (obj_handle_t *)params->ret_archives.ptr;
+  uint32_t valid = 0;
+  while (valid < found && opened[valid] != nil) {
+    dst[valid] = (obj_handle_t)opened[valid];
+    valid++;
+  }
+  for (uint32_t j = valid; j < found; j++) {
+    if (opened[j] != nil)
+      [opened[j] release];
+  }
+  free(opened);
+  [prefix_str release];
+  params->ret_count = valid;
+  return STATUS_SUCCESS;
+}
+
 // the archive's calls run on its own thread, which has no pool: what they autorelease is drained here, or it lives as
 // long as the thread (the descriptor its getter returns, with the pipeline's functions and compiled variants)
 static NTSTATUS

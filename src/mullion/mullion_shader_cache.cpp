@@ -74,28 +74,45 @@ ArchivedKey(const Sha1Digest &pipeline) {
 }
 } // namespace
 
-bool
-ShaderCache::isArchived(const Sha1Digest &pipeline, size_t shards) {
-  if (!scache_reader_ || !shards)
-    return false;
-  // the old one-byte marker says only that some shard held the pipeline
-  auto present = [shards](uint16_t shard) { return shard == UINT16_MAX || shard < shards; };
+std::optional<uint16_t>
+ShaderCache::archivedShard(const Sha1Digest &pipeline) {
+  if (!scache_reader_)
+    return std::nullopt;
   {
     std::shared_lock lock(archived_mutex_);
     if (auto found = archived_.find(pipeline); found != archived_.end())
-      return present(found->second);
+      return found->second;
   }
   auto marker = getReader().get(ArchivedKey(pipeline));
   if (!marker)
-    return false;
+    return std::nullopt;
   uint16_t shard = 0;
   auto size = marker.getBytes(&shard, sizeof(shard));
   if (size == 1 && shard == 1)
     shard = UINT16_MAX;
   else if (size != sizeof(shard) || shard == UINT16_MAX)
-    return false;
+    return std::nullopt;
   std::unique_lock lock(archived_mutex_);
-  return present(archived_.try_emplace(pipeline, shard).first->second);
+  return archived_.try_emplace(pipeline, shard).first->second;
+}
+
+bool
+ShaderCache::isArchived(const Sha1Digest &pipeline, size_t shards) {
+  if (!scache_reader_ || !shards)
+    return false;
+  // the old one-byte marker says only that some shard held the pipeline
+  auto shard = archivedShard(pipeline);
+  return shard && (*shard == UINT16_MAX || *shard < shards);
+}
+
+void
+ShaderCache::seedArchived(std::span<const std::pair<Sha1Digest, uint16_t>> entries) {
+  if (entries.empty())
+    return;
+  std::unique_lock lock(archived_mutex_);
+  archived_.reserve(archived_.size() + entries.size());
+  for (const auto &[key, shard] : entries)
+    archived_.try_emplace(key, shard);
 }
 
 void
