@@ -617,11 +617,14 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   }
 
   // Materializes all buffer GPU VA ranges read by a trackable graphics render pass (VB, IB, Root CBV/SRV, and
-  // bounded CBV/SRV/UAV descriptor tables at submission time). Returns false if any read cannot be bounded soundly.
+  // bounded CBV/SRV descriptor tables at submission time). Returns false if any read cannot be bounded soundly.
+  // Every draw in a read_trackable render pass has already been verified to have pso->uses_uav == false, so
+  // shaders in the pass cannot read or write any UAV range or mismatched stale descriptor type.
   bool
   CollectRenderReads(
       const D3D12RenderEncoderData *rd, std::vector<VARange> &reads, BufferAliases &aliases
   ) {
+    (void)aliases;
     if (!rd->read_trackable || rd->aliasing_after)
       return false;
     const uint64_t null_buf = device_->GetNullBuffer();
@@ -649,15 +652,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       if (base_index >= heap_count)
         return false;
 
-      // Read buffer SRV / texel buffer VAs from the heap's GPU argument buffer so unused/stale slots never
-      // dereference a destroyed raw Buffer*.
-      uint64_t heap_alloc_off = 0;
-      BufferAllocation *heap_alloc = device_->LookupBufferByVA(heap_base, &heap_alloc_off, aliases);
-      const uint64_t *gpu_descs =
-          heap_alloc && heap_alloc_off == 0 && heap_alloc->mappedMemory(0) &&
-                  heap_alloc->info().length >= uint64_t(heap_count) * kDescriptorStride
-              ? reinterpret_cast<const uint64_t *>(heap_alloc->mappedMemory(0))
-              : nullptr;
+      const uint64_t *gpu_descs = ref->heap->GetGPUDescriptors();
 
       const MTLD3D12RootSignature::ResourceTableSlot *slot_desc = nullptr;
       for (const auto &s : ref->rootsig->ResourceTableSlots) {
@@ -671,29 +666,27 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 
       for (uint32_t ri = 0; ri < slot_desc->range_count; ri++) {
         const auto &range = ref->rootsig->ResourceTableRanges[slot_desc->first_range + ri];
+        if (range.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
+          continue;
         for (uint32_t di = 0; di < range.count; di++) {
           const uint64_t idx = base_index + uint64_t(range.offset) + di;
           if (idx >= heap_count)
             break;
           const auto &desc = ref->heap->GetDescriptor(UINT(idx));
-          switch (desc.type) {
-          case ShaderVisibleDescriptorType::Null:
-          case ShaderVisibleDescriptorType::SRVTexture:
-            break;
-          case ShaderVisibleDescriptorType::UAVTexture:
-            if (range.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
-              return false;
-            break;
-          case ShaderVisibleDescriptorType::ConstantBuffer: {
-            const uint64_t addr = desc.ConstantBuffer.address;
-            const uint64_t size = desc.ConstantBuffer.size;
-            if (addr && size && addr != null_buf) {
-              if (size > UINT64_MAX - addr)
-                return false;
-              reads.push_back({addr, addr + size});
+          if (range.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+            if (desc.type == ShaderVisibleDescriptorType::ConstantBuffer) {
+              const uint64_t addr = desc.ConstantBuffer.address;
+              const uint64_t size = desc.ConstantBuffer.size;
+              if (addr && size && addr != null_buf) {
+                if (size > UINT64_MAX - addr)
+                  return false;
+                reads.push_back({addr, addr + size});
+              }
             }
-            break;
+            continue;
           }
+          // D3D12_DESCRIPTOR_RANGE_TYPE_SRV: only SRV descriptors can be legally read in this range.
+          switch (desc.type) {
           case ShaderVisibleDescriptorType::SRVBuffer: {
             if (!desc.SRVBuffer.buffer)
               break;
@@ -722,9 +715,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
             }
             break;
           }
-          case ShaderVisibleDescriptorType::UAVBuffer:
-          case ShaderVisibleDescriptorType::UAVTexelBuffer:
-            return false;
+          default:
+            break;
           }
         }
       }
@@ -3589,8 +3581,30 @@ public:
       encoded_.wait(lock, [&] { return !left; });
     }
     for (unsigned k = 0; k < parts; k++) {
-      for (auto i = bounds[k]; i < bounds[k + 1]; i++)
-        scope.inflight->encoders[size_t(passes[i].first->type)]++;
+      bool open_r = false, open_c = false, open_b = false;
+      for (auto i = bounds[k]; i < bounds[k + 1]; i++) {
+        auto t = passes[i].first->type;
+        if (t == EncoderType::Render) {
+          if (!open_r)
+            scope.inflight->encoders[size_t(t)]++;
+          open_r = kept[i] != 0;
+          open_c = open_b = false;
+        } else if (t == EncoderType::Compute) {
+          if (!open_c)
+            scope.inflight->encoders[size_t(t)]++;
+          open_c = kept[i] != 0;
+          open_r = open_b = false;
+        } else if (t == EncoderType::Blit) {
+          if (!open_b)
+            scope.inflight->encoders[size_t(t)]++;
+          open_b = kept[i] != 0;
+          open_r = open_c = false;
+        } else {
+          scope.inflight->encoders[size_t(t)]++;
+          if (t != EncoderType::Null)
+            open_r = open_c = open_b = false;
+        }
+      }
       order_aliases_ = carried[k + 1];
       if (sparse_mappings)
         scope.inflight->sparse_mappings = sparse_mappings;

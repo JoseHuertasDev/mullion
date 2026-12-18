@@ -174,6 +174,7 @@ public:
 
   virtual uint64_t GetGPUAddress() const = 0;
   virtual UINT GetDescriptorCount() const = 0;
+  virtual const uint64_t *GetGPUDescriptors() const = 0;
 };
 
 class alignas(MULLION_PAGE_SIZE) MTLD3D12SamplerDescriptorHeap : public ID3D12DescriptorHeap {

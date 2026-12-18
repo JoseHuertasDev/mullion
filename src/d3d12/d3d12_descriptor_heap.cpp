@@ -536,6 +536,11 @@ public:
     return desc_.NumDescriptors;
   }
 
+  const uint64_t *
+  GetGPUDescriptors() const override {
+    return reinterpret_cast<const uint64_t *>(mapped_argument_buffer_);
+  }
+
   static std::tuple<MTLD3D12DescriptorHeapImpl *, UINT>
   Find(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
     auto [heap, index] = GetShaderVisibleDescriptorHeap(pDevice, Handle);
