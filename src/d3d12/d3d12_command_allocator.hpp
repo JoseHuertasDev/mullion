@@ -190,6 +190,8 @@ struct B2BCopyRange {
 // D3D12-extended Render/Blit encoder payloads (trivial extra fields; allocated by AllocatePass).
 struct D3D12RenderEncoderData : RenderEncoderData {
   bool read_trackable = false;
+  bool timestamp_draws = false;
+  bool shared_icb = false;
   bool aliasing_after = false;
   BufferReadRange *buffer_reads = nullptr;
   DescriptorTableRef *table_refs = nullptr;
@@ -198,6 +200,8 @@ struct D3D12RenderEncoderData : RenderEncoderData {
 
 struct D3D12BlitEncoderData : BlitEncoderData {
   bool pure_b2b = true;
+  // The entire list only samples timestamps. The fill is private scratch, not a copy requested by the caller.
+  bool timestamp_only = false;
   bool aliasing_before = false;
   B2BCopyRange *b2b_copies = nullptr;
 };

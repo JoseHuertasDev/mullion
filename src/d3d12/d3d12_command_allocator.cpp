@@ -562,12 +562,15 @@ MTLD3D12CommandAllocatorImpl::AcquireICB(
         reusable_icbs_.erase(it);
         // ordering both this pass and the first pass that touched this ICB prevents overlap with the earlier pass
         // (including Continues merging) and keeps back-to-back re-execution of the same command list race-free
-        encoder_current->overlap = PassOverlap::Ordered;
-        encoder_current->late = false;
-        if (active.first_pass) {
-          active.first_pass->overlap = PassOverlap::Ordered;
-          active.first_pass->late = false;
-        }
+        auto order = [](EncoderData *pass) {
+          pass->overlap = PassOverlap::Ordered;
+          pass->late = false;
+          if (pass->type == EncoderType::Render)
+            static_cast<D3D12RenderEncoderData *>(pass)->shared_icb = true;
+        };
+        order(encoder_current);
+        if (active.first_pass)
+          order(active.first_pass);
         pooled = true;
         break;
       }

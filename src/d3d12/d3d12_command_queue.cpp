@@ -117,6 +117,7 @@ struct RootArgPatch {
 struct RenderPassPatch {
   uint32_t first_entry = 0;
   uint32_t entry_count = 0;
+  std::span<Stamp *const> markers{};
 };
 
 static size_t
@@ -821,11 +822,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // counts in the same occlusion window, and needs no timestamp of either's end. its resolvers run before the pass it
   // goes on in (EncodePass's `joined`): as no ordering point is between the two, what they read was there then too
   static bool
-  ContinuesTargets(const EncoderData *a, const EncoderData *b, uint32_t scissors, uint32_t viewports) {
-    if (!a || !b || a->type != EncoderType::Render || b->type != EncoderType::Render ||
-        a->stamps || b->stamps || b->start_stamps)
-      return false;
-    auto x = static_cast<const RenderEncoderData *>(a), y = static_cast<const RenderEncoderData *>(b);
+  SameTargets(const RenderEncoderData *x, const RenderEncoderData *y, uint32_t scissors, uint32_t viewports) {
     auto same = [](auto &p, auto &q) {
       return p.attachment.texture().handle == q.attachment.texture().handle &&
              (!p.attachment || (p.level == q.level && p.slice == q.slice && p.depth_plane == q.depth_plane &&
@@ -843,6 +840,14 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
            x->programmed_samples == y->programmed_samples &&
            !memcmp(x->sample_positions.data(), y->sample_positions.data(), sizeof(x->sample_positions)) &&
            scissors + y->scissors <= WMT::kPassRectangles && viewports + y->viewports <= WMT::kPassRectangles;
+  }
+
+  static bool
+  ContinuesTargets(const EncoderData *a, const EncoderData *b, uint32_t scissors, uint32_t viewports) {
+    return a && b && a->type == EncoderType::Render && b->type == EncoderType::Render &&
+           !a->stamps && !b->stamps && !b->start_stamps &&
+           SameTargets(static_cast<const RenderEncoderData *>(a), static_cast<const RenderEncoderData *>(b),
+                       scissors, viewports);
   }
 
   static bool
@@ -1687,6 +1692,92 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       passes.swap(out_passes);
       kept.swap(out_kept);
       pass_ordered.swap(out_ordered);
+    }
+  }
+
+  // A run of single-pass lists, separated only by timestamps. On Metal 3 their clocks are sampled at
+  // encoder boundaries: inside a render pass EndQuery already takes the end tick. Keep all those queries
+  // in order without loading and storing the attachments for each one. No changes to the recorded lists.
+  static void
+  JoinTimestampLists(
+      std::vector<std::pair<EncoderData *, uint64_t>> &passes, std::vector<char> &kept,
+      std::vector<char> &ordered, std::vector<RenderPassPatch> &patches, std::vector<Stamp *> &markers,
+      uint64_t &commands
+  ) {
+    const size_t n = passes.size();
+    auto next = [&](size_t i) {
+      // entry, one pass, and possibly the ordering Null added by Close. No submission boundary.
+      if (i + 1 >= n || ordered[i] || ordered[i + 1] || kept[i + 1] || patches[i + 1].entry_count)
+        return size_t(0);
+      auto entry = passes[i].first, p = passes[i + 1].first;
+      if (entry->type != EncoderType::Null || entry->overlap == PassOverlap::Ordered || entry->next != p ||
+          entry->stamps || entry->start_stamps)
+        return size_t(0);
+      if (!p->next)
+        return i + 2;
+      auto end = p->next;
+      if (i + 2 >= n || ordered[i + 2] || passes[i + 2].first != end || end->type != EncoderType::Null ||
+          end->stamps || end->start_stamps || end->next)
+        return size_t(0);
+      return i + 3;
+    };
+    auto render = [&](size_t i) -> const D3D12RenderEncoderData * {
+      auto p = passes[i + 1].first;
+      if (p->type != EncoderType::Render)
+        return nullptr;
+      auto r = static_cast<const D3D12RenderEncoderData *>(p);
+      if (!r->timestamp_draws || r->shared_icb || r->aliasing_after || r->statistics || r->rasterless ||
+          r->visibility_buffer || r->omitted)
+        return nullptr;
+      return r;
+    };
+    for (size_t i = 0; i + 1 < n; ++i) {
+      size_t k = next(i);
+      if (!k)
+        continue;
+      auto head = render(i);
+      if (!head)
+        continue;
+      uint32_t scissors = head->scissors, viewports = head->viewports;
+      size_t first = markers.size(), last = i + 1, after = k;
+      while (size_t end = next(k)) {
+        auto p = passes[k + 1].first;
+        if (p->type == EncoderType::Blit && static_cast<const D3D12BlitEncoderData *>(p)->timestamp_only &&
+            p->stamps && !p->start_stamps) {
+          k = end;
+          continue;
+        }
+        auto r = render(k);
+        if (!r || !SameTargets(head, r, scissors, viewports))
+          break;
+        // Before-render resolvers of distinct lists can run together. A repeated list would write the same ICB.
+        if (r->before_head.next.ptr && std::any_of(passes.begin() + i, passes.begin() + k,
+                                                  [p](const auto &v) { return v.first == p; }))
+          break;
+        // Each list has at least its entry and its pass, and contributes at most two chains of stamps.
+        // Keep earlier patches' spans valid while adding the rest.
+        if (markers.empty())
+          markers.reserve(n);
+        for (size_t m = after; m < k;) {
+          const size_t following = next(m);
+          markers.push_back(passes[m + 1].first->stamps);
+          commands -= passes[m + 1].second;
+          passes[m + 1] = {passes[m].first, 0};
+          m = following;
+        }
+        markers.push_back(p->start_stamps);
+        markers.push_back(p->stamps);
+        ordered[i + 1] = true;
+        kept[last] = true;
+        scissors += r->scissors;
+        viewports += r->viewports;
+        last = k + 1;
+        after = k = end;
+      }
+      if (last != i + 1) {
+        patches[i + 1].markers = {markers.data() + first, markers.size() - first};
+        i = after - 1;
+      }
     }
   }
 
@@ -3781,6 +3872,11 @@ public:
         std::vector<RenderPassPatch> pass_patches;
         std::vector<RootArgPatch> all_root_patches;
         CoalesceRenderBlitPasses(passes, kept, pass_ordered, commands, patch_arena, pass_patches, all_root_patches);
+        std::vector<Stamp *> markers;
+        if constexpr (!Metal4) {
+          if (!sparse_mappings && stamped > scope.inflight->sampled.size())
+            JoinTimestampLists(passes, kept, pass_ordered, pass_patches, markers, commands);
+        }
         std::vector<int8_t> compute_conc(passes.size(), -1);
         std::vector<char> compute_join_ord(passes.size(), 1);
         if constexpr (!Metal4) {
@@ -4262,7 +4358,8 @@ public:
   // the sample of a pass's timestamps in the command buffer's samples: the slot its encoder's end writes, which the
   // completion thread gives its queries
   void
-  Sample(InflightCommandBuffer &inflight, const EncoderData *pass, WMTSampleBufferAttachmentInfo &attachment) {
+  Sample(InflightCommandBuffer &inflight, const EncoderData *pass, WMTSampleBufferAttachmentInfo &attachment,
+         std::span<Stamp *const> markers = {}) {
     if (!inflight.samples && !(inflight.samples = device_->timestamp_samples.Take(device_->GetMTLDevice(), true, Metal4))) {
       ERR("EndQuery: Metal has no counter sample buffer for a timestamp");
       return;
@@ -4277,7 +4374,7 @@ public:
       for (auto stamp = pass->start_stamps; stamp; stamp = stamp->next)
         taken.push_back({stamp->heap, stamp->query});
     }
-    if (pass->stamps) {
+    if (pass->stamps || !markers.empty()) {
       // the profile's sample of the pass's end is the queries' too
       if (!attachment.sample_buffer)
         attachment = {inflight.samples, ~0ull /* MTLCounterDontSample */, inflight.sampled.size()};
@@ -4285,8 +4382,13 @@ public:
         attachment.end_of_encoder_sample_index = inflight.sampled.size();
       auto &[slot, taken] = inflight.sampled.emplace_back();
       slot = attachment.end_of_encoder_sample_index;
-      for (auto stamp = pass->stamps; stamp; stamp = stamp->next)
-        taken.push_back({stamp->heap, stamp->query});
+      auto take = [&](Stamp *stamp) {
+        for (; stamp; stamp = stamp->next)
+          taken.push_back({stamp->heap, stamp->query});
+      };
+      take(pass->stamps);
+      for (auto marker : markers)
+        take(marker);
     }
   }
 
@@ -4336,9 +4438,10 @@ public:
     std::vector<InflightCommandBuffer> own(parts);
     for (unsigned k = 0; k < parts; k++) {
       auto &samples = (k ? own[k] : *scope.inflight).samples;
-      if (!samples && std::any_of(passes.begin() + bounds[k], passes.begin() + bounds[k + 1],
-                                  [](auto &pass) { return pass.first->stamps || pass.first->start_stamps; }) &&
-          !(samples = device_->timestamp_samples.Take(device_->GetMTLDevice(), false, Metal4))) {
+      bool needed = false;
+      for (size_t i = bounds[k]; !samples && !needed && i < bounds[k + 1]; ++i)
+        needed = passes[i].first->stamps || passes[i].first->start_stamps || !pass_patches[i].markers.empty();
+      if (needed && !(samples = device_->timestamp_samples.Take(device_->GetMTLDevice(), false, Metal4))) {
         for (auto &part : own)
           if (part.samples)
             device_->timestamp_samples.Return(std::move(part.samples));
@@ -4412,8 +4515,9 @@ public:
           }
         auto pass = passes[i].first;
         WMTSampleBufferAttachmentInfo attachment{};
-        if (pass->start_stamps || pass->stamps)
-          Sample(inflight, pass, attachment);
+        auto markers = pass_patches[i].markers;
+        if (!render.encoder.handle && (pass->start_stamps || pass->stamps || !markers.empty()))
+          Sample(inflight, pass, attachment, markers);
         if (pass->type == EncoderType::ResolveTimestamps)
           ReadBack(inflight, static_cast<const ResolveTimestampsData *>(pass));
         else {

@@ -997,6 +997,7 @@ public:
     stores_.clear();
     markers_.clear();
     plain_pass_ = nullptr;
+    uav_draw_pass_ = nullptr;
     order_serial_ = 0;
     overlap_targets_.clear();
     ClearNamed();
@@ -1105,6 +1106,16 @@ public:
     // the next list of the call follows this one's last pass as a pass of this list would (Overlap), or a pass that
     // encodes nothing orders it after all before
     auto last = allocator_->encoder_current ? allocator_->encoder_current : allocator_->encoder_last;
+    // A single pass of ordinary draws, ordered only by its timestamps. An actual barrier, a UAV write or a
+    // query of another type must still end the pass. ICB reuse is checked at submission, after recording.
+    if (last && last == entry->next && last == plain_pass_ && last->type == EncoderType::Render &&
+        last != uav_draw_pass_ && last->start_stamps && last->stamps && !pending_aliasing_) {
+      uint64_t stamps = 0;
+      for (auto head : {last->start_stamps, last->stamps})
+        for (auto p = head; p; p = p->next)
+          ++stamps;
+      static_cast<D3D12RenderEncoderData *>(last)->timestamp_draws = order_serial_ == stamps;
+    }
     if (!plain_pass_ || last != plain_pass_ || order_serial_ != plain_serial_) {
       allocator_->InvalidateCurrentPass();
       allocator_->AllocatePass<EncoderData>()->type = EncoderType::Null;
@@ -5304,7 +5315,14 @@ public:
       pass->start_stamps = std::exchange(pending_start_stamps_, nullptr);
       return;
     }
+    // EndQuery accounts for one ordering point per timestamp. A barrier or any other ordering point must
+    // survive even if it has no encoder. Only a list made entirely of these queries may share a sample.
+    uint64_t queries = 0;
+    for (auto stamp = pending_start_stamps_; stamp; stamp = stamp->next)
+      ++queries;
+    const bool timestamps = allocator_->encoder_last == entry && order_serial_ == queries && !pending_aliasing_;
     PreBlit();
+    static_cast<D3D12BlitEncoderData *>(allocator_->encoder_current)->timestamp_only = timestamps;
     auto pass = allocator_->encoder_current;
     auto [_, offset] = allocator_->AllocateGPUHeap(sizeof(uint32_t), sizeof(uint32_t));
     auto &fill = allocator_->EncodeBlitCommand<wmtcmd_blit_fillbuffer>();
