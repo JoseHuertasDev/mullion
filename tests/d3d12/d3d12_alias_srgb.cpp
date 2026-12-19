@@ -5,6 +5,7 @@
 // (test_srgb_unorm_mismatch_usage_aliasing). for both twins of R8G8B8A8 and B8G8R8A8, each allowing unordered access or
 // not, a draw writes one through a render target view and a copy reads the other: through the linear twin, every
 // texel is what was drawn; through the sRGB twin, its encoding (D3D11.3 3.2.3.7), within one step.
+// For identical typeless allocations both views must also preserve their data at a common heap offset.
 // https://learn.microsoft.com/en-us/windows/win32/direct3d12/memory-aliasing-and-data-inheritance
 #include "d3d12_test.hpp"
 #include <cmath>
@@ -83,14 +84,18 @@ main(int argc, char **argv) {
     return verdict();
 
   for (auto &pair : pairs)
-    for (UINT flags = 0; flags < 4; flags++)
+    for (UINT flags = 0; flags < 5; flags++)
       for (bool srgb_writes : {false, true}) {
         // bit 0: the linear twin allows unordered access, bit 1: the sRGB twin
         const bool linear_uav = flags & 1, srgb_uav = flags & 2;
-        step("%s, %s writes, unordered access on %s", pair.bgra ? "B8G8R8A8" : "R8G8B8A8", srgb_writes ? "sRGB" : "linear",
+        const bool typeless = flags == 4;
+        step("%s%s, %s writes, unordered access on %s", pair.bgra ? "B8G8R8A8" : "R8G8B8A8",
+             typeless ? "_TYPELESS" : "", srgb_writes ? "sRGB" : "linear",
              flags == 3 ? "both" : linear_uav ? "the linear twin" : srgb_uav ? "the sRGB twin" : "neither");
         auto linear_desc = desc, srgb_desc = desc;
         linear_desc.Format = pair.linear, srgb_desc.Format = pair.srgb;
+        if (typeless)
+          linear_desc.Format = srgb_desc.Format = pair.bgra ? DXGI_FORMAT_B8G8R8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_TYPELESS;
         linear_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
                             (linear_uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
         srgb_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
@@ -122,7 +127,8 @@ main(int argc, char **argv) {
         pipeline_desc.SampleDesc.Count = 1;
         ComPtr<ID3D12PipelineState> pipeline;
         CHECK(device->CreateGraphicsPipelineState(&pipeline_desc, IID_PPV_ARGS(&pipeline)));
-        device->CreateRenderTargetView(writer, nullptr, rtv);
+        D3D12_RENDER_TARGET_VIEW_DESC view{pipeline_desc.RTVFormats[0], D3D12_RTV_DIMENSION_TEXTURE2D};
+        device->CreateRenderTargetView(writer, typeless ? &view : nullptr, rtv);
 
         CHECK(forget(readback.Get()));
         CHECK(allocator->Reset());

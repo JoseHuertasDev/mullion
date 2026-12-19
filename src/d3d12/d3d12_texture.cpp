@@ -110,9 +110,9 @@ ApplyPlacedTextureUsage(
     MTLD3D12Device *Device, WMTTextureInfo &Info, const MTL_DXGI_FORMAT_DESC &Format,
     std::span<const DXGI_FORMAT> Castable
 ) {
-  // on Apple8 and earlier, MTLTextureUsageShaderWrite disables lossless compression; limit the uncompressed layout
-  // match to placed textures whose format has an sRGB/linear twin or an explicit castable list so ordinary placed
-  // render targets (FP16, R11G11B10F, R10G10B10A2, R8/RG8, etc.) keep lossless compression.
+  // On Apple8 and earlier a writable texture has an uncompressed layout. Match it for a placed
+  // typed sRGB/linear pair with different UAV flags. A typeless texture has a single layout for
+  // both views. PopulateWMTTextureInfo already requests format views for cross-layout casts.
   auto pixel = Forget_sRGB(WMTPixelFormat(ORIGINAL_FORMAT(Info.pixel_format)));
   bool has_srgb_twin =
       pixel == WMTPixelFormatRGBA8Unorm || pixel == WMTPixelFormatBGRA8Unorm || pixel == WMTPixelFormatBGRX8Unorm;
@@ -121,7 +121,7 @@ ApplyPlacedTextureUsage(
       !DepthStencilPlanarFlags(pixel) &&
       any_bit_set(Device->GetMTLPixelFormatCapability(Info.pixel_format) & FormatCapability::Color) &&
       !(Info.usage & WMTTextureUsageShaderWrite) &&
-      (has_srgb_twin || !Castable.empty()))
+      ((has_srgb_twin && !(Format.Flag & MTL_DXGI_FORMAT_TYPELESS)) || !Castable.empty()))
     Info.usage = WMTTextureUsage(Info.usage | WMTTextureUsagePixelFormatView);
 }
 
