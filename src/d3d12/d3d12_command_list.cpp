@@ -214,9 +214,13 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   struct LateComputePatch {
     Com<MTLD3D12ComputePipelineState, false> state;
     wmtcmd_compute_setpso *command;
+    bool icb = false;
   };
   std::vector<LateRenderPatch> late_render_patches_;
   std::vector<LateComputePatch> late_compute_patches_;
+  // resources transitioned out of UAV into non-compute-only states during an open compute pass;
+  // avoids emitting a compute barrier unless the same resource re-enters a compute-reachable state in the same pass
+  small_vector<ID3D12Resource *, 16> deferred_uav_writes_;
   Stamp *pending_start_stamps_ = nullptr;
   // the graphics pipeline the list set, which pso_graphics_ may be a specialization of (TakeSpecialized)
   Com<MTLD3D12GraphicsPipelineState, false> pso_generic_;
@@ -397,8 +401,12 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
       stores_.clear();
     order_serial_++;
     vertex_order_ |= vertices;
-    if (allocator_->encoder_current)
-      allocator_->encoder_current->overlap = PassOverlap::Ordered;
+    if (allocator_->encoder_current) {
+      if (allocator_->encoder_current->type == EncoderType::Compute)
+        static_cast<ComputeEncoderData *>(allocator_->encoder_current)->pending_ordering = true;
+      else
+        allocator_->encoder_current->overlap = PassOverlap::Ordered;
+    }
   }
 
   // the overlap of a pass a draw or dispatch just began, after the passes before it are in the list
@@ -993,6 +1001,7 @@ public:
     overlap_targets_.clear();
     ClearNamed();
     pending_aliasing_ = false;
+    deferred_uav_writes_.clear();
     hoisted_ = nullptr;
     hoisted_for_ = nullptr;
     structure_run_ = {};
@@ -2163,12 +2172,16 @@ public:
     });
   }
 
+  static constexpr unsigned kViewEmulations =
+      SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER | SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP |
+      SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER;
+
   void
   RecordLateRenderPatch(wmtcmd_render_setpso *command, bool counting) {
     if (!pso_graphics_ || !pso_graphics_->left_out)
       return;
     const bool late_samplers = rootsig_graphics_ && rootsig_graphics_->LateSamplers;
-    if (!late_samplers && !(pso_graphics_->left_out & SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER))
+    if (!late_samplers && !(pso_graphics_->left_out & kViewEmulations))
       return;
     auto pass = static_cast<const RenderEncoderData *>(allocator_->encoder_current);
     uint32_t mask = 0;
@@ -2198,14 +2211,14 @@ public:
   }
 
   void
-  RecordLateComputePatch(wmtcmd_compute_setpso *command) {
+  RecordLateComputePatch(wmtcmd_compute_setpso *command, bool icb = false) {
     if (!pso_compute_ || !pso_compute_->left_out)
       return;
     const bool late_samplers = rootsig_compute_ && rootsig_compute_->LateSamplers;
-    if (!late_samplers && !(pso_compute_->left_out & SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER))
+    if (!late_samplers && !(pso_compute_->left_out & kViewEmulations))
       return;
     late_left_out |= pso_compute_->left_out;
-    late_compute_patches_.push_back({pso_compute_, command});
+    late_compute_patches_.push_back({pso_compute_, command, icb});
   }
 
   void
@@ -2257,7 +2270,7 @@ public:
               static_cast<MTLD3D12ComputePipelineState *>(variant)
           );
         }
-        if (auto pipeline = patch.state->WaitPipeline())
+        if (auto pipeline = patch.icb ? patch.state->WaitICBPipeline() : patch.state->WaitPipeline())
           patch.command->pso = pipeline;
       }
       remaining |= patch.state->left_out;
@@ -2661,6 +2674,30 @@ public:
       tracked_table_heaps_[slot] = heap;
       tracked_root_slot_mask_ |= uint64_t(1) << slot;
     }
+
+    if (!rootarg_graphics_uploaded_.buffer) {
+      render->read_trackable = false;
+      return;
+    }
+    auto *heap_ptr = cbv_srv_uav_heap_.ptr();
+    const auto *head = render->root_arg_bindings;
+    if (!head || head->buffer != rootarg_graphics_uploaded_.buffer ||
+        head->offset != rootarg_graphics_uploaded_.offset || head->rootsig != rs || head->heap != heap_ptr ||
+        head->bound_mask != rootarg_graphics_bound_mask_) {
+      allocator_->RetainRootSignature(rootsig_graphics_.ptr());
+      if (heap_ptr)
+        allocator_->RetainDescriptorHeap(heap_ptr);
+      auto *b = new (allocator_->AllocateCPUHeap(sizeof(RootArgBindingRef), alignof(RootArgBindingRef)))
+          RootArgBindingRef{
+              render->root_arg_bindings,
+              rootarg_graphics_uploaded_.buffer,
+              rootarg_graphics_uploaded_.offset,
+              rs,
+              heap_ptr,
+              rootarg_graphics_bound_mask_,
+          };
+      render->root_arg_bindings = b;
+    }
   }
 
   void STDMETHODCALLTYPE
@@ -2834,6 +2871,7 @@ public:
   ComputeEncoderData *
   StartComputePass(bool Parts = false) {
     allocator_->InvalidateCurrentPass();
+    deferred_uav_writes_.clear();
     ComputeEncoderData *compute = Parts ? allocator_->AllocatePass<ComputePartsEncoderData>()
                                        : allocator_->AllocatePass<ComputeEncoderData>();
     compute->type = EncoderType::Compute;
@@ -3250,7 +3288,11 @@ public:
         obj_handle_t src = src_res->buffer->current()->buffer();
         obj_handle_t dst = dst_res->buffer->current()->buffer();
         if (src != dst) {
-          allocator_->OrderDispatches();
+          uint32_t copy_scope = WMTBarrierScopeBuffers;
+          if (src_res->buffer->hasTexelViews() || dst_res->buffer->hasTexelViews())
+            copy_scope |= WMTBarrierScopeTextures;
+          allocator_->OrderDispatches(copy_scope);
+          deferred_uav_writes_.clear();
           uint32_t words = uint32_t(ByteCount >> 2);
           auto &cmd_pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
           cmd_pso.type = WMTComputeCommandSetPSO;
@@ -3269,7 +3311,7 @@ public:
           auto &cmd_disp = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
           cmd_disp.type = WMTComputeCommandDispatchThreads;
           cmd_disp.size = {words, 1, 1};
-          allocator_->OrderDispatches();
+          allocator_->OrderDispatches(copy_scope);
           dirty_state_.set(
               DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature
           );
@@ -4055,16 +4097,34 @@ public:
   // stream output) or aliases memory ends the render pass, and the next draw opens one that loads what this one
   // stored. a dispatch writes through UAVs alone and keeps its pass: `dispatched` is a barrier on one, before or after.
   // true when no later barrier of the call can order more; their resources still count (BarrierLeaves, BarrierNames)
+  static uint32_t
+  BarrierScopeFor(ID3D12Resource *resource) {
+    if (!resource)
+      return WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
+    auto *res = static_cast<MTLD3D12Resource *>(resource);
+    if (res->texture && !res->buffer)
+      return WMTBarrierScopeTextures;
+    if (res->buffer && !res->texture)
+      return res->buffer->hasTexelViews() ? (WMTBarrierScopeBuffers | WMTBarrierScopeTextures) : WMTBarrierScopeBuffers;
+    return WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
+  }
+
   bool
-  Order(bool drew, bool dispatched) {
+  Order(bool drew, bool dispatched, uint32_t compute_scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures) {
     auto type = allocator_->encoder_current ? allocator_->encoder_current->type : EncoderType::Null;
-    if (type == EncoderType::Render && drew)
+    if (type == EncoderType::Render && drew) {
       allocator_->InvalidateCurrentPass();
-    else if (type == EncoderType::Compute && dispatched)
-      allocator_->OrderDispatches();
-    else
-      return type != EncoderType::Render && type != EncoderType::Compute;
-    return true;
+      return true;
+    }
+    if (type == EncoderType::Compute && dispatched) {
+      allocator_->OrderDispatches(compute_scope);
+      if (compute_scope == (WMTBarrierScopeBuffers | WMTBarrierScopeTextures)) {
+        deferred_uav_writes_.clear();
+        return true;
+      }
+      return false;
+    }
+    return type != EncoderType::Render && type != EncoderType::Compute;
   }
 
   // lazily zero a pooled committed RT/DSV (created without CREATE_NOT_ZEROED) before its contents are read or
@@ -4286,18 +4346,46 @@ public:
       }
       bool other = barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
       auto &states = barrier.Transition;
-      // Compute dispatches can never use render-target/depth/pixel-only/copy/resolve states; transitioning out of one of
-      // those into UAV already crosses the render/blit->compute encoder boundary fence. Keep the barrier for COMMON (0)
-      // or any non-pixel/compute-reachable state (UAV, NON_PIXEL_SHADER_RESOURCE, VERTEX_AND_CONSTANT_BUFFER, GENERIC_READ).
+      ID3D12Resource *res_ptr = barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? states.pResource
+                                : barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV      ? barrier.UAV.pResource
+                                                                                       : nullptr;
+      const uint32_t bscope = BarrierScopeFor(res_ptr);
+      // Compute dispatches can never use render-target/depth/pixel-only/copy/resolve/index states; transitioning out of
+      // one of those into UAV already crosses the render/blit->compute encoder boundary fence. Similarly, transitioning
+      // UAV -> non_compute_only inside an open compute pass prepares a resource for a later Render/Blit pass (which
+      // waits on this compute encoder's fence) and needs no intra-compute barrier unless it re-enters compute.
       constexpr auto non_compute_only =
           D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ |
           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_STREAM_OUT |
-          D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_RESOLVE_DEST |
-          D3D12_RESOURCE_STATE_RESOLVE_SOURCE | D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE;
-      const bool compute_uav =
-          (states.StateBefore & uav) ||
-          ((states.StateAfter & uav) && (states.StateBefore == 0 || (states.StateBefore & ~non_compute_only) != 0));
-      ordered = Order(other || ((states.StateBefore & draw_writes) && PassWrote(states.pResource)), other || compute_uav);
+          D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE |
+          D3D12_RESOURCE_STATE_RESOLVE_DEST | D3D12_RESOURCE_STATE_RESOLVE_SOURCE |
+          D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE;
+      bool compute_uav = other;
+      if (!other) {
+        const bool in_compute =
+            allocator_->encoder_current && allocator_->encoder_current->type == EncoderType::Compute;
+        const bool after_non_compute_only = states.StateAfter != 0 && (states.StateAfter & ~non_compute_only) == 0;
+        const bool before_compute_reachable = states.StateBefore == 0 || (states.StateBefore & ~non_compute_only) != 0;
+        if ((states.StateBefore & uav) && after_non_compute_only && in_compute && states.pResource) {
+          if (std::ranges::find(deferred_uav_writes_, states.pResource) == deferred_uav_writes_.end())
+            deferred_uav_writes_.push_back(states.pResource);
+        } else if ((states.StateBefore & uav) || ((states.StateAfter & uav) && before_compute_reachable)) {
+          compute_uav = true;
+        } else if (in_compute && !after_non_compute_only && !deferred_uav_writes_.empty()) {
+          if (!states.pResource) {
+            compute_uav = true;
+          } else if (auto it = std::ranges::find(deferred_uav_writes_, states.pResource);
+                     it != deferred_uav_writes_.end()) {
+            deferred_uav_writes_.erase(it);
+            compute_uav = true;
+          }
+        }
+      }
+      if (compute_uav && res_ptr) {
+        if (auto it = std::ranges::find(deferred_uav_writes_, res_ptr); it != deferred_uav_writes_.end())
+          deferred_uav_writes_.erase(it);
+      }
+      ordered = Order(other || ((states.StateBefore & draw_writes) && PassWrote(states.pResource)), compute_uav, bscope);
     }
   };
 
@@ -5562,7 +5650,7 @@ public:
         cmd = parts ? allocator_->EncodeComputeResolver(sig, MaxCommandCount)
                     : allocator_->EncodeIndirectComputeCommand(sig, pso_compute_.ptr(), MaxCommandCount, &indirect_setpso);
         if (indirect_setpso)
-          RecordLateComputePatch(indirect_setpso);
+          RecordLateComputePatch(indirect_setpso, true);
         if (!active_statistics_.empty()) {
           // the resolver's threads write a command each
           size_t size = std::max<size_t>(MaxCommandCount, 1) * sizeof(uint64_t);
@@ -7304,11 +7392,12 @@ public:
         if (alias && KeptByAliasing(resource, resource))
           allocator_->encoder_current->late = false;
         else {
+          const uint32_t bscope = alias ? (WMTBarrierScopeBuffers | WMTBarrierScopeTextures) : BarrierScopeFor(resource);
           const bool compute_uav =
               alias || any(before, uav) ||
               (any(after, uav) && before != D3D12_BARRIER_ACCESS_NO_ACCESS &&
                (before == D3D12_BARRIER_ACCESS_COMMON || (before & ~non_compute_access) != 0));
-          ordered = Order(alias || (any(before, draw_writes) && PassWrote(resource)), compute_uav);
+          ordered = Order(alias || (any(before, draw_writes) && PassWrote(resource)), compute_uav, bscope);
         }
       }
   }

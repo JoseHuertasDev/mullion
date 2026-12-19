@@ -489,6 +489,8 @@ public:
 
   llvm::Value *
   DecodeTextureMinLODClamp(llvm::Value *Metadata) {
+    if (air.Has(SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP))
+      return llvm::ConstantFP::get(air.getFloatTy(), 0.0f);
     return ir.CreateBitCast(ir.CreateTrunc(Metadata, air.getIntTy()), air.getFloatTy());
   }
 
@@ -505,6 +507,8 @@ public:
   // the resource's min-LOD clamp, raised by a shader clamp or applied to an explicit LOD (D3D11.3 5.8.2)
   llvm::Value *
   ClampMinLOD(llvm::Value *Metadata, llvm::Value *LOD) {
+    if (air.Has(SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP))
+      return LOD ? LOD : llvm::ConstantFP::get(air.getFloatTy(), 0.0f);
     auto Clamp = DecodeTextureMinLODClamp(Metadata);
     return LOD ? air.CreateFPBinOp(llvm::air::AIRBuilder::fmax, Clamp, LOD) : Clamp;
   }
@@ -514,6 +518,8 @@ public:
   // texture query to detect it
   llvm::Value *
   ClampSample(const TextureResourceHandle &Tex, llvm::Value *Value) {
+    if (air.Has(SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP))
+      return Value;
     auto Empty = ir.CreateFCmpOGE(
         DecodeTextureMinLODClamp(Tex.Metadata), llvm::ConstantFP::get(air.getFloatTy(), 32.0f)
     );

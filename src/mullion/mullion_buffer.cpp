@@ -223,6 +223,7 @@ Buffer::createView(BufferViewDescriptor const &descriptor) {
     }
   }
   viewDescriptors_.push_back(descriptor);
+  has_texel_views_.store(true, std::memory_order_release);
   version_ = version_ + 1;
   return BufferViewKey(i, std::nullopt);;
 }

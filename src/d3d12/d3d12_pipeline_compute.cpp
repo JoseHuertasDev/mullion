@@ -35,6 +35,11 @@ class MTLD3D12ComputePipelineStateImpl : public MTLD3D12PipelineObject<MTLD3D12C
   // held for the pipeline's life, as a graphics pipeline holds its shaders
   SM50Shader shader_cs;
   MTL_SHADER_REFLECTION ref_cs;
+  // lazily compiled variant with support_indirect_command_buffers = true for ExecuteIndirect ICBs
+  WMT::Reference<WMT::Function> cs_func_;
+  WMTComputePipelineInfo icb_info_{};
+  WMT::Reference<WMT::ComputePipelineState> icb_pso_;
+  mullion::mutex icb_pso_mutex_;
 
 public:
   MTLD3D12ComputePipelineStateImpl(MTLD3D12Device *pDevice) :
@@ -107,7 +112,7 @@ public:
       WMTComputePipelineInfo info;
       WMT::InitializeComputePipelineInfo(info);
       info.compute_function = cs_func;
-      info.support_indirect_command_buffers = true;
+      info.support_indirect_command_buffers = false;
       uint64_t total_threads = uint64_t(threadgroup_size.width) * threadgroup_size.height * threadgroup_size.depth;
       info.tgsize_is_multiple_of_sgwidth = total_threads > 0 && (total_threads % device_->GetSIMDWidth()) == 0;
       if (total_threads > 0 && total_threads <= 1024)
@@ -115,6 +120,9 @@ public:
       auto *rs = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
       info.immutable_buffers = (1u << SM50_BINDING_INDEX_ROOT_ARGUMENTS) |
                                (rs->NumStaticSamplers ? (1u << SM50_BINDING_INDEX_STATIC_SAMPLERS) : 0u);
+      cs_func_ = cs_func;
+      icb_info_ = info;
+      icb_info_.support_indirect_command_buffers = true;
 
       // a pipeline whose threadgroups work together is measured below (GroupsAtOnce), so it is made here
       if (DeferredPipeline::Enabled() && !groups_work_together) {
@@ -148,6 +156,24 @@ public:
     if (device_->NamesPasses())
       device_->PipelineMade(name, "compute", start);
     return S_OK;
+  }
+
+  WMT::ComputePipelineState
+  WaitICBPipeline() override {
+    std::lock_guard lock(icb_pso_mutex_);
+    if (!icb_pso_ && cs_func_) {
+      WMT::Reference<WMT::Error> error;
+      auto icb_key = archive_key;
+      icb_key.data[0] ^= 0x49434250u;
+      icb_info_.compute_function = cs_func_;
+      if (!(icb_pso_ = device_->Archived(
+                icb_info_, error,
+                [&](auto &info, auto &err) { return device_->GetMTLDevice().newComputePipelineState(info, err); },
+                icb_key
+            )))
+        ERR("Failed to create ICB compute PSO of shader ", name, ": ", error.description().getUTF8String());
+    }
+    return icb_pso_ ? icb_pso_ : WaitPipeline();
   }
 
   HRESULT STDMETHODCALLTYPE

@@ -159,7 +159,16 @@ class MTLD3D12DescriptorHeapImpl final : public MTLD3D12Pageable<MTLD3D12Descrip
   Rc<Buffer> buffer_;
   ShaderVisibleDescriptorGPUStorage *mapped_argument_buffer_ = nullptr;
   uint64_t argument_buffer_gpu_address_ = 0;
-  std::atomic<bool> has_sparse_texel_buffer_{false};
+  std::atomic<uint32_t> view_emulations_{0};
+
+  void
+  MarkViewEmulation(uint32_t flags) {
+    if (!flags)
+      return;
+    view_emulations_.fetch_or(flags, std::memory_order_release);
+    if ((desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && (flags & ~device_->sampler_emulations.load()))
+      device_->sampler_emulations |= flags;
+  }
 
 public:
   MTLD3D12DescriptorHeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12DescriptorHeap>(pDevice) {}
@@ -272,6 +281,8 @@ public:
             TextureMetadata(Texture->arrayLength(View), 0) |
             (Texture->sampleCount() == 1 ? SM50_TEXTURE_MULTISAMPLE_METADATA_SINGLE : 0) |
             PlanesMetadata(Texture);
+      else if (ResourceMinLODClamp > 0.0f)
+        MarkViewEmulation(SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP);
       gpu_storage.SRVTexture.padding[0] = std::bit_cast<uint64_t>(BorderRange);
       // the view's place in its resource, which sampler feedback is recorded for: the first mip and how many mips the
       // resource has, a byte each, then 16 bits each for the first slice and the resource's width and height
@@ -343,12 +354,8 @@ public:
         uint32_t low = buffer_view.gpu_resource_id
             ? uint32_t(first)
             : (SM50_TEXEL_BUFFER_METADATA_SPARSE | uint32_t(ORIGINAL_FORMAT(UAVBuffer->pixelFormat(View))));
-        if (!buffer_view.gpu_resource_id) {
-          has_sparse_texel_buffer_.store(true, std::memory_order_release);
-          if ((desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
-              (SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER & ~device_->sampler_emulations))
-            device_->sampler_emulations |= SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER;
-        }
+        if (!buffer_view.gpu_resource_id)
+          MarkViewEmulation(SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER);
         gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
         gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | low;
         gpu_storage.UAVTexelBuffer.padding[0] = UAVBuffer->current()->gpuAddress();
@@ -401,12 +408,13 @@ public:
         uint32_t low = buffer_view.gpu_resource_id
             ? uint32_t(first)
             : (SM50_TEXEL_BUFFER_METADATA_SPARSE | uint32_t(ORIGINAL_FORMAT(Buffer->pixelFormat(View))));
-        if (!buffer_view.gpu_resource_id) {
-          has_sparse_texel_buffer_.store(true, std::memory_order_release);
-          if ((desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
-              (SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER & ~device_->sampler_emulations))
-            device_->sampler_emulations |= SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER;
-        }
+        uint32_t flags = 0;
+        if (!buffer_view.gpu_resource_id)
+          flags |= SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER;
+        if (Slice.elementCount & SM50_TEXEL_BUFFER_METADATA_RGB32)
+          flags |= SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER;
+        if (flags)
+          MarkViewEmulation(flags);
         gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
         gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | low;
         gpu_storage.UAVTexelBuffer.padding[1] = Buffer->current()->gpuAddress() + Slice.byteOffset;
@@ -561,19 +569,29 @@ public:
         &pHeapTo->mapped_argument_buffer_[DescriptorTo], &mapped_argument_buffer_[From],
         CopyCount * sizeof(mapped_argument_buffer_[0])
     );
-    if (has_sparse_texel_buffer_.load(std::memory_order_acquire)) {
-      for (UINT i = DescriptorTo; i < DescriptorTo + CopyCount; i++) {
+    if (uint32_t src_emu = view_emulations_.load(std::memory_order_acquire)) {
+      uint32_t copied_emu = 0;
+      for (UINT i = DescriptorTo; i < DescriptorTo + CopyCount && copied_emu != src_emu; i++) {
         auto type = pHeapTo->descriptors_[i].type;
-        if ((type == ShaderVisibleDescriptorType::SRVTexelBuffer ||
+        if ((src_emu & SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER) &&
+            (type == ShaderVisibleDescriptorType::SRVTexelBuffer ||
              type == ShaderVisibleDescriptorType::UAVTexelBuffer) &&
-            (pHeapTo->mapped_argument_buffer_[i].UAVTexelBuffer.metadata & SM50_TEXEL_BUFFER_METADATA_SPARSE)) {
-          pHeapTo->has_sparse_texel_buffer_.store(true, std::memory_order_release);
-          if ((pHeapTo->desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
-              (SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER & ~device_->sampler_emulations))
-            device_->sampler_emulations |= SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER;
-          break;
+            (pHeapTo->mapped_argument_buffer_[i].UAVTexelBuffer.metadata & SM50_TEXEL_BUFFER_METADATA_SPARSE))
+          copied_emu |= SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER;
+        if ((src_emu & SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER) &&
+            type == ShaderVisibleDescriptorType::SRVTexelBuffer &&
+            (pHeapTo->mapped_argument_buffer_[i].UAVTexelBuffer.metadata &
+             (uint64_t(SM50_TEXEL_BUFFER_METADATA_RGB32) << 32)))
+          copied_emu |= SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER;
+        if ((src_emu & SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP) &&
+            type == ShaderVisibleDescriptorType::SRVTexture) {
+          uint64_t meta = pHeapTo->mapped_argument_buffer_[i].SRVTexture.metadata;
+          if (!(meta & SM50_TEXTURE_METADATA_UNBOUND) && std::bit_cast<float>(uint32_t(meta)) > 0.0f)
+            copied_emu |= SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP;
         }
       }
+      if (copied_emu)
+        pHeapTo->MarkViewEmulation(copied_emu);
     }
   }
 

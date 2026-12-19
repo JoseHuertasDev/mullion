@@ -56,25 +56,29 @@ namespace mullion {
 constexpr auto kCommandQueueSize = 32u;
 const std::string dump_frames = env::getEnvVar("MULLION_D3D12_DUMP_FRAMES"); // as d3d12_device.hpp declares it
 
-// a pass whose barriers equal or outnumber its unbarriered dispatch transitions runs serially, where Metal
-// orders the dispatches itself and barriers cost nothing: a concurrent encoder's barriers take longer than that.
-// a pass with more overlapping dispatches than barriers, or an indirect command buffer's, stays concurrent
-static bool
-DispatchesOverlap(const wmtcmd_base *cmd) {
-  bool unordered = false; // a dispatch since the last barrier
-  bool barriered = false; // whether a barrier separated dispatches before the current one
-  uint32_t overlaps = 0, barriers = 0;
+struct ComputeOverlapStats {
+  uint32_t overlaps = 0;
+  uint32_t barriers = 0;
+  bool has_dispatch = false;
+  bool force_concurrent = false;
+};
+
+static void
+AccumulateComputeOverlap(const wmtcmd_base *cmd, ComputeOverlapStats &s, bool ordered_before) {
+  bool unordered = s.has_dispatch && !ordered_before;
+  bool barriered = s.has_dispatch && ordered_before;
   for (; cmd; cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
     switch (cmd->type) {
     case WMTComputeCommandDispatch:
     case WMTComputeCommandDispatchIndirect:
     case WMTComputeCommandDispatchThreads:
       if (unordered)
-        overlaps++;
+        s.overlaps++;
       else if (barriered)
-        barriers++;
+        s.barriers++;
       unordered = true;
       barriered = false;
+      s.has_dispatch = true;
       break;
     case WMTComputeCommandMemoryBarrier:
       if (unordered)
@@ -84,12 +88,258 @@ DispatchesOverlap(const wmtcmd_base *cmd) {
     case WMTComputeCommandExecuteCommandsInBuffer:
     case WMTComputeCommandExecuteCommandsInBufferIndirect:
     case WMTComputeCommandDispatchPart:
-      return true;
+      s.force_concurrent = true;
+      s.has_dispatch = true;
+      break;
     default:
       break;
     }
   }
-  return overlaps > barriers;
+}
+
+// a pass whose barriers equal or outnumber its unbarriered dispatch transitions runs serially, where Metal
+// orders the dispatches itself and barriers cost nothing: a concurrent encoder's barriers take longer than that.
+// a pass with more overlapping dispatches than barriers, or an indirect command buffer's, stays concurrent
+static bool
+DispatchesOverlap(const wmtcmd_base *cmd) {
+  ComputeOverlapStats s{};
+  AccumulateComputeOverlap(cmd, s, false);
+  return s.force_concurrent || s.overlaps > s.barriers;
+}
+
+struct RootArgPatch {
+  obj_handle_t orig_buffer;
+  uint64_t orig_offset;
+  obj_handle_t patch_buffer;
+  uint64_t patch_offset;
+};
+
+struct RenderPassPatch {
+  uint32_t first_entry = 0;
+  uint32_t entry_count = 0;
+};
+
+static size_t
+RenderCommandSize(uint16_t type) {
+  switch (WMTRenderCommandType(type)) {
+  case WMTRenderCommandNop:
+    return sizeof(wmtcmd_render_nop);
+  case WMTRenderCommandUseResource:
+    return sizeof(wmtcmd_render_useresource);
+  case WMTRenderCommandSetVertexBuffer:
+  case WMTRenderCommandSetFragmentBuffer:
+  case WMTRenderCommandSetFragmentScratch:
+  case WMTRenderCommandSetMeshBuffer:
+  case WMTRenderCommandSetObjectBuffer:
+    return sizeof(wmtcmd_render_setbuffer);
+  case WMTRenderCommandSetVertexBufferOffset:
+  case WMTRenderCommandSetFragmentBufferOffset:
+  case WMTRenderCommandSetMeshBufferOffset:
+  case WMTRenderCommandSetObjectBufferOffset:
+    return sizeof(wmtcmd_render_setbufferoffset);
+  case WMTRenderCommandSetVertexBytes:
+  case WMTRenderCommandSetFragmentBytes:
+  case WMTRenderCommandSetMeshBytes:
+    return sizeof(wmtcmd_render_setbytes);
+  case WMTRenderCommandSetFragmentTexture:
+    return sizeof(wmtcmd_render_settexture);
+  case WMTRenderCommandSetRasterizerState:
+    return sizeof(wmtcmd_render_setrasterizerstate);
+  case WMTRenderCommandSetViewports:
+    return sizeof(wmtcmd_render_setviewports);
+  case WMTRenderCommandSetScissorRects:
+    return sizeof(wmtcmd_render_setscissorrects);
+  case WMTRenderCommandSetPSO:
+    return sizeof(wmtcmd_render_setpso);
+  case WMTRenderCommandSetDSSO:
+    return sizeof(wmtcmd_render_setdsso);
+  case WMTRenderCommandSetDepthStencilState:
+    return sizeof(wmtcmd_render_setdepthstencilstate);
+  case WMTRenderCommandSetBlendFactorAndStencilRef:
+  case WMTRenderCommandSetBlendFactor:
+    return sizeof(wmtcmd_render_setblendcolor);
+  case WMTRenderCommandSetStencilRef:
+    return sizeof(wmtcmd_render_setstencilref);
+  case WMTRenderCommandSetDepthTestBounds:
+    return sizeof(wmtcmd_render_setdepthtestbounds);
+  case WMTRenderCommandSetVisibilityMode:
+    return sizeof(wmtcmd_render_setvisibilitymode);
+  case WMTRenderCommandDraw:
+    return sizeof(wmtcmd_render_draw);
+  case WMTRenderCommandDrawPatches:
+    return sizeof(wmtcmd_render_draw_patches);
+  case WMTRenderCommandDrawIndexed:
+    return sizeof(wmtcmd_render_draw_indexed);
+  case WMTRenderCommandDrawIndirect:
+    return sizeof(wmtcmd_render_draw_indirect);
+  case WMTRenderCommandDrawIndexedIndirect:
+    return sizeof(wmtcmd_render_draw_indexed_indirect);
+  case WMTRenderCommandDrawMeshThreadgroups:
+    return sizeof(wmtcmd_render_draw_meshthreadgroups);
+  case WMTRenderCommandDrawMeshThreadgroupsIndirect:
+    return sizeof(wmtcmd_render_draw_meshthreadgroups_indirect);
+  case WMTRenderCommandMemoryBarrier:
+    return sizeof(wmtcmd_render_memory_barrier);
+  case WMTRenderCommandMullionGeometryDraw:
+  case WMTRenderCommandMullionMeshDraw:
+    return sizeof(wmtcmd_render_mullion_geometry_draw);
+  case WMTRenderCommandMullionGeometryDrawIndexed:
+    return sizeof(wmtcmd_render_mullion_geometry_draw_indexed);
+  case WMTRenderCommandMullionGeometryDrawIndirect:
+    return sizeof(wmtcmd_render_mullion_geometry_draw_indirect);
+  case WMTRenderCommandMullionGeometryDrawIndexedIndirect:
+    return sizeof(wmtcmd_render_mullion_geometry_draw_indexed_indirect);
+  case WMTRenderCommandMullionTessellationMeshDraw:
+    return sizeof(wmtcmd_render_mullion_tessellation_mesh_draw);
+  case WMTRenderCommandMullionTessellationMeshDrawIndexed:
+    return sizeof(wmtcmd_render_mullion_tessellation_mesh_draw_indexed);
+  case WMTRenderCommandMullionTessellationMeshDrawIndirect:
+    return sizeof(wmtcmd_render_mullion_tessellation_mesh_draw_indirect);
+  case WMTRenderCommandMullionTessellationMeshDrawIndexedIndirect:
+    return sizeof(wmtcmd_render_mullion_tessellation_mesh_draw_indexed_indirect);
+  case WMTRenderCommandUpdateFence:
+  case WMTRenderCommandWaitForFence:
+    return sizeof(wmtcmd_render_fence_op);
+  case WMTRenderCommandSetViewport:
+    return sizeof(wmtcmd_render_setviewport);
+  case WMTRenderCommandSetScissorRect:
+    return sizeof(wmtcmd_render_setscissorrect);
+  case WMTRenderCommandDispatchThreadsPerTile:
+    return sizeof(wmtcmd_render_dispatch_threads_per_tile);
+  case WMTRenderCommandExecuteCommandsInBuffer:
+    return sizeof(wmtcmd_render_executecommands);
+  case WMTRenderCommandExecuteCommandsInBufferIndirect:
+    return sizeof(wmtcmd_render_executecommands_indirect);
+  default:
+    return 0;
+  }
+}
+
+static bool
+RenderCommandsPatchable(const wmtcmd_render_nop *cmd_head) {
+  for (const auto *cmd = static_cast<const wmtcmd_base *>(cmd_head->next.ptr); cmd;
+       cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
+    if (!RenderCommandSize(cmd->type))
+      return false;
+  }
+  return true;
+}
+
+template <typename Encoder>
+static void
+EncodePatchedRenderCommands(
+    Encoder &encoder, const wmtcmd_render_nop *cmd_head, std::span<const RootArgPatch> patches
+) {
+  if (patches.empty()) {
+    encoder.encodeCommands(cmd_head);
+    return;
+  }
+  // Pre-compute exact cloned byte size (worst case: every Set*BufferOffset upgrades to Set*Buffer)
+  size_t total_bytes = 0;
+  for (const auto *cmd = static_cast<const wmtcmd_base *>(cmd_head->next.ptr); cmd;
+       cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
+    size_t sz = RenderCommandSize(cmd->type);
+    if (sz < sizeof(wmtcmd_render_setbuffer))
+      sz = sizeof(wmtcmd_render_setbuffer);
+    total_bytes += (sz + 15u) & ~size_t(15u);
+  }
+  thread_local std::vector<std::byte> storage;
+  if (storage.size() < total_bytes)
+    storage.resize(total_bytes);
+
+  auto find_patch = [&](obj_handle_t buf, uint64_t off) -> const RootArgPatch * {
+    for (const auto &p : patches)
+      if (p.orig_buffer == buf && p.orig_offset == off)
+        return &p;
+    return nullptr;
+  };
+
+  auto stage_set_buf_type = [](int stage) -> WMTRenderCommandType {
+    switch (stage) {
+    case 0: return WMTRenderCommandSetVertexBuffer;
+    case 1: return WMTRenderCommandSetFragmentBuffer;
+    case 2: return WMTRenderCommandSetMeshBuffer;
+    default: return WMTRenderCommandSetObjectBuffer;
+    }
+  };
+
+  wmtcmd_render_nop patched_head{};
+  patched_head.type = WMTRenderCommandNop;
+  patched_head.next.set(nullptr);
+  wmtcmd_base *tail = reinterpret_cast<wmtcmd_base *>(&patched_head);
+  size_t cursor = 0;
+
+  obj_handle_t orig_buf[4] = {};
+  bool currently_patched[4] = {};
+
+  auto push_node = [&](const void *src, size_t sz) -> wmtcmd_base * {
+    auto *dst = reinterpret_cast<wmtcmd_base *>(storage.data() + cursor);
+    cursor += (sz + 15u) & ~size_t(15u);
+    memcpy(dst, src, sz);
+    dst->next.set(nullptr);
+    tail->next.set(dst);
+    tail = dst;
+    return dst;
+  };
+
+  for (const auto *cmd = static_cast<const wmtcmd_base *>(cmd_head->next.ptr); cmd;
+       cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
+    int stage = -1;
+    bool is_offset = false;
+    switch (WMTRenderCommandType(cmd->type)) {
+    case WMTRenderCommandSetVertexBuffer: stage = 0; break;
+    case WMTRenderCommandSetFragmentBuffer: stage = 1; break;
+    case WMTRenderCommandSetMeshBuffer: stage = 2; break;
+    case WMTRenderCommandSetObjectBuffer: stage = 3; break;
+    case WMTRenderCommandSetVertexBufferOffset: stage = 0; is_offset = true; break;
+    case WMTRenderCommandSetFragmentBufferOffset: stage = 1; is_offset = true; break;
+    case WMTRenderCommandSetMeshBufferOffset: stage = 2; is_offset = true; break;
+    case WMTRenderCommandSetObjectBufferOffset: stage = 3; is_offset = true; break;
+    default: break;
+    }
+    if (stage >= 0 && !is_offset) {
+      const auto *c = reinterpret_cast<const wmtcmd_render_setbuffer *>(cmd);
+      if (c->index == SM50_BINDING_INDEX_ROOT_ARGUMENTS) {
+        orig_buf[stage] = c->buffer;
+        wmtcmd_render_setbuffer repl = *c;
+        if (const auto *p = find_patch(c->buffer, c->offset)) {
+          repl.buffer = p->patch_buffer;
+          repl.offset = p->patch_offset;
+          currently_patched[stage] = true;
+        } else {
+          currently_patched[stage] = false;
+        }
+        push_node(&repl, sizeof(repl));
+        continue;
+      }
+    } else if (stage >= 0 && is_offset) {
+      const auto *c = reinterpret_cast<const wmtcmd_render_setbufferoffset *>(cmd);
+      if (c->index == SM50_BINDING_INDEX_ROOT_ARGUMENTS) {
+        if (const auto *p = find_patch(orig_buf[stage], c->offset)) {
+          wmtcmd_render_setbuffer repl{};
+          repl.type = stage_set_buf_type(stage);
+          repl.buffer = p->patch_buffer;
+          repl.offset = p->patch_offset;
+          repl.index = c->index;
+          currently_patched[stage] = true;
+          push_node(&repl, sizeof(repl));
+          continue;
+        }
+        if (currently_patched[stage]) {
+          wmtcmd_render_setbuffer repl{};
+          repl.type = stage_set_buf_type(stage);
+          repl.buffer = orig_buf[stage];
+          repl.offset = c->offset;
+          repl.index = c->index;
+          currently_patched[stage] = false;
+          push_node(&repl, sizeof(repl));
+          continue;
+        }
+      }
+    }
+    push_node(cmd, RenderCommandSize(cmd->type));
+  }
+  encoder.encodeCommands(&patched_head);
 }
 
 const GUID kD3D12CommandQueueDownlevelUUID = {
@@ -477,6 +727,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     WMT::Fence compute_update;
     bool compute_concurrent = false;
     bool compute_sole_in_group = false;
+    bool compute_next_ordered = false;
     decltype(std::declval<MetalCommandBuffer &>().blitCommandEncoder()) blit_encoder{};
     WMT::Fence blit_update;
 
@@ -502,6 +753,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         compute_update = {};
         compute_concurrent = false;
         compute_sole_in_group = false;
+        compute_next_ordered = false;
       }
     }
 
@@ -559,8 +811,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     auto *x = static_cast<const ComputeEncoderData *>(a), *y = static_cast<const ComputeEncoderData *>(b);
     if (x->rays || y->rays)
       return false;
-    return DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&x->cmd_head)) ==
-           DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&y->cmd_head));
+    return true;
   }
 
   // whether render pass `b`, a list's first, goes on in the encoder of `a`, the last of the list before, as one pass
@@ -754,38 +1005,575 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     }
   }
 
-  // Reorders local pass arrays (never mutating EncoderData) to hoist hazard-free pure B2B blits before matching
-  // render passes: [R0, Blit_1, R1, ..., Blit_m, Rm] -> [Blit_1..Blit_m] -> [R0..Rm].
+  struct PatchScratchBlock {
+    WMT::Reference<WMT::Buffer> buffer;
+    uint8_t *cpu = nullptr;
+    uint64_t gpu_address = 0;
+    uint64_t capacity = 0;
+    uint64_t used = 0;
+  };
+  static constexpr uint64_t kPatchBlockSize = 256ull * 1024;
+  static constexpr size_t kMaxPatchBlocks = 32;
+  mullion::mutex patch_pool_mutex_;
+  std::vector<PatchScratchBlock *> patch_all_blocks_;
+  std::vector<PatchScratchBlock *> patch_free_blocks_;
+
+  void
+  ReleasePatchBlocks(std::vector<PatchScratchBlock *> &blocks) {
+    if (blocks.empty())
+      return;
+    std::lock_guard<mullion::mutex> lock(patch_pool_mutex_);
+    for (auto *b : blocks) {
+      b->used = 0;
+      patch_free_blocks_.push_back(b);
+    }
+    blocks.clear();
+  }
+
+  struct PatchScratchArena {
+    MTLD3D12CommandQueueImpl *queue;
+    std::vector<PatchScratchBlock *> leased;
+
+    struct Slice {
+      obj_handle_t buffer = 0;
+      uint64_t offset = 0;
+      uint64_t gpu_address = 0;
+      uint8_t *cpu = nullptr;
+    };
+
+    explicit PatchScratchArena(MTLD3D12CommandQueueImpl *q) : queue(q) {}
+    ~PatchScratchArena() {
+      if (!leased.empty())
+        queue->ReleasePatchBlocks(leased);
+    }
+
+    bool
+    Alloc(uint64_t size, uint64_t alignment, Slice &out) {
+      if (!size)
+        return false;
+      auto try_block = [&](PatchScratchBlock *b) -> bool {
+        uint64_t off = (b->used + alignment - 1) & ~(alignment - 1);
+        if (off + size > b->capacity)
+          return false;
+        b->used = off + size;
+        out = {b->buffer.handle, off, b->gpu_address + off, b->cpu + off};
+        return true;
+      };
+      if (!leased.empty() && try_block(leased.back()))
+        return true;
+      PatchScratchBlock *blk = nullptr;
+      {
+        std::lock_guard<mullion::mutex> lock(queue->patch_pool_mutex_);
+        for (size_t i = 0; i < queue->patch_free_blocks_.size(); i++) {
+          if (queue->patch_free_blocks_[i]->capacity >= size) {
+            blk = queue->patch_free_blocks_[i];
+            queue->patch_free_blocks_.erase(queue->patch_free_blocks_.begin() + i);
+            break;
+          }
+        }
+        if (!blk && queue->patch_all_blocks_.size() < kMaxPatchBlocks) {
+          uint64_t cap = std::max<uint64_t>(kPatchBlockSize, (size + 4095ull) & ~4095ull);
+          WMTBufferInfo info{};
+          info.length = cap;
+          info.options = WMTResourceOptions(WMTResourceStorageModeShared | WMTResourceHazardTrackingModeUntracked);
+          auto buf = queue->device_->GetMTLDevice().newBuffer(info);
+          if (buf && info.memory.get() && info.gpu_address) {
+            queue->device_->RegisterResidency(buf);
+            blk = new PatchScratchBlock{std::move(buf), static_cast<uint8_t *>(info.memory.get()), info.gpu_address, cap, 0};
+            queue->patch_all_blocks_.push_back(blk);
+          }
+        }
+      }
+      if (!blk)
+        return false;
+      leased.push_back(blk);
+      return try_block(blk);
+    }
+
+    template <typename Inflight>
+    void
+    AttachTo(Inflight &inflight) {
+      if (leased.empty())
+        return;
+      inflight.patch_blocks.insert(inflight.patch_blocks.end(), leased.begin(), leased.end());
+      leased.clear();
+    }
+  };
+
+  struct ShadowEntry {
+    uint64_t dst_start, dst_end;
+    uint64_t src_start, src_end;
+    size_t deferred_idx;
+  };
+
+  struct DeferredBlitPlan {
+    size_t token; // pass index (parallel) or opaque slot (sequential)
+    EncoderData *pass;
+    uint32_t live_copies;
+  };
+
+  struct RenderBlitChainResult {
+    std::vector<size_t> hoisted_tokens;
+    std::vector<EncoderData *> hoisted_passes;
+    std::vector<size_t> render_tokens;
+    std::vector<EncoderData *> render_passes;
+    std::vector<RenderPassPatch> render_patches;
+    std::vector<DeferredBlitPlan> deferred_blits;
+    uint32_t shadow_patched_renders = 0;
+    uint32_t elided_blits = 0;
+  };
+
+  // Validates `rk` against `shadow` and allocates submission-time cloned descriptor tables + root-argument blocks
+  // into `arena` for every TableCBV reading a shadowed dst range. Transactional: allocates scratch only if 100% sound.
+  bool
+  ValidateAndPatchRenderAgainstShadow(
+      const D3D12RenderEncoderData *rk, const std::vector<ShadowEntry> &shadow, PatchScratchArena &arena,
+      std::vector<RootArgPatch> &all_root_patches, RenderPassPatch &out_patch, std::vector<VARange> &out_reads
+  ) {
+    out_patch = {};
+    out_reads.clear();
+    if (!rk->read_trackable || !rk->root_arg_bindings)
+      return false;
+    const uint64_t null_buf = device_->GetNullBuffer();
+    const void *arg_base = device_->recording.arguments.base;
+    if (!arg_base)
+      return false;
+
+    auto find_shadow = [&](uint64_t s, uint64_t e) -> const ShadowEntry * {
+      for (const auto &sh : shadow)
+        if (RangesOverlap(sh.dst_start, sh.dst_end, s, e))
+          return &sh;
+      return nullptr;
+    };
+
+    // 1. Direct non-table buffer reads (VB, IB, Root CBV, Root SRV) are not patched in v2: reject any shadow overlap.
+    for (const auto *r = rk->buffer_reads; r; r = r->next) {
+      if (r->va_start && r->va_end > r->va_start && r->va_start != null_buf) {
+        if (find_shadow(r->va_start, r->va_end))
+          return false;
+        out_reads.push_back({r->va_start, r->va_end});
+      }
+    }
+
+    // 2. Collect distinct RootArgBindingRefs and check bijection on (buffer, offset).
+    struct CBVPatch {
+      uint32_t rel_idx;
+      uint64_t new_va;
+    };
+    struct SlotPlan {
+      uint32_t qword_off;
+      const uint64_t *gpu_descs;
+      uint64_t base_index;
+      uint32_t copy_count;
+      uint32_t first_cbv;
+      uint32_t cbv_count;
+    };
+    struct BindingPlan {
+      const RootArgBindingRef *ref;
+      const uint64_t *orig_qwords;
+      uint32_t upload_qwords;
+      uint32_t first_slot;
+      uint32_t slot_count;
+    };
+
+    small_vector<const RootArgBindingRef *, 8> bindings;
+    for (const auto *b = rk->root_arg_bindings; b; b = b->next) {
+      bool dup = false;
+      for (const auto *prev : bindings) {
+        if (prev->buffer == b->buffer && prev->offset == b->offset) {
+          if (prev->rootsig != b->rootsig || prev->heap != b->heap || prev->bound_mask != b->bound_mask)
+            return false;
+          dup = true;
+          break;
+        }
+      }
+      if (!dup)
+        bindings.push_back(b);
+    }
+
+#ifdef MULLION_USE_EMBEDDED_HEAP_POINTER
+    constexpr uint64_t kDescriptorStride = 1ull << EMBEDDED_DESCRIPTOR_HANDLE::kIncrementBits;
+#else
+    constexpr uint64_t kDescriptorStride = 32;
+#endif
+    static_assert(kDescriptorStride == 32);
+
+    std::vector<CBVPatch> cbv_patches;
+    std::vector<SlotPlan> slot_plans;
+    std::vector<BindingPlan> binding_plans;
+
+    for (const auto *b : bindings) {
+      if (!b->rootsig || !b->rootsig->UploadQwords || b->rootsig->UploadQwords > MTLD3D12RootSignature::kMaxUploadQwords)
+        return false;
+      const auto *orig_qwords = reinterpret_cast<const uint64_t *>(ptr_add(arg_base, b->offset));
+      const uint32_t first_slot_for_b = uint32_t(slot_plans.size());
+
+      for (const auto &slot_desc : b->rootsig->ResourceTableSlots) {
+        if (slot_desc.slot >= D3D12_MAX_ROOT_COST || !(b->bound_mask & (uint64_t(1) << slot_desc.slot)))
+          continue;
+        const uint32_t qword_off = b->rootsig->SlotQwordOffsets[slot_desc.slot];
+        if (qword_off >= b->rootsig->UploadQwords)
+          return false;
+        const uint64_t gpu_handle = orig_qwords[qword_off];
+        if (!gpu_handle)
+          continue;
+        if (!b->heap)
+          return false;
+        const uint64_t heap_base = b->heap->GetGPUAddress();
+        const uint32_t heap_count = b->heap->GetDescriptorCount();
+        if (!heap_base || !heap_count || gpu_handle < heap_base)
+          return false;
+        const uint64_t byte_off = gpu_handle - heap_base;
+        if (byte_off & (kDescriptorStride - 1))
+          return false;
+        const uint64_t base_index = byte_off / kDescriptorStride;
+        if (base_index >= heap_count)
+          return false;
+        const uint64_t *gpu_descs = b->heap->GetGPUDescriptors();
+        if (!gpu_descs)
+          return false;
+
+        uint64_t max_end = 0;
+        const uint32_t first_cbv_for_slot = uint32_t(cbv_patches.size());
+        const uint64_t avail = heap_count - base_index;
+
+        for (uint32_t ri = 0; ri < slot_desc.range_count; ri++) {
+          const auto &range = b->rootsig->ResourceTableRanges[slot_desc.first_range + ri];
+          const uint64_t r_end = std::min<uint64_t>(uint64_t(range.offset) + range.count, avail);
+          if (r_end > max_end)
+            max_end = r_end;
+          if (range.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
+            continue;
+          for (uint32_t di = 0; di < range.count; di++) {
+            const uint64_t rel = uint64_t(range.offset) + di;
+            if (rel >= avail)
+              break;
+            const uint64_t idx = base_index + rel;
+            const auto &desc = b->heap->GetDescriptor(UINT(idx));
+            if (range.type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+              if (desc.type == ShaderVisibleDescriptorType::ConstantBuffer) {
+                const uint64_t addr = desc.ConstantBuffer.address;
+                const uint64_t size = desc.ConstantBuffer.size;
+                if (addr && size && addr != null_buf) {
+                  if (size > UINT64_MAX - addr)
+                    return false;
+                  if (const auto *sh = find_shadow(addr, addr + size)) {
+                    // Require full containment inside the shadow entry and 16-byte alignment for MSL constant uint4*
+                    if (addr < sh->dst_start || addr + size > sh->dst_end)
+                      return false;
+                    const uint64_t src_va = sh->src_start + (addr - sh->dst_start);
+                    if (src_va & 15ull)
+                      return false;
+                    cbv_patches.push_back({uint32_t(rel), src_va});
+                    out_reads.push_back({src_va, src_va + size});
+                  } else {
+                    out_reads.push_back({addr, addr + size});
+                  }
+                }
+              }
+              continue;
+            }
+            // D3D12_DESCRIPTOR_RANGE_TYPE_SRV: reject any SRVBuffer / SRVTexelBuffer overlapping shadow
+            switch (desc.type) {
+            case ShaderVisibleDescriptorType::SRVBuffer: {
+              if (!desc.SRVBuffer.buffer)
+                break;
+              const uint64_t addr = gpu_descs[idx * 4 + 0];
+              const uint64_t size = desc.SRVBuffer.slice.byteLength;
+              if (addr && size && addr != null_buf) {
+                if (size > UINT64_MAX - addr || find_shadow(addr, addr + size))
+                  return false;
+                out_reads.push_back({addr, addr + size});
+              }
+              break;
+            }
+            case ShaderVisibleDescriptorType::SRVTexelBuffer: {
+              if (!desc.SRVTexelBuffer.buffer)
+                break;
+              const uint64_t addr = gpu_descs[idx * 4 + 3];
+              const uint64_t size = desc.SRVTexelBuffer.slice.byteLength;
+              if (addr && size && addr != null_buf) {
+                if (size > UINT64_MAX - addr || find_shadow(addr, addr + size))
+                  return false;
+                out_reads.push_back({addr, addr + size});
+              }
+              break;
+            }
+            default:
+              break;
+            }
+          }
+        }
+
+        const uint32_t cbv_count = uint32_t(cbv_patches.size()) - first_cbv_for_slot;
+        if (cbv_count) {
+          if (!max_end || max_end > 2048)
+            return false;
+          slot_plans.push_back({qword_off, gpu_descs, base_index, uint32_t(max_end), first_cbv_for_slot, cbv_count});
+        }
+      }
+
+      const uint32_t slot_count = uint32_t(slot_plans.size()) - first_slot_for_b;
+      if (slot_count)
+        binding_plans.push_back({b, orig_qwords, b->rootsig->UploadQwords, first_slot_for_b, slot_count});
+    }
+
+    if (binding_plans.empty())
+      return true;
+    if (!RenderCommandsPatchable(&rk->cmd_head))
+      return false;
+
+    // 3. Commit scratch allocations for patched tables + root arguments
+    const uint32_t first_patch = uint32_t(all_root_patches.size());
+    for (const auto &bp : binding_plans) {
+      typename PatchScratchArena::Slice root_slice{};
+      if (!arena.Alloc(uint64_t(bp.upload_qwords) * sizeof(uint64_t), 64, root_slice)) {
+        all_root_patches.resize(first_patch);
+        return false;
+      }
+      auto *patched_qwords = reinterpret_cast<uint64_t *>(root_slice.cpu);
+      memcpy(patched_qwords, bp.orig_qwords, uint64_t(bp.upload_qwords) * sizeof(uint64_t));
+
+      for (uint32_t si = 0; si < bp.slot_count; si++) {
+        const auto &sp = slot_plans[bp.first_slot + si];
+        typename PatchScratchArena::Slice table_slice{};
+        const uint64_t table_bytes = uint64_t(sp.copy_count) * kDescriptorStride;
+        if (!arena.Alloc(table_bytes, 64, table_slice)) {
+          all_root_patches.resize(first_patch);
+          return false;
+        }
+        auto *cloned_descs = reinterpret_cast<uint64_t *>(table_slice.cpu);
+        memcpy(cloned_descs, sp.gpu_descs + sp.base_index * 4, table_bytes);
+        for (uint32_t ci = 0; ci < sp.cbv_count; ci++) {
+          const auto &cp = cbv_patches[sp.first_cbv + ci];
+          cloned_descs[uint64_t(cp.rel_idx) * 4 + 0] = cp.new_va;
+        }
+        patched_qwords[sp.qword_off] = table_slice.gpu_address;
+      }
+      all_root_patches.push_back({bp.ref->buffer, bp.ref->offset, root_slice.buffer, root_slice.offset});
+    }
+    out_patch = {first_patch, uint32_t(all_root_patches.size()) - first_patch};
+    return true;
+  }
+
+  // Attempts to extend a Render <-> pure B2B Blit chain starting at `r0` via either v1 hoisting (non-overlapping blits
+  // before R0) or v2 deferred CBV shadow-redirect (overlapping CBV blits deferred after Rm, with superseded intermediate
+  // blits elided completely). `next_pair` returns the next (blit_token, blit_pass, render_token, render_pass) or false.
+  template <typename NextPairFn>
+  bool
+  PlanRenderBlitChain(
+      size_t r0_token, EncoderData *r0_pass, PatchScratchArena &arena, std::vector<RootArgPatch> &all_root_patches,
+      RenderBlitChainResult &out, NextPairFn &&next_pair
+  ) {
+    out = {};
+    const auto *r0 = static_cast<const D3D12RenderEncoderData *>(r0_pass);
+    out.render_tokens.push_back(r0_token);
+    out.render_passes.push_back(r0_pass);
+    out.render_patches.push_back({});
+
+    std::vector<VARange> render_reads, hoisted_writes, hoisted_reads, deferred_sources, rk_reads;
+    std::vector<ShadowEntry> shadow;
+    BufferAliases aliases;
+    uint32_t total_scissors = r0->scissors, total_viewports = r0->viewports;
+    bool r0_collected = false;
+
+    while (true) {
+      size_t blit_token = 0, render_token = 0;
+      EncoderData *blit_pass = nullptr, *render_pass = nullptr;
+      if (!next_pair(total_scissors, total_viewports, blit_token, blit_pass, render_token, render_pass))
+        break;
+
+      const auto *bk = static_cast<const D3D12BlitEncoderData *>(blit_pass);
+      const auto *rk = static_cast<const D3D12RenderEncoderData *>(render_pass);
+
+      if (!r0_collected) {
+        if (!CollectRenderReads(r0, render_reads, aliases))
+          break;
+        r0_collected = true;
+      }
+
+      // 1. Try v1 Hoist before R0 when Bk has zero conflicts with render_reads, hoisted blits, and active shadow/sources
+      bool can_hoist = BlitCanHoist(bk, render_reads, hoisted_writes, hoisted_reads);
+      if (can_hoist && (!shadow.empty() || !deferred_sources.empty())) {
+        for (const auto *c = bk->b2b_copies; c && can_hoist; c = c->next) {
+          for (const auto &sh : shadow) {
+            if (RangesOverlap(sh.dst_start, sh.dst_end, c->dst_start, c->dst_end) ||
+                RangesOverlap(sh.dst_start, sh.dst_end, c->src_start, c->src_end)) {
+              can_hoist = false;
+              break;
+            }
+          }
+          if (can_hoist && OverlapsAny(deferred_sources, c->dst_start, c->dst_end))
+            can_hoist = false;
+        }
+      }
+
+      if (can_hoist) {
+        RenderPassPatch rk_patch{};
+        if (!shadow.empty()) {
+          if (!ValidateAndPatchRenderAgainstShadow(rk, shadow, arena, all_root_patches, rk_patch, rk_reads))
+            break;
+        }
+        RecordHoistedBlit(bk, hoisted_writes, hoisted_reads);
+        out.hoisted_tokens.push_back(blit_token);
+        out.hoisted_passes.push_back(blit_pass);
+        out.render_tokens.push_back(render_token);
+        out.render_passes.push_back(render_pass);
+        out.render_patches.push_back(rk_patch);
+        if (rk_patch.entry_count)
+          out.shadow_patched_renders++;
+        total_scissors += rk->scissors;
+        total_viewports += rk->viewports;
+
+        if (!shadow.empty()) {
+          render_reads.insert(render_reads.end(), rk_reads.begin(), rk_reads.end());
+          if (rk->aliasing_after)
+            break;
+        } else {
+          if (!rk->read_trackable || rk->aliasing_after || !CollectRenderReads(rk, render_reads, aliases))
+            break;
+        }
+        continue;
+      }
+
+      // 2. Try v2 Defer after Rm with CBV shadow-redirect
+      small_vector<const B2BCopyRange *, 4> copies;
+      for (const auto *c = bk->b2b_copies; c; c = c->next)
+        copies.push_back(c);
+      std::reverse(copies.begin(), copies.end()); // chronological order
+
+      std::vector<ShadowEntry> next_shadow = shadow;
+      std::vector<VARange> added_sources;
+      std::vector<size_t> replaced_deferred_indices;
+      const size_t new_def_idx = out.deferred_blits.size();
+      bool defer_ok = !copies.empty();
+
+      for (const auto *c : copies) {
+        if (!c->dst_start || c->dst_end <= c->dst_start || !c->src_start || c->src_end <= c->src_start ||
+            (c->dst_end - c->dst_start) != (c->src_end - c->src_start)) {
+          defer_ok = false;
+          break;
+        }
+        if (RangesOverlap(c->src_start, c->src_end, c->dst_start, c->dst_end)) {
+          defer_ok = false;
+          break;
+        }
+        if (OverlapsAny(deferred_sources, c->dst_start, c->dst_end) ||
+            OverlapsAny(added_sources, c->dst_start, c->dst_end)) {
+          defer_ok = false;
+          break;
+        }
+        // No RAW on existing deferred dsts
+        for (const auto &sh : next_shadow) {
+          if (RangesOverlap(sh.dst_start, sh.dst_end, c->src_start, c->src_end)) {
+            defer_ok = false;
+            break;
+          }
+        }
+        if (!defer_ok)
+          break;
+
+        // Overlapping existing shadow entries must be completely covered (no partial split)
+        for (size_t si = 0; si < next_shadow.size();) {
+          const auto &sh = next_shadow[si];
+          if (RangesOverlap(sh.dst_start, sh.dst_end, c->dst_start, c->dst_end)) {
+            if (c->dst_start <= sh.dst_start && sh.dst_end <= c->dst_end) {
+              replaced_deferred_indices.push_back(sh.deferred_idx);
+              next_shadow.erase(next_shadow.begin() + si);
+              continue;
+            }
+            defer_ok = false;
+            break;
+          }
+          si++;
+        }
+        if (!defer_ok)
+          break;
+
+        next_shadow.push_back({c->dst_start, c->dst_end, c->src_start, c->src_end, new_def_idx});
+        added_sources.push_back({c->src_start, c->src_end});
+      }
+      if (!defer_ok)
+        break;
+
+      RenderPassPatch rk_patch{};
+      if (!ValidateAndPatchRenderAgainstShadow(rk, next_shadow, arena, all_root_patches, rk_patch, rk_reads))
+        break;
+
+      // Commit deferred blit & patched render
+      out.deferred_blits.push_back({blit_token, blit_pass, uint32_t(copies.size())});
+      for (size_t di : replaced_deferred_indices) {
+        if (out.deferred_blits[di].live_copies > 0)
+          out.deferred_blits[di].live_copies--;
+      }
+      shadow = std::move(next_shadow);
+      deferred_sources.insert(deferred_sources.end(), added_sources.begin(), added_sources.end());
+      render_reads.insert(render_reads.end(), rk_reads.begin(), rk_reads.end());
+      out.render_tokens.push_back(render_token);
+      out.render_passes.push_back(render_pass);
+      out.render_patches.push_back(rk_patch);
+      if (rk_patch.entry_count)
+        out.shadow_patched_renders++;
+      total_scissors += rk->scissors;
+      total_viewports += rk->viewports;
+
+      if (rk->aliasing_after)
+        break;
+    }
+
+    if (out.hoisted_passes.empty() && out.deferred_blits.empty())
+      return false;
+
+    for (const auto &d : out.deferred_blits)
+      if (d.live_copies == 0)
+        out.elided_blits++;
+    return true;
+  }
+
+  // Reorders local pass arrays (never mutating EncoderData) to coalesce Render <-> pure B2B Blit chains via
+  // v1 hoisting and v2 deferred CBV shadow-redirect + dead blit elision:
+  // [R0, B1, R1, ..., Bm, Rm] -> [Hoisted Blits] -> [Merged Render R0..Rm (patched)] -> [Live Deferred Blits].
   void
   CoalesceRenderBlitPasses(
       std::vector<std::pair<EncoderData *, uint64_t>> &passes, std::vector<char> &kept,
-      std::vector<char> &pass_ordered
+      std::vector<char> &pass_ordered, uint64_t &commands, PatchScratchArena &arena,
+      std::vector<RenderPassPatch> &pass_patches, std::vector<RootArgPatch> &all_root_patches
   ) {
     const size_t n = passes.size();
     bool in_open_render = false;
-    std::vector<size_t> blit_indices, render_indices;
-    std::vector<VARange> render_reads, hoisted_writes, hoisted_reads;
-    std::vector<std::pair<EncoderData *, uint64_t>> reordered_passes;
-    std::vector<char> reordered_kept, reordered_ordered;
-    BufferAliases aliases;
+    std::vector<std::pair<EncoderData *, uint64_t>> out_passes;
+    std::vector<char> out_kept, out_ordered;
+    out_passes.reserve(n);
+    out_kept.reserve(n);
+    out_ordered.reserve(n);
+    pass_patches.clear();
+    pass_patches.reserve(n);
+    all_root_patches.clear();
+    bool any_changed = false;
 
     for (size_t i = 0; i < n;) {
       EncoderData *p = passes[i].first;
+      auto emit_orig = [&](size_t idx) {
+        out_passes.push_back(passes[idx]);
+        out_kept.push_back(kept[idx]);
+        out_ordered.push_back(pass_ordered[idx]);
+        pass_patches.push_back({});
+      };
       if (in_open_render) {
         if (p->type == EncoderType::Render)
           in_open_render = kept[i] != 0;
-        i++;
+        emit_orig(i++);
         continue;
       }
       if (p->type != EncoderType::Render || kept[i] || p->stamps || p->start_stamps) {
         if (p->type == EncoderType::Render)
           in_open_render = kept[i] != 0;
-        i++;
+        emit_orig(i++);
         continue;
       }
       const auto *r0 = static_cast<const D3D12RenderEncoderData *>(p);
       if (!r0->read_trackable || r0->aliasing_after || r0->omitted || r0->before_head.next.ptr) {
-        i++;
+        emit_orig(i++);
         continue;
       }
       // Fast probe: check if the next non-Null pass is a candidate pure B2B blit
@@ -799,111 +1587,106 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         probe++;
       }
       if (probe_blocked || probe >= n || pass_ordered[probe] || passes[probe].first->type != EncoderType::Blit) {
-        i++;
+        emit_orig(i++);
         continue;
       }
       const auto *b1 = static_cast<const D3D12BlitEncoderData *>(passes[probe].first);
       if (!b1->pure_b2b || !b1->b2b_copies || b1->stamps || b1->start_stamps || b1->aliasing_before) {
-        i++;
+        emit_orig(i++);
         continue;
       }
 
-      blit_indices.clear();
-      render_indices.clear();
-      render_reads.clear();
-      hoisted_writes.clear();
-      hoisted_reads.clear();
-      aliases.clear();
-      render_indices.push_back(i);
-      uint32_t total_scissors = r0->scissors, total_viewports = r0->viewports;
-      bool r0_collected = false;
       size_t pos = i + 1;
       size_t end_pos = i + 1;
-
-      while (pos < n) {
-        size_t cur = pos;
-        bool blocked = false;
-        while (cur < n && passes[cur].first->type == EncoderType::Null) {
-          if (passes[cur].first->stamps || passes[cur].first->start_stamps || pass_ordered[cur]) {
-            blocked = true;
-            break;
+      RenderBlitChainResult plan{};
+      bool planned = PlanRenderBlitChain(
+          i, p, arena, all_root_patches, plan,
+          [&](uint32_t total_scissors, uint32_t total_viewports, size_t &blit_idx, EncoderData *&blit_pass,
+              size_t &render_idx, EncoderData *&render_pass) -> bool {
+            size_t cur = pos;
+            while (cur < n && passes[cur].first->type == EncoderType::Null) {
+              if (passes[cur].first->stamps || passes[cur].first->start_stamps || pass_ordered[cur])
+                return false;
+              cur++;
+            }
+            if (cur >= n || pass_ordered[cur] || passes[cur].first->type != EncoderType::Blit)
+              return false;
+            const size_t bi = cur++;
+            const auto *bk = static_cast<const D3D12BlitEncoderData *>(passes[bi].first);
+            if (!bk->pure_b2b || !bk->b2b_copies || bk->stamps || bk->start_stamps || bk->aliasing_before)
+              return false;
+            while (cur < n && passes[cur].first->type == EncoderType::Null) {
+              if (passes[cur].first->stamps || passes[cur].first->start_stamps || pass_ordered[cur])
+                return false;
+              cur++;
+            }
+            if (cur >= n || pass_ordered[cur] || passes[cur].first->type != EncoderType::Render)
+              return false;
+            const size_t ri = cur++;
+            if (kept[ri])
+              return false;
+            const auto *rk = static_cast<const D3D12RenderEncoderData *>(passes[ri].first);
+            if (rk->stamps || rk->start_stamps || rk->omitted || rk->before_head.next.ptr ||
+                !ContinuesTargets(r0, rk, total_scissors, total_viewports))
+              return false;
+            blit_idx = bi;
+            blit_pass = passes[bi].first;
+            render_idx = ri;
+            render_pass = passes[ri].first;
+            pos = cur;
+            return true;
           }
-          cur++;
-        }
-        if (blocked || cur >= n || pass_ordered[cur] || passes[cur].first->type != EncoderType::Blit)
-          break;
-        const size_t blit_idx = cur++;
-        const auto *bk = static_cast<const D3D12BlitEncoderData *>(passes[blit_idx].first);
-        if (!bk->pure_b2b || !bk->b2b_copies || bk->stamps || bk->start_stamps || bk->aliasing_before)
-          break;
+      );
 
-        while (cur < n && passes[cur].first->type == EncoderType::Null) {
-          if (passes[cur].first->stamps || passes[cur].first->start_stamps || pass_ordered[cur]) {
-            blocked = true;
-            break;
-          }
-          cur++;
-        }
-        if (blocked || cur >= n || pass_ordered[cur] || passes[cur].first->type != EncoderType::Render)
-          break;
-        const size_t render_idx = cur++;
-        if (kept[render_idx])
-          break;
-        const auto *rk = static_cast<const D3D12RenderEncoderData *>(passes[render_idx].first);
-        if (rk->stamps || rk->start_stamps || rk->omitted || rk->before_head.next.ptr ||
-            !ContinuesTargets(r0, rk, total_scissors, total_viewports))
-          break;
-
-        if (!r0_collected) {
-          if (!CollectRenderReads(r0, render_reads, aliases))
-            break;
-          r0_collected = true;
-        }
-        if (!BlitCanHoist(bk, render_reads, hoisted_writes, hoisted_reads))
-          break;
-
-        RecordHoistedBlit(bk, hoisted_writes, hoisted_reads);
-        blit_indices.push_back(blit_idx);
-        render_indices.push_back(render_idx);
-        total_scissors += rk->scissors;
-        total_viewports += rk->viewports;
-        end_pos = cur;
-        pos = cur;
-
-        if (!rk->read_trackable || rk->aliasing_after || !CollectRenderReads(rk, render_reads, aliases))
-          break;
-      }
-
-      if (blit_indices.empty()) {
-        i++;
+      if (!planned) {
+        emit_orig(i++);
         continue;
       }
 
-      reordered_passes.clear();
-      reordered_kept.clear();
-      reordered_ordered.clear();
+      // end_pos is right after the last accepted render pass in the chain
+      end_pos = plan.render_tokens.back() + 1;
+      any_changed = true;
+
       for (size_t k = i; k < end_pos; k++) {
         if (passes[k].first->type == EncoderType::Null) {
-          reordered_passes.push_back(passes[k]);
-          reordered_kept.push_back(0);
-          reordered_ordered.push_back(0);
+          out_passes.push_back(passes[k]);
+          out_kept.push_back(0);
+          out_ordered.push_back(0);
+          pass_patches.push_back({});
         }
       }
-      for (size_t b = 0; b < blit_indices.size(); b++) {
-        reordered_passes.push_back(passes[blit_indices[b]]);
-        reordered_kept.push_back(b + 1 < blit_indices.size() ? 1 : 0);
-        reordered_ordered.push_back(b == 0 ? 1 : 0);
+      for (size_t b = 0; b < plan.hoisted_tokens.size(); b++) {
+        out_passes.push_back(passes[plan.hoisted_tokens[b]]);
+        out_kept.push_back(b + 1 < plan.hoisted_tokens.size() ? 1 : 0);
+        out_ordered.push_back(b == 0 ? 1 : 0);
+        pass_patches.push_back({});
       }
-      for (size_t r = 0; r < render_indices.size(); r++) {
-        reordered_passes.push_back(passes[render_indices[r]]);
-        reordered_kept.push_back(r + 1 < render_indices.size() ? 1 : 0);
-        reordered_ordered.push_back(r == 0 ? 1 : 0);
+      for (size_t r = 0; r < plan.render_tokens.size(); r++) {
+        out_passes.push_back(passes[plan.render_tokens[r]]);
+        out_kept.push_back(r + 1 < plan.render_tokens.size() ? 1 : 0);
+        out_ordered.push_back(r == 0 ? 1 : 0);
+        pass_patches.push_back(plan.render_patches[r]);
       }
-      assert(reordered_passes.size() == end_pos - i);
-      std::copy(reordered_passes.begin(), reordered_passes.end(), passes.begin() + i);
-      std::copy(reordered_kept.begin(), reordered_kept.end(), kept.begin() + i);
-      std::copy(reordered_ordered.begin(), reordered_ordered.end(), pass_ordered.begin() + i);
+      std::vector<size_t> live_deferred;
+      for (const auto &d : plan.deferred_blits) {
+        if (d.live_copies > 0)
+          live_deferred.push_back(d.token);
+        else
+          commands -= passes[d.token].second;
+      }
+      for (size_t d = 0; d < live_deferred.size(); d++) {
+        out_passes.push_back(passes[live_deferred[d]]);
+        out_kept.push_back(d + 1 < live_deferred.size() ? 1 : 0);
+        out_ordered.push_back(d == 0 ? 1 : 0);
+        pass_patches.push_back({});
+      }
       i = end_pos;
+    }
+
+    if (any_changed) {
+      passes.swap(out_passes);
+      kept.swap(out_kept);
+      pass_ordered.swap(out_ordered);
     }
   }
 
@@ -1256,6 +2039,7 @@ private:
     };
     uint32_t stat_samples = 0;
     std::vector<StatPass> stat_passes{};
+    std::vector<PatchScratchBlock *> patch_blocks{};
   };
 
   static bool
@@ -1374,6 +2158,7 @@ private:
             allocator->pending--;
         if (inflight.semaphore)
           ReleaseSemaphore(inflight.semaphore, 1, nullptr);
+        ReleasePatchBlocks(inflight.patch_blocks);
         inflight = {};
         retired_.Reach(internal_seq);
         inflight_cmdbuf_count_.fetch_sub(1, std::memory_order_release);
@@ -1635,6 +2420,7 @@ private:
         ReleaseSemaphore(inflight.semaphore, 1, nullptr);
       }
 
+      ReleasePatchBlocks(inflight.patch_blocks);
       inflight = {};
       // what feedback has come of the command buffers before, without waiting for more: this one's completion is not
       // held behind it. what is still to come is read at the next one, or by GetDeviceRemovedReason, which waits for
@@ -1848,6 +2634,16 @@ public:
       watch_changed_.notify_all();
     }
     watch_thread_.join();
+    {
+      std::lock_guard<mullion::mutex> plock(patch_pool_mutex_);
+      for (auto *blk : patch_all_blocks_) {
+        if (blk->buffer)
+          device_->UnregisterResidency(blk->buffer);
+        delete blk;
+      }
+      patch_all_blocks_.clear();
+      patch_free_blocks_.clear();
+    }
     if (record_totals_) {
       ReportGPURecords(record_totals_);
       device_->ReportPipelineTotals();
@@ -2254,7 +3050,7 @@ public:
         if (current->type != EncoderType::Null && current->type != EncoderType::Blit)
           open.EndBlit();
         // Layer 2 replay-safe Render <-> pure B2B Blit coalescing for single-threaded encoding:
-        // [R0, Blit_1, R1, ..., Blit_m, Rm] -> one Blit encoder [Blit_1..Blit_m] followed by one Render encoder [R0..Rm].
+        // [R0, B1, R1, ..., Bm, Rm] -> [Hoisted Blits] -> [Merged Render R0..Rm (CBV shadow-redirected)] -> [Live Deferred Blits].
         if (!isolate && !record_totals_ && !profile_ && unresolved_.empty() &&
             !open.encoder.handle && !open.blit_encoder.handle &&
             current->type == EncoderType::Render && current != kept &&
@@ -2273,125 +3069,122 @@ public:
             if (!probe_blocked && probe && probe->type == EncoderType::Blit) {
               const auto *b1 = static_cast<const D3D12BlitEncoderData *>(probe);
               if (b1->pure_b2b && b1->b2b_copies && !b1->stamps && !b1->start_stamps && !b1->aliasing_before) {
-                std::vector<EncoderData *> blits;
-                std::vector<EncoderData *> renders{current};
-                std::vector<VARange> render_reads, hoisted_writes, hoisted_reads;
-                BufferAliases aliases;
-                uint32_t total_scissors = r0->scissors, total_viewports = r0->viewports;
-                bool r0_collected = false;
+                PatchScratchArena patch_arena{this};
+                std::vector<RootArgPatch> all_root_patches;
+                RenderBlitChainResult plan{};
                 EncoderData *pos = current->next;
-                EncoderData *after_batch = current->next;
-
-                while (pos) {
-                  EncoderData *cur = pos;
-                  bool blocked = false;
-                  while (cur && cur->type == EncoderType::Null) {
-                    if (cur->stamps || cur->start_stamps) {
-                      blocked = true;
-                      break;
+                bool planned = PlanRenderBlitChain(
+                    0, current, patch_arena, all_root_patches, plan,
+                    [&](uint32_t total_scissors, uint32_t total_viewports, size_t &blit_tok, EncoderData *&blit_pass,
+                        size_t &render_tok, EncoderData *&render_pass) -> bool {
+                      EncoderData *cur = pos;
+                      while (cur && cur->type == EncoderType::Null) {
+                        if (cur->stamps || cur->start_stamps)
+                          return false;
+                        cur = cur->next;
+                      }
+                      if (!cur || cur->type != EncoderType::Blit)
+                        return false;
+                      EncoderData *bp = cur;
+                      cur = cur->next;
+                      const auto *bk = static_cast<const D3D12BlitEncoderData *>(bp);
+                      if (!bk->pure_b2b || !bk->b2b_copies || bk->stamps || bk->start_stamps || bk->aliasing_before)
+                        return false;
+                      while (cur && cur->type == EncoderType::Null) {
+                        if (cur->stamps || cur->start_stamps)
+                          return false;
+                        cur = cur->next;
+                      }
+                      if (!cur || cur->type != EncoderType::Render || cur == kept)
+                        return false;
+                      EncoderData *rp = cur;
+                      cur = cur->next;
+                      const auto *rk = static_cast<const D3D12RenderEncoderData *>(rp);
+                      if (rk->stamps || rk->start_stamps || rk->omitted || rk->before_head.next.ptr ||
+                          !ContinuesTargets(r0, rk, total_scissors, total_viewports))
+                        return false;
+                      blit_tok = 0;
+                      blit_pass = bp;
+                      render_tok = 0;
+                      render_pass = rp;
+                      pos = cur;
+                      return true;
                     }
-                    cur = cur->next;
-                  }
-                  if (blocked || !cur || cur->type != EncoderType::Blit)
-                    break;
-                  EncoderData *blit_pass = cur;
-                  cur = cur->next;
-                  const auto *bk = static_cast<const D3D12BlitEncoderData *>(blit_pass);
-                  if (!bk->pure_b2b || !bk->b2b_copies || bk->stamps || bk->start_stamps || bk->aliasing_before)
-                    break;
+                );
 
-                  while (cur && cur->type == EncoderType::Null) {
-                    if (cur->stamps || cur->start_stamps) {
-                      blocked = true;
-                      break;
-                    }
-                    cur = cur->next;
-                  }
-                  if (blocked || !cur || cur->type != EncoderType::Render || cur == kept)
-                    break;
-                  EncoderData *render_pass = cur;
-                  cur = cur->next;
-                  const auto *rk = static_cast<const D3D12RenderEncoderData *>(render_pass);
-                  if (rk->stamps || rk->start_stamps || rk->omitted || rk->before_head.next.ptr ||
-                      !ContinuesTargets(r0, rk, total_scissors, total_viewports))
-                    break;
-
-                  if (!r0_collected) {
-                    if (!CollectRenderReads(r0, render_reads, aliases))
-                      break;
-                    r0_collected = true;
-                  }
-                  if (!BlitCanHoist(bk, render_reads, hoisted_writes, hoisted_reads))
-                    break;
-
-                  RecordHoistedBlit(bk, hoisted_writes, hoisted_reads);
-                  blits.push_back(blit_pass);
-                  renders.push_back(render_pass);
-                  total_scissors += rk->scissors;
-                  total_viewports += rk->viewports;
-                  after_batch = cur;
-                  pos = cur;
-
-                  if (!rk->read_trackable || rk->aliasing_after || !CollectRenderReads(rk, render_reads, aliases))
-                    break;
-                }
-
-                if (!blits.empty()) {
-                  scope.inflight->encoders[size_t(EncoderType::Blit)]++;
-                  scope.inflight->encoders[size_t(EncoderType::Render)]++;
+                if (planned) {
+                  EncoderData *after_batch = plan.render_passes.back()->next;
+                  std::vector<EncoderData *> live_deferred;
+                  for (const auto &d : plan.deferred_blits)
+                    if (d.live_copies > 0)
+                      live_deferred.push_back(d.pass);
 
                   auto &pool = device_->timestamp_samples;
-                  // 1. Emit all hoisted Blit_1..Blit_m in one Blit encoder / Metal 4 compute segment
-                  if (diag::events)
-                    scope.inflight->groups.Enter(
-                        cmdbuf, queue_events_ + (blits[0]->event_path ? blits[0]->event_path : "")
-                    );
-                  WMTSampleBufferAttachmentInfo blit_att{};
-                  if (stat_sample_this_commit) {
-                    if (!scope.inflight->samples && scope.inflight->stat_passes.empty())
-                      scope.inflight->samples = pool.Take(device_->GetMTLDevice(), false, Metal4);
-                    constexpr auto count = WMTTimestampSamplesPerStage;
-                    if (scope.inflight->samples &&
-                        count <= pool.limit - scope.inflight->stat_samples -
-                                     std::min<uint64_t>(scope.inflight->sampled.size() + queries, pool.limit)) {
-                      scope.inflight->stat_samples += count;
-                      uint32_t first = pool.limit - scope.inflight->stat_samples;
-                      uint32_t last = first + count - 1;
-                      blit_att = {scope.inflight->samples, first, last};
-                      uint32_t b2b = 0;
-                      uint64_t b2b_bytes = 0;
-                      for (auto *bp : blits) {
-                        auto *bd = static_cast<const BlitEncoderData *>(bp);
-                        for (auto *c = static_cast<const wmtcmd_base *>(bd->cmd_head.next.ptr); c;
-                             c = static_cast<const wmtcmd_base *>(c->next.ptr)) {
-                          if (c->type == WMTBlitCommandCopyFromBufferToBuffer) {
-                            b2b++;
-                            b2b_bytes +=
-                                reinterpret_cast<const wmtcmd_blit_copy_from_buffer_to_buffer *>(c)->copy_length;
+                  auto emit_blit_group = [&](const std::vector<EncoderData *> &blits, const char *kind,
+                                             uint32_t elided) -> bool {
+                    if (blits.empty())
+                      return true;
+                    scope.inflight->encoders[size_t(EncoderType::Blit)]++;
+                    if (diag::events)
+                      scope.inflight->groups.Enter(
+                          cmdbuf, queue_events_ + (blits[0]->event_path ? blits[0]->event_path : "")
+                      );
+                    WMTSampleBufferAttachmentInfo blit_att{};
+                    if (stat_sample_this_commit) {
+                      if (!scope.inflight->samples && scope.inflight->stat_passes.empty())
+                        scope.inflight->samples = pool.Take(device_->GetMTLDevice(), false, Metal4);
+                      constexpr auto count = WMTTimestampSamplesPerStage;
+                      if (scope.inflight->samples &&
+                          count <= pool.limit - scope.inflight->stat_samples -
+                                       std::min<uint64_t>(scope.inflight->sampled.size() + queries, pool.limit)) {
+                        scope.inflight->stat_samples += count;
+                        uint32_t first = pool.limit - scope.inflight->stat_samples;
+                        uint32_t last = first + count - 1;
+                        blit_att = {scope.inflight->samples, first, last};
+                        uint32_t b2b = 0;
+                        uint64_t b2b_bytes = 0;
+                        for (auto *bp : blits) {
+                          auto *bd = static_cast<const BlitEncoderData *>(bp);
+                          for (auto *c = static_cast<const wmtcmd_base *>(bd->cmd_head.next.ptr); c;
+                               c = static_cast<const wmtcmd_base *>(c->next.ptr)) {
+                            if (c->type == WMTBlitCommandCopyFromBufferToBuffer) {
+                              b2b++;
+                              b2b_bytes +=
+                                  reinterpret_cast<const wmtcmd_blit_copy_from_buffer_to_buffer *>(c)->copy_length;
+                            }
                           }
                         }
+                        std::string label = "Blit";
+                        if (blits[0]->event_path && blits[0]->event_path[0])
+                          label += str::format(" [", blits[0]->event_path, "]");
+                        std::string detail = elided
+                            ? str::format(" (b2b=", b2b, ":", b2b_bytes, "B ", kind, "=", blits.size(),
+                                          " elided=", elided, ")")
+                            : str::format(" (b2b=", b2b, ":", b2b_bytes, "B ", kind, "=", blits.size(), ")");
+                        scope.inflight->stat_passes.push_back({first, last, std::move(label), std::move(detail)});
                       }
-                      std::string label = "Blit";
-                      if (blits[0]->event_path && blits[0]->event_path[0])
-                        label += str::format(" [", blits[0]->event_path, "]");
-                      std::string detail = str::format(" (b2b=", b2b, ":", b2b_bytes, "B hoisted=", blits.size(), ")");
-                      scope.inflight->stat_passes.push_back({first, last, std::move(label), std::move(detail)});
                     }
-                  }
-                  order_next_ = true;
-                  PassSync blit_sync = NextSync(blits[0]);
-                  for (size_t b = 0; b < blits.size(); b++) {
-                    WMTSampleBufferAttachmentInfo empty_att{};
-                    if (!EncodePass(cmdbuf, blits[b], b == 0 ? blit_att : empty_att, sparse_mappings, *scope.inflight,
-                                    records, b == 0 ? blit_sync : PassSync{}, open, b + 1 < blits.size()))
-                      return;
-                  }
-                  order_aliases_ = false;
+                    order_next_ = true;
+                    PassSync blit_sync = NextSync(blits[0]);
+                    for (size_t b = 0; b < blits.size(); b++) {
+                      WMTSampleBufferAttachmentInfo empty_att{};
+                      if (!EncodePass(cmdbuf, blits[b], b == 0 ? blit_att : empty_att, sparse_mappings, *scope.inflight,
+                                      records, b == 0 ? blit_sync : PassSync{}, open, b + 1 < blits.size()))
+                        return false;
+                    }
+                    order_aliases_ = false;
+                    return true;
+                  };
 
-                  // 2. Emit merged Render R0..Rm in one Render encoder waiting on Blit_1..Blit_m at PreRaster
+                  // 1. Hoisted blits (v1)
+                  if (!emit_blit_group(plan.hoisted_passes, "hoisted", 0))
+                    return;
+
+                  // 2. Merged Render R0..Rm (with CBV shadow-redirect patches on R1..Rm)
+                  scope.inflight->encoders[size_t(EncoderType::Render)]++;
                   if (diag::events)
                     scope.inflight->groups.Enter(
-                        cmdbuf, queue_events_ + (renders[0]->event_path ? renders[0]->event_path : "")
+                        cmdbuf, queue_events_ + (plan.render_passes[0]->event_path ? plan.render_passes[0]->event_path : "")
                     );
                   WMTSampleBufferAttachmentInfo render_att{};
                   if (stat_sample_this_commit) {
@@ -2413,7 +3206,7 @@ public:
                           clears += c.load_action == WMTLoadActionClear;
                         }
                       uint32_t draws = 0;
-                      for (auto *rp : renders) {
+                      for (auto *rp : plan.render_passes) {
                         auto *rd = static_cast<const RenderEncoderData *>(rp);
                         for (auto *c = static_cast<const wmtcmd_base *>(rd->cmd_head.next.ptr); c;
                              c = static_cast<const wmtcmd_base *>(c->next.ptr)) {
@@ -2432,24 +3225,35 @@ public:
                       if (r0->event_path && r0->event_path[0])
                         label += str::format(" [", r0->event_path, "]");
                       std::string detail = str::format(
-                          " (dr=", draws, " ld=", loads, " cl=", clears, " merged=", renders.size(), ")"
+                          " (dr=", draws, " ld=", loads, " cl=", clears, " merged=", plan.render_passes.size(),
+                          " shadow=", plan.shadow_patched_renders, ")"
                       );
                       scope.inflight->stat_passes.push_back({first, last, std::move(label), std::move(detail)});
                     }
                   }
                   order_next_ = true;
-                  PassSync render_sync = NextSync(renders[0]);
-                  for (size_t r = 0; r < renders.size(); r++) {
+                  PassSync render_sync = NextSync(plan.render_passes[0]);
+                  for (size_t r = 0; r < plan.render_passes.size(); r++) {
                     WMTSampleBufferAttachmentInfo empty_att{};
                     std::span<EncoderData *const> r_joined =
-                        r == 0 ? std::span<EncoderData *const>(renders.data() + 1, renders.size() - 1)
+                        r == 0 ? std::span<EncoderData *const>(plan.render_passes.data() + 1, plan.render_passes.size() - 1)
                                : std::span<EncoderData *const>{};
-                    if (!EncodePass(cmdbuf, renders[r], r == 0 ? render_att : empty_att, sparse_mappings,
+                    const auto &rp = plan.render_patches[r];
+                    std::span<const RootArgPatch> r_patches =
+                        rp.entry_count ? std::span<const RootArgPatch>(all_root_patches.data() + rp.first_entry, rp.entry_count)
+                                       : std::span<const RootArgPatch>{};
+                    if (!EncodePass(cmdbuf, plan.render_passes[r], r == 0 ? render_att : empty_att, sparse_mappings,
                                     *scope.inflight, records, r == 0 ? render_sync : PassSync{}, open,
-                                    r + 1 < renders.size(), r_joined))
+                                    r + 1 < plan.render_passes.size(), r_joined, r_patches))
                       return;
                   }
                   order_aliases_ = false;
+                  patch_arena.AttachTo(*scope.inflight);
+
+                  // 3. Non-elided deferred blits (v2)
+                  if (!emit_blit_group(live_deferred, "deferred", plan.elided_blits))
+                    return;
+
                   current = after_batch;
                   continue;
                 }
@@ -2662,40 +3466,68 @@ public:
         case EncoderType::Resolve: {
           bool keep_pass = current == kept && unresolved_.empty();
           const bool was_compute_open = !!open.compute_encoder.handle;
+          int8_t compute_conc_override = -1;
+          const bool compute_join_ord = was_compute_open ? open.compute_next_ordered : true;
+          bool next_compute_ordered = false;
           if constexpr (!Metal4) {
             if (current->type == EncoderType::Compute && !sparse_mappings && !profile_ && !stat_sample_this_commit &&
                 !record_totals_ && !trace::Heavy(trace::Pass) && !isolate && unresolved_.empty()) {
-              EncoderData *nxt = current->next;
-              EncoderData *next_head = next_list_head;
-              bool blocked = false;
-              bool ordered = false;
-              while (true) {
-                while (nxt && nxt->type == EncoderType::Null) {
-                  if (nxt->stamps || nxt->start_stamps) {
-                    blocked = true;
-                    break;
+              auto peek_next_compute = [&](EncoderData *from, EncoderData *&nh, bool &ord) -> EncoderData * {
+                EncoderData *nxt = from->next;
+                ord = false;
+                while (true) {
+                  while (nxt && nxt->type == EncoderType::Null) {
+                    if (nxt->stamps || nxt->start_stamps)
+                      return nullptr;
+                    if (nxt->overlap == PassOverlap::Ordered)
+                      ord = true;
+                    nxt = nxt->next;
                   }
-                  if (nxt->overlap == PassOverlap::Ordered)
-                    ordered = true;
-                  nxt = nxt->next;
+                  if (nxt || !nh)
+                    break;
+                  nxt = nh;
+                  nh = nullptr;
                 }
-                if (blocked || nxt || !next_head)
-                  break;
-                nxt = next_head;
-                next_head = nullptr;
-              }
-              if (nxt && nxt->overlap == PassOverlap::Ordered)
-                ordered = true;
+                if (nxt && nxt->overlap == PassOverlap::Ordered)
+                  ord = true;
+                return nxt;
+              };
+              EncoderData *nh = next_list_head;
+              EncoderData *nxt = peek_next_compute(current, nh, next_compute_ordered);
               const bool sole_in_group = was_compute_open ? open.compute_sole_in_group : (group_count_ == 1);
-              if (!blocked && (!ordered || sole_in_group) && ContinuesCompute(current, nxt))
+              if ((!next_compute_ordered || sole_in_group) && ContinuesCompute(current, nxt)) {
                 keep_pass = true;
+                if (!was_compute_open) {
+                  ComputeOverlapStats stats{};
+                  AccumulateComputeOverlap(
+                      reinterpret_cast<const wmtcmd_base *>(&static_cast<const ComputeEncoderData *>(current)->cmd_head),
+                      stats, false
+                  );
+                  EncoderData *walk = current;
+                  EncoderData *walk_nh = next_list_head;
+                  while (true) {
+                    bool walk_ord = false;
+                    EncoderData *wnxt = peek_next_compute(walk, walk_nh, walk_ord);
+                    if (!wnxt || (walk_ord && !sole_in_group) || !ContinuesCompute(walk, wnxt))
+                      break;
+                    AccumulateComputeOverlap(
+                        reinterpret_cast<const wmtcmd_base *>(&static_cast<const ComputeEncoderData *>(wnxt)->cmd_head),
+                        stats, walk_ord
+                    );
+                    walk = wnxt;
+                  }
+                  compute_conc_override = (stats.force_concurrent || stats.overlaps > stats.barriers) ? 1 : 0;
+                }
+              }
             }
           }
           if (!EncodePass(cmdbuf, current, attachment, sparse_mappings, *scope.inflight, records, sync, open,
-                          keep_pass, joined))
+                          keep_pass, joined, {}, compute_conc_override, compute_join_ord))
             return;
           if (!was_compute_open && open.compute_encoder.handle)
             open.compute_sole_in_group = (group_count_ == 1);
+          if (open.compute_encoder.handle && keep_pass)
+            open.compute_next_ordered = next_compute_ordered;
           // its encoder began with an aliasing barrier the queue carried (OrderAliases)
           order_aliases_ = false;
           break;
@@ -2944,47 +3776,72 @@ public:
                                         [](auto &pass) { return pass.first->type; });
           last != passes.rend())
         kept[passes.rend() - last - 1] = false;
-      CoalesceRenderBlitPasses(passes, kept, pass_ordered);
-      if constexpr (!Metal4) {
-        if (!sparse_mappings) {
-          size_t prev_comp = ~size_t(0);
-          bool prev_sole = false;
-          bool ordered_since_prev = false;
-          for (size_t k = 0; k < passes.size(); k++) {
-            auto *p = passes[k].first;
-            if (p->type == EncoderType::Null) {
-              if (p->stamps || p->start_stamps) {
+      if (commands >= kParallelCommands && passes.size() > 1) {
+        PatchScratchArena patch_arena{this};
+        std::vector<RenderPassPatch> pass_patches;
+        std::vector<RootArgPatch> all_root_patches;
+        CoalesceRenderBlitPasses(passes, kept, pass_ordered, commands, patch_arena, pass_patches, all_root_patches);
+        std::vector<int8_t> compute_conc(passes.size(), -1);
+        std::vector<char> compute_join_ord(passes.size(), 1);
+        if constexpr (!Metal4) {
+          if (!sparse_mappings) {
+            size_t prev_comp = ~size_t(0);
+            size_t chain_head = ~size_t(0);
+            ComputeOverlapStats chain_stats{};
+            bool prev_sole = false;
+            bool ordered_since_prev = false;
+            auto finish_chain = [&] {
+              if (chain_head != ~size_t(0) && chain_head != prev_comp)
+                compute_conc[chain_head] = (chain_stats.force_concurrent || chain_stats.overlaps > chain_stats.barriers) ? 1 : 0;
+              chain_head = ~size_t(0);
+              chain_stats = {};
+            };
+            for (size_t k = 0; k < passes.size(); k++) {
+              auto *p = passes[k].first;
+              if (p->type == EncoderType::Null) {
+                if (p->stamps || p->start_stamps) {
+                  finish_chain();
+                  prev_comp = ~size_t(0);
+                  prev_sole = false;
+                  ordered_since_prev = false;
+                } else if (p->overlap == PassOverlap::Ordered || pass_ordered[k]) {
+                  ordered_since_prev = true;
+                }
+              } else if (p->type == EncoderType::Compute) {
+                const bool need_order = ordered_since_prev || pass_ordered[k] || p->overlap == PassOverlap::Ordered;
+                const auto *cd = static_cast<const ComputeEncoderData *>(p);
+                if (prev_comp != ~size_t(0) && (!need_order || prev_sole) &&
+                    ContinuesCompute(passes[prev_comp].first, p)) {
+                  kept[prev_comp] = 1;
+                  compute_join_ord[k] = need_order ? 1 : 0;
+                  AccumulateComputeOverlap(reinterpret_cast<const wmtcmd_base *>(&cd->cmd_head), chain_stats, need_order);
+                } else {
+                  finish_chain();
+                  prev_sole = need_order;
+                  chain_head = k;
+                  chain_stats = {};
+                  AccumulateComputeOverlap(reinterpret_cast<const wmtcmd_base *>(&cd->cmd_head), chain_stats, false);
+                }
+                prev_comp = k;
+                ordered_since_prev = false;
+              } else {
+                finish_chain();
                 prev_comp = ~size_t(0);
                 prev_sole = false;
                 ordered_since_prev = false;
-              } else if (p->overlap == PassOverlap::Ordered || pass_ordered[k]) {
-                ordered_since_prev = true;
               }
-            } else if (p->type == EncoderType::Compute) {
-              const bool need_order = ordered_since_prev || pass_ordered[k] || p->overlap == PassOverlap::Ordered;
-              if (prev_comp != ~size_t(0) && (!need_order || prev_sole) &&
-                  ContinuesCompute(passes[prev_comp].first, p)) {
-                kept[prev_comp] = 1;
-              } else {
-                prev_sole = need_order;
-              }
-              prev_comp = k;
-              ordered_since_prev = false;
-            } else {
-              prev_comp = ~size_t(0);
-              prev_sole = false;
-              ordered_since_prev = false;
             }
+            finish_chain();
           }
         }
-      }
-      if (commands >= kParallelCommands && passes.size() > 1) {
         open.EndCompute();
         open.EndBlit();
-        auto encoded = EncodeParallel(scope, passes, kept, pass_ordered, commands, sparse_mappings);
+        auto encoded = EncodeParallel(scope, passes, kept, pass_ordered, commands, sparse_mappings, pass_patches,
+                                      all_root_patches, compute_conc, compute_join_ord);
         if (encoded == Parts::Lost)
           return;
         if (encoded == Parts::Encoded) {
+          patch_arena.AttachTo(*scope.inflight);
           cmdbuf = scope.inflight->cmdbuf;
           i = j;
           continue;
@@ -3015,7 +3872,9 @@ public:
   EncodePass(
       MetalCommandBuffer cmdbuf, EncoderData *current, WMTSampleBufferAttachmentInfo &attachment,
       WMT::Buffer sparse_mappings, InflightCommandBuffer &inflight, const GPUListRecords *records, const PassSync &sync,
-      OpenPass &open, bool keep, std::span<EncoderData *const> joined = {}
+      OpenPass &open, bool keep, std::span<EncoderData *const> joined = {},
+      std::span<const RootArgPatch> root_patches = {}, int8_t compute_conc_override = -1,
+      bool compute_join_ordered = true
   ) {
     auto wait = [&](auto &encoder) { encoder.waitForFences(sync.waits, sync.wait_count); };
     // a Metal 4 pass of compute or blit work with no fence of its own is a segment of the buffer's one compute
@@ -3035,7 +3894,7 @@ public:
       // a pass the next goes on in (`keep`, Continues) leaves its encoder open, which then ends with the next's draws
       // and updates the first pass's fence
       auto draw = [&](auto &encoder) {
-        encoder.encodeCommands(&data->cmd_head);
+        EncodePatchedRenderCommands(encoder, &data->cmd_head, root_patches);
         open.scissors += data->scissors, open.viewports += data->viewports;
         if (keep)
           return;
@@ -3250,7 +4109,7 @@ public:
       auto data = static_cast<ComputeEncoderData *>(current);
       if constexpr (!Metal4) {
         if (open.compute_encoder.handle) {
-          if (open.compute_concurrent) {
+          if (open.compute_concurrent && compute_join_ordered) {
             wmtcmd_compute_memory_barrier barrier{};
             barrier.type = WMTComputeCommandMemoryBarrier;
             barrier.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
@@ -3283,7 +4142,9 @@ public:
           );
           break;
         }
-      bool concurrent = DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
+      bool concurrent = compute_conc_override >= 0
+                            ? (compute_conc_override != 0)
+                            : DispatchesOverlap(reinterpret_cast<const wmtcmd_base *>(&data->cmd_head));
       auto encoder = attachment.sample_buffer ? cmdbuf.computeCommandEncoder(attachment, concurrent)
                                               : cmdbuf.computeCommandEncoder(concurrent);
       if (record_totals_ || trace::Heavy(trace::Pass)) {
@@ -3445,7 +4306,9 @@ public:
   EncodeParallel(
       CommittingScope &scope, const std::vector<std::pair<EncoderData *, uint64_t>> &passes,
       const std::vector<char> &kept, const std::vector<char> &pass_ordered, uint64_t commands,
-      WMT::Buffer sparse_mappings
+      WMT::Buffer sparse_mappings, const std::vector<RenderPassPatch> &pass_patches,
+      const std::vector<RootArgPatch> &all_root_patches, const std::vector<int8_t> &compute_conc,
+      const std::vector<char> &compute_join_ord
   ) {
     auto parts = unsigned(std::min<uint64_t>({EncodeThreads(), commands / std::max<uint64_t>(kChunkCommands, 1), passes.size()}));
     if (encode_threads_.size() + 1 < parts) {
@@ -3553,9 +4416,18 @@ public:
           Sample(inflight, pass, attachment);
         if (pass->type == EncoderType::ResolveTimestamps)
           ReadBack(inflight, static_cast<const ResolveTimestampsData *>(pass));
-        else if (!EncodePass(buffers[k], pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, kept[i],
-                             chain))
-          lost = true;
+        else {
+          std::span<const RootArgPatch> r_patches{};
+          if (i < pass_patches.size() && pass_patches[i].entry_count)
+            r_patches = std::span<const RootArgPatch>(
+                all_root_patches.data() + pass_patches[i].first_entry, pass_patches[i].entry_count
+            );
+          const int8_t c_conc = i < compute_conc.size() ? compute_conc[i] : int8_t(-1);
+          const bool c_ord = i < compute_join_ord.size() ? (compute_join_ord[i] != 0) : true;
+          if (!EncodePass(buffers[k], pass, attachment, sparse_mappings, inflight, nullptr, syncs[i], render, kept[i],
+                          chain, r_patches, c_conc, c_ord))
+            lost = true;
+        }
       }
       render.EndCompute();
       render.EndBlit();

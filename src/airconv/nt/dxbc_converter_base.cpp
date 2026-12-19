@@ -1997,7 +1997,8 @@ Converter::ReadTexel(
     auto [HWVal, HWRes] =
         air.CreateRead(Tex.Texture, Tex.Handle, Address, ArrayIndex, SampleIndex, Level, Tex.GlobalCoherent);
     llvm::Value *HWOut = HWVal;
-    if (!Tex.IsUAV && (Used & (kMaskComponentY | kMaskComponentZ))) {
+    if (!Tex.IsUAV && (Used & (kMaskComponentY | kMaskComponentZ)) &&
+        !air.Has(SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER)) {
       auto HWFrom = ir.GetInsertBlock();
       auto Three = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
       auto HWMerge = llvm::BasicBlock::Create(ctx.llvm, "", From->getParent(), Done);
@@ -2040,7 +2041,8 @@ Converter::ReadTexel(
       air.CreateRead(Tex.Texture, Tex.Handle, Address, ArrayIndex, SampleIndex, Level, Tex.GlobalCoherent);
   if (Tex.Range && Residency && !Tex.IsUAV && !SampleIndex && Address->getType()->isVectorTy())
     Residency = WritableResidency(Tex, Address, ArrayIndex, Level, Residency);
-  if (Tex.Logical != llvm::air::Texture::texture_buffer || Tex.IsUAV || !(Used & (kMaskComponentY | kMaskComponentZ)))
+  if (Tex.Logical != llvm::air::Texture::texture_buffer || Tex.IsUAV ||
+      !(Used & (kMaskComponentY | kMaskComponentZ)) || air.Has(SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER))
     return {Value, Residency};
   // an R32G32B32 element's green and blue are the next two R32 texels; its alpha is R32's 1, the default of a
   // missing A (D3D11.3 19.1.3.3). an address past the view stays past it
@@ -2123,8 +2125,12 @@ Converter::TexelAddress(
   llvm::Value *OOB = nullptr;
   if (Tex.Logical == llvm::air::Texture::texture_buffer) {
     OOB = ir.CreateICmpUGE(ir.CreateAdd(Address, OffsetValue), DecodeTextureBufferElement(Tex.Metadata));
-    auto Texels = ir.CreateSelect(DecodeTextureBufferRGB32(Tex.Metadata), air.getInt(3), air.getInt(1));
-    auto HWAddr = ir.CreateAdd(ir.CreateMul(Address, Texels), DecodeTextureBufferOffset(Tex.Metadata));
+    llvm::Value *ScaledAddr = Address;
+    if (!air.Has(SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER)) {
+      auto Texels = ir.CreateSelect(DecodeTextureBufferRGB32(Tex.Metadata), air.getInt(3), air.getInt(1));
+      ScaledAddr = ir.CreateMul(Address, Texels);
+    }
+    auto HWAddr = ir.CreateAdd(ScaledAddr, DecodeTextureBufferOffset(Tex.Metadata));
     if (!air.Has(SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER))
       Address = ir.CreateSelect(DecodeTextureBufferSparse(Tex.Metadata), Address, HWAddr);
     else
@@ -2132,15 +2138,22 @@ Converter::TexelAddress(
   } else if (!Tex.IsUAV && Level && Info.is_mipmaped) {
     // the view keeps the mip that holds its min-LOD clamp and every smaller one, and has no mip past its last ("out
     // of the range [0...(num miplevels in resource-1)]", ld): Metal reads a texture of one mip at any level as that mip
-    auto MinLOD = DecodeTextureMinLODClamp(Tex.Metadata);
-    if (auto *C = llvm::dyn_cast<llvm::ConstantInt>(Level); C && C->isZero()) {
-      // mip 0 always exists on any bound Metal texture (unbound slots are zeroed by Texture.Unbound),
-      // and 0 < uint(floor(MinLOD)) iff MinLOD >= 1.0f
-      OOB = ir.CreateFCmpOGE(MinLOD, llvm::ConstantFP::get(MinLOD->getType(), 1.0f));
+    if (air.Has(SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP)) {
+      if (auto *C = llvm::dyn_cast<llvm::ConstantInt>(Level); !C || !C->isZero()) {
+        auto Mips = air.CreateTextureQuery(Tex.Texture, Tex.Handle, llvm::air::Texture::num_mip_levels, ir.getInt32(0));
+        OOB = ir.CreateICmpUGE(Level, Mips);
+      }
     } else {
-      auto MinLevel = air.CreateFPUnOp(llvm::air::AIRBuilder::floor, MinLOD);
-      auto Mips = air.CreateTextureQuery(Tex.Texture, Tex.Handle, llvm::air::Texture::num_mip_levels, ir.getInt32(0));
-      OOB = ir.CreateOr(ir.CreateICmpULT(Level, air.CreateConvertToUnsigned(MinLevel)), ir.CreateICmpUGE(Level, Mips));
+      auto MinLOD = DecodeTextureMinLODClamp(Tex.Metadata);
+      if (auto *C = llvm::dyn_cast<llvm::ConstantInt>(Level); C && C->isZero()) {
+        // mip 0 always exists on any bound Metal texture (unbound slots are zeroed by Texture.Unbound),
+        // and 0 < uint(floor(MinLOD)) iff MinLOD >= 1.0f
+        OOB = ir.CreateFCmpOGE(MinLOD, llvm::ConstantFP::get(MinLOD->getType(), 1.0f));
+      } else {
+        auto MinLevel = air.CreateFPUnOp(llvm::air::AIRBuilder::floor, MinLOD);
+        auto Mips = air.CreateTextureQuery(Tex.Texture, Tex.Handle, llvm::air::Texture::num_mip_levels, ir.getInt32(0));
+        OOB = ir.CreateOr(ir.CreateICmpULT(Level, air.CreateConvertToUnsigned(MinLevel)), ir.CreateICmpUGE(Level, Mips));
+      }
     }
   }
   if (!OffsetValue->isNullValue())
@@ -2710,6 +2723,8 @@ Converter::CalculateLOD(
           Last
       )
   );
+  if (air.Has(SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP))
+    return {Clamped, Unclamped};
   auto Empty = ir.CreateFCmpOGT(DecodeTextureMinLODClamp(Tex.Metadata), Last);
   return {ir.CreateSelect(Empty, llvm::ConstantFP::get(air.getFloatTy(), 0.0), Clamped), Unclamped};
 }
@@ -3348,36 +3363,41 @@ Converter::Gather(
   };
   auto Gathered = Reference ? std::pair<llvm::Value *, llvm::Value *>{} : Read();
   if (Reference) {
-    // Metal orders denormal texels, which go into a comparison as zeros (D3D11.3 22.4.3), so only a zero reference tells
-    // them apart. it is every format's zero texel, so the texels themselves are compared with it
+    // Metal orders denormal texels, which go into a comparison as zeros (D3D11.3 22.4.3). CompareReference nudges
+    // zero to +/-smallest_normal for <, <=, >, >=, Never, Always, leaving only Equal/NotEqual needing the zero-ref branch.
     Reference = air.getDenormToZero(Reference);
-    auto Head = ir.GetInsertBlock();
-    auto Tail = SplitAtInsertPoint(ir, Head);
-    auto Exact = llvm::BasicBlock::Create(ctx.llvm, "gather_zero_reference", Head->getParent(), Tail);
-    auto Native = llvm::BasicBlock::Create(ctx.llvm, "gather_compare", Head->getParent(), Tail);
-    ir.SetInsertPoint(Head);
-    ir.CreateCondBr(ir.CreateFCmpOEQ(Reference, ConstantFP::get(air.getFloatTy(), 0)), Exact, Native);
-    ir.SetInsertPoint(Exact);
-    auto [Texels, Status] = Read();
-    llvm::Value *Results = PoisonValue::get(Texels->getType());
-    for (unsigned i = 0; i < cast<FixedVectorType>(Texels->getType())->getNumElements(); i++) {
-      auto Texel = air.getDenormToZero(ir.CreateExtractElement(Texels, i));
-      Results = ir.CreateInsertElement(Results, SamplerCompare(SamplerMetadata, Reference, Texel), i);
+    auto CmpRef = CompareReference(SamplerMetadata, Reference);
+    if (air.Has(SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO)) {
+      Gathered = air.CreateGatherCompare(Tex.Texture, Tex.Handle, Sampler, Coord, ArrayIndex, CmpRef, Offset);
+    } else {
+      auto Head = ir.GetInsertBlock();
+      auto Tail = SplitAtInsertPoint(ir, Head);
+      auto Exact = llvm::BasicBlock::Create(ctx.llvm, "gather_zero_reference", Head->getParent(), Tail);
+      auto Native = llvm::BasicBlock::Create(ctx.llvm, "gather_compare", Head->getParent(), Tail);
+      ir.SetInsertPoint(Head);
+      ir.CreateCondBr(ir.CreateFCmpOEQ(Reference, ConstantFP::get(air.getFloatTy(), 0)), Exact, Native);
+      ir.SetInsertPoint(Exact);
+      auto [Texels, Status] = Read();
+      llvm::Value *Results = PoisonValue::get(Texels->getType());
+      for (unsigned i = 0; i < cast<FixedVectorType>(Texels->getType())->getNumElements(); i++) {
+        auto Texel = air.getDenormToZero(ir.CreateExtractElement(Texels, i));
+        Results = ir.CreateInsertElement(Results, SamplerCompare(SamplerMetadata, Reference, Texel), i);
+      }
+      // an unbound resource returns 0 (D3D11.3 22.4.3), and has no width
+      auto Width = air.CreateTextureQuery(Tex.Texture, Tex.Handle, llvm::air::Texture::width, ir.getInt32(0));
+      Results = ir.CreateSelect(ir.CreateICmpEQ(Width, ir.getInt32(0)), Constant::getNullValue(Results->getType()), Results);
+      ir.CreateBr(Tail);
+      ir.SetInsertPoint(Native);
+      auto Compared = air.CreateGatherCompare(Tex.Texture, Tex.Handle, Sampler, Coord, ArrayIndex, CmpRef, Offset);
+      ir.CreateBr(Tail);
+      ir.SetInsertPoint(Tail, Tail->begin());
+      auto Value = ir.CreatePHI(Texels->getType(), 2), Residency = ir.CreatePHI(Status->getType(), 2);
+      Value->addIncoming(Results, Exact);
+      Value->addIncoming(Compared.first, Native);
+      Residency->addIncoming(Status, Exact);
+      Residency->addIncoming(Compared.second, Native);
+      Gathered = {Value, Residency};
     }
-    // an unbound resource returns 0 (D3D11.3 22.4.3), and has no width
-    auto Width = air.CreateTextureQuery(Tex.Texture, Tex.Handle, llvm::air::Texture::width, ir.getInt32(0));
-    Results = ir.CreateSelect(ir.CreateICmpEQ(Width, ir.getInt32(0)), Constant::getNullValue(Results->getType()), Results);
-    ir.CreateBr(Tail);
-    ir.SetInsertPoint(Native);
-    auto Compared = air.CreateGatherCompare(Tex.Texture, Tex.Handle, Sampler, Coord, ArrayIndex, Reference, Offset);
-    ir.CreateBr(Tail);
-    ir.SetInsertPoint(Tail, Tail->begin());
-    auto Value = ir.CreatePHI(Texels->getType(), 2), Residency = ir.CreatePHI(Status->getType(), 2);
-    Value->addIncoming(Results, Exact);
-    Value->addIncoming(Compared.first, Native);
-    Residency->addIncoming(Status, Exact);
-    Residency->addIncoming(Compared.second, Native);
-    Gathered = {Value, Residency};
   }
   auto [Value, Residency] = Gathered;
   // a comparison gathers the red of depth
@@ -3389,6 +3409,8 @@ Converter::Gather(
       },
       Reference, Component
   );
+  if (air.Has(SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP))
+    return {Value, Residency};
   // the reference against the out-of-bounds 0
   llvm::Value *OutOfBounds = Constant::getNullValue(Value->getType());
   if (Reference)

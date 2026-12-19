@@ -249,6 +249,11 @@ public:
     return length_;
   };
 
+  bool
+  hasTexelViews() const {
+    return has_texel_views_.load(std::memory_order_acquire);
+  }
+
   // under the lock createView takes to add a view, which may move the descriptors
   WMTPixelFormat pixelFormat(BufferViewKey view) {
     std::shared_lock<mullion::shared_mutex> lock(mutex_);
@@ -266,6 +271,7 @@ private:
   std::atomic<uint32_t> refcount_ = {0u};
 
   small_vector<BufferViewDescriptor, 1> viewDescriptors_;
+  std::atomic<bool> has_texel_views_{false};
   mullion::shared_mutex mutex_;
   WMT::Device device_;
 };

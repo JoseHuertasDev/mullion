@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 183
+#define AIRCONV_VERSION 184
 
 #ifdef __cplusplus
 #include <string>
@@ -623,6 +623,12 @@ enum SM50_SHADER_FLAG {
   /* no placement-sparse typed texel buffer view has been created on the device: typed buffer loads/stores omit the
      non-inlined mullion.sparse_texel_read / write fallback path */
   SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER = 1 << 15,
+  /* no SRV texture view has ResourceMinLODClamp > 0: texture samples, loads, gathers, and LOD queries omit view
+     min-LOD clamp decoding and num_mip_levels queries */
+  SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP = 1 << 16,
+  /* no RGB32 emulated typed texel buffer SRV has been created on the device: texel buffer reads omit the 3-texel
+     RGB32 branch diamond and element-stride multiplication */
+  SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER = 1 << 17,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */

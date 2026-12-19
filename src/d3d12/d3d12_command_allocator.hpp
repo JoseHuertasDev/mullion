@@ -173,6 +173,15 @@ struct DescriptorTableRef {
   uint32_t slot = 0;
 };
 
+struct RootArgBindingRef {
+  RootArgBindingRef *next = nullptr;
+  obj_handle_t buffer = 0;
+  uint64_t offset = 0;
+  const MTLD3D12RootSignature *rootsig = nullptr;
+  MTLD3D12DescriptorHeap *heap = nullptr;
+  uint64_t bound_mask = 0;
+};
+
 struct B2BCopyRange {
   B2BCopyRange *next = nullptr;
   uint64_t dst_start = 0, dst_end = 0, src_start = 0, src_end = 0;
@@ -184,6 +193,7 @@ struct D3D12RenderEncoderData : RenderEncoderData {
   bool aliasing_after = false;
   BufferReadRange *buffer_reads = nullptr;
   DescriptorTableRef *table_refs = nullptr;
+  RootArgBindingRef *root_arg_bindings = nullptr;
 };
 
 struct D3D12BlitEncoderData : BlitEncoderData {
@@ -629,6 +639,27 @@ public:
   EncodeComputeCommand() {
     assert(encoder_current->type == EncoderType::Compute);
     auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
+    if constexpr (std::is_same_v<cmd_struct, wmtcmd_compute_dispatch> ||
+                  std::is_same_v<cmd_struct, wmtcmd_compute_dispatch_indirect> ||
+                  std::is_same_v<cmd_struct, wmtcmd_compute_dispatch_part> ||
+                  std::is_same_v<cmd_struct, wmtcmd_compute_executecommands> ||
+                  std::is_same_v<cmd_struct, wmtcmd_compute_executecommands_indirect>) {
+      if (encoder->pending_barrier_scope) {
+        auto barrier = (wmtcmd_compute_memory_barrier *)AllocateCPUHeap(sizeof(wmtcmd_compute_memory_barrier), 16);
+        barrier->type = WMTComputeCommandMemoryBarrier;
+        barrier->scope = WMTBarrierScope(encoder->pending_barrier_scope);
+        barrier->next.set(nullptr);
+        encoder->cmd_tail->next.set(barrier);
+        encoder->cmd_tail = (wmtcmd_base *)barrier;
+        encoder->commands++;
+        encoder->pending_barrier_scope = 0;
+      }
+      if (encoder->pending_ordering) {
+        encoder->overlap = PassOverlap::Ordered;
+        encoder->pending_ordering = false;
+      }
+      encoder->has_dispatch = true;
+    }
     auto storage = (cmd_struct *)AllocateCPUHeap(sizeof(cmd_struct), 16);
     encoder->cmd_tail->next.set(storage);
     encoder->cmd_tail = (wmtcmd_base *)storage;
@@ -637,18 +668,13 @@ public:
     return *storage;
   }
 
-  // the dispatches of a pass run unordered: those after this see what those before it wrote
+  // the dispatches of a pass run unordered: those after this see what those before it wrote.
+  // deferred until the next dispatch so leading/trailing barriers are never emitted and consecutive barriers coalesce
   void
-  OrderDispatches() {
+  OrderDispatches(uint32_t scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures) {
     auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
-    if (encoder->cmd_tail->type == WMTComputeCommandMemoryBarrier) {
-      auto *prev = reinterpret_cast<wmtcmd_compute_memory_barrier *>(encoder->cmd_tail);
-      prev->scope |= WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
-      return;
-    }
-    auto &barrier = EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
-    barrier.type = WMTComputeCommandMemoryBarrier;
-    barrier.scope = WMTBarrierScopeBuffers | WMTBarrierScopeTextures;
+    if (encoder->has_dispatch)
+      encoder->pending_barrier_scope |= scope;
   }
 
   template <typename cmd_struct>

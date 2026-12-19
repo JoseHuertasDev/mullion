@@ -521,7 +521,7 @@ MTLD3D12CommandAllocatorImpl::EncodeComputeResolver(MTLD3D12CommandSignature *pC
   auto &cmd_dispatch_res = EncodeComputeCommand<wmtcmd_compute_dispatch>();
   cmd_dispatch_res.type = WMTComputeCommandDispatchThreads;
   cmd_dispatch_res.size = {std::max<size_t>(MaxCount, 1), 1, 1};
-  OrderDispatches();
+  OrderDispatches(WMTBarrierScopeBuffers);
   return data;
 }
 
@@ -653,12 +653,13 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(
 
   auto &cmd_setpso = EncodeComputeCommand<wmtcmd_compute_setpso>();
   cmd_setpso.type = WMTComputeCommandSetPSO;
-  cmd_setpso.pso = pPSO->pso;
+  auto icb_pso = pPSO->WaitICBPipeline();
+  cmd_setpso.pso = icb_pso;
   cmd_setpso.threadgroup_size = pPSO->threadgroup_size; // not really used
   if (out_setpso)
     *out_setpso = &cmd_setpso;
   if (device_->NamesPasses())
-    device_->NamePass(encoder_current, pPSO->name, pPSO->pso);
+    device_->NamePass(encoder_current, pPSO->name, icb_pso);
 
   auto &cmd = EncodeComputeCommand<wmtcmd_compute_executecommands_indirect>();
   cmd.type = WMTComputeCommandExecuteCommandsInBufferIndirect;

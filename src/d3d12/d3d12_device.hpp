@@ -853,6 +853,10 @@ public:
       deferred->Wait();
     return pso;
   }
+  [[nodiscard]] virtual WMT::ComputePipelineState
+  WaitICBPipeline() {
+    return WaitPipeline();
+  }
   WMTSize threadgroup_size;
   // see MTL_SHADER_REFLECTION::GroupsWorkTogether and DeviceAtomics64
   bool groups_work_together = false;
@@ -907,7 +911,9 @@ public:
   // emulate it (MTLD3D12PipelineState::left_out)
   static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
                                                  SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
-                                                 SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER;
+                                                 SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER |
+                                                 SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP |
+                                                 SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER;
   std::atomic<unsigned> sampler_emulations{0};
   uint32_t
   UnusedSamplerEmulations() const {

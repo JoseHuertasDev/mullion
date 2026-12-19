@@ -371,6 +371,10 @@ struct ComputeEncoderData : EncoderData {
   WMTSize threadgroup_size = {};
   // it dispatches rays, whose kernel reads the sparse buffer table even when there is none
   bool rays = false;
+  // deferred compute memory barrier scope and pass ordering: flushed only if another dispatch follows in this pass
+  uint32_t pending_barrier_scope = 0;
+  bool has_dispatch = false;
+  bool pending_ordering = false;
 };
 
 struct BlitEncoderData : EncoderData {
