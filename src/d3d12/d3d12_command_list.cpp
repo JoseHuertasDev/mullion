@@ -1101,28 +1101,7 @@ public:
     SumQueries();
     EndPredication();
     ZeroVisibility();
-    if (pending_start_stamps_) {
-      EncoderData *first_gpu = nullptr;
-      for (auto *p = entry ? entry->next : nullptr; p; p = p->next) {
-        if (p->type == EncoderType::Render || p->type == EncoderType::Clear ||
-            p->type == EncoderType::Compute || p->type == EncoderType::Blit) {
-          first_gpu = p;
-          break;
-        }
-        if (p->type != EncoderType::Null)
-          break;
-      }
-      if (first_gpu) {
-        Stamp *tail = pending_start_stamps_;
-        while (tail->next)
-          tail = tail->next;
-        tail->next = first_gpu->start_stamps;
-        first_gpu->start_stamps = pending_start_stamps_;
-        pending_start_stamps_ = nullptr;
-      } else {
-        FlushPendingStartStamps();
-      }
-    }
+    FlushPendingStartStamps();
     // the next list of the call follows this one's last pass as a pass of this list would (Overlap), or a pass that
     // encodes nothing orders it after all before
     auto last = allocator_->encoder_current ? allocator_->encoder_current : allocator_->encoder_last;
@@ -5309,6 +5288,22 @@ public:
   FlushPendingStartStamps() {
     if (!pending_start_stamps_)
       return;
+    // The first pass may still be open, both at Close and when the queries are resolved on this list.
+    // Link it before looking for a place to sample. Adding a fill to an open blit would replace its end stamp.
+    allocator_->InvalidateCurrentPass();
+    for (auto pass = entry ? entry->next : nullptr; pass; pass = pass->next) {
+      if (pass->type == EncoderType::Null)
+        continue;
+      if (pass->type != EncoderType::Render && pass->type != EncoderType::Clear &&
+          pass->type != EncoderType::Compute && pass->type != EncoderType::Blit)
+        break;
+      auto tail = pending_start_stamps_;
+      while (tail->next)
+        tail = tail->next;
+      tail->next = pass->start_stamps;
+      pass->start_stamps = std::exchange(pending_start_stamps_, nullptr);
+      return;
+    }
     PreBlit();
     auto pass = allocator_->encoder_current;
     auto [_, offset] = allocator_->AllocateGPUHeap(sizeof(uint32_t), sizeof(uint32_t));
