@@ -74,7 +74,7 @@ test(Variant mode) {
   return true;
 }
 
-enum class TileCase { Empty, Escaping, Unbounded, BadCutoff, UntrustedId, NonzeroFallback, Packed, PackedNaN, SharedNaN };
+enum class TileCase { Empty, Escaping, Unbounded, BadCutoff, UntrustedId, NonzeroFallback, Packed, PackedNaN, SharedNaN, FloatVector, FloatMinusZero };
 
 static bool
 test_tile(TileCase mode) {
@@ -124,6 +124,12 @@ test_tile(TileCase mode) {
         auto bits = b.CreateSelect(predicate, ConstantVector::get({bit, bit}), ConstantVector::get({z, z}));
         gate = b.CreateExtractElement(b.CreateBitCast(bits, FixedVectorType::get(f32, 2)), z);
       }
+      if (mode == TileCase::FloatVector || mode == TileCase::FloatMinusZero) {
+        auto c = mode == TileCase::FloatVector ? one : ConstantFP::get(f32, -0.0);
+        auto vec = b.CreateSelect(b.CreateVectorSplat(2, cmp), ConstantVector::get({c, c}),
+                                  ConstantVector::get({zero, zero}));
+        gate = b.CreateExtractElement(vec, b.getInt32(1));
+      }
       auto value = b.CreateFMul(product, gate);
       if (mode == TileCase::Escaping && j == 0 && k == 0)
         sum = b.CreateInsertElement(sum, b.CreateBitCast(product, i32), z);
@@ -141,9 +147,9 @@ test_tile(TileCase mode) {
     sum = b.CreateAdd(output, sum);
   }
   b.CreateRet(sum);
-  // The NaN gate prevents widening the cut. If its predicate uses the
+  // A NaN or -0 gate prevents widening the cut. If its predicate uses the
   // same depth sample, no reads are exclusive to the scalar cut either.
-  if (mode == TileCase::SharedNaN)
+  if (mode == TileCase::SharedNaN || mode == TileCase::FloatMinusZero)
     return !mullion::sparse::guard(*fn) && fn->size() == 1 && !verifyModule(m, &errs());
   if (mullion::sparse::guard(*fn) != 12 || verifyModule(m, &errs()))
     return false;
@@ -153,7 +159,7 @@ test_tile(TileCase mode) {
       scalar += phi.getType() == f32;
       vector += phi.getType() == rgb;
     }
-  bool accepted = mode == TileCase::Empty || mode == TileCase::Packed;
+  bool accepted = mode == TileCase::Empty || mode == TileCase::Packed || mode == TileCase::FloatVector;
   return accepted ? vector == 2 && !scalar : scalar == 12 && !vector;
 }
 
@@ -284,7 +290,7 @@ main() {
   }
   for (auto mode : {TileCase::Empty, TileCase::Escaping, TileCase::Unbounded, TileCase::BadCutoff,
                     TileCase::UntrustedId, TileCase::NonzeroFallback, TileCase::Packed, TileCase::PackedNaN,
-                    TileCase::SharedNaN})
+                    TileCase::SharedNaN, TileCase::FloatVector, TileCase::FloatMinusZero})
     if (!test_tile(mode)) {
       std::fprintf(stderr, "Failed tile elimination case %d\n", int(mode));
       return 1;

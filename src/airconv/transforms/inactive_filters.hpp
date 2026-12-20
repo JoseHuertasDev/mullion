@@ -6,23 +6,33 @@ namespace mullion::sparse::inactive {
 
 using namespace llvm;
 
-// A packed lane of 0/1 stored as integer bits. Do not generalize to a
-// varying scalar multiplier: zero times an infinity would be NaN.
+// InstCombine may turn a bitcast of a packed integer select into a
+// floating select. Require exact +0/+1 bits on both arms either way.
+// Negative zero and exceptional values cannot pass this proof.
 inline bool
 packed_binary(Value *v) {
   auto lane = dyn_cast<ExtractElementInst>(v);
-  auto index = lane ? dyn_cast<ConstantInt>(lane->getIndexOperand()) : nullptr;
-  auto cast = lane ? dyn_cast<BitCastInst>(lane->getVectorOperand()) : nullptr;
-  auto sel = cast ? dyn_cast<SelectInst>(cast->getOperand(0)) : nullptr;
+  if (!lane || !v->getType()->isFloatTy())
+    return false;
+  auto index = dyn_cast<ConstantInt>(lane->getIndexOperand());
+  auto packed = dyn_cast<BitCastInst>(lane->getVectorOperand());
+  auto sel = dyn_cast<SelectInst>(packed ? packed->getOperand(0) : lane->getVectorOperand());
   auto type = sel ? dyn_cast<FixedVectorType>(sel->getType()) : nullptr;
-  if (!type || !type->getElementType()->isIntegerTy(32) || !v->getType()->isFloatTy() ||
-      index == nullptr || index->getValue().uge(type->getNumElements()) || isa<UndefValue>(sel->getCondition()))
+  if (!type || !index || index->getValue().uge(type->getNumElements()) || isa<UndefValue>(sel->getCondition()))
+    return false;
+  if (packed ? !type->getElementType()->isIntegerTy(32) : !type->getElementType()->isFloatTy())
     return false;
   for (auto arm : {sel->getTrueValue(), sel->getFalseValue()}) {
     auto constant = dyn_cast<Constant>(arm);
-    auto bits = constant ? dyn_cast_or_null<ConstantInt>(constant->getAggregateElement(unsigned(index->getZExtValue())))
-                         : nullptr;
-    if (!bits || (!bits->isZero() && bits->getZExtValue() != 0x3f800000u))
+    auto element = constant ? constant->getAggregateElement(unsigned(index->getZExtValue())) : nullptr;
+    uint64_t bits;
+    if (auto fp = dyn_cast_or_null<ConstantFP>(element))
+      bits = fp->getValueAPF().bitcastToAPInt().getZExtValue();
+    else if (auto word = dyn_cast_or_null<ConstantInt>(element))
+      bits = word->getZExtValue();
+    else
+      return false;
+    if (bits != 0 && bits != 0x3f800000u)
       return false;
   }
   return true;
@@ -89,7 +99,7 @@ extend(ArrayRef<Instruction *> program, SmallPtrSetImpl<Instruction *> &results,
     if (i->getOpcode() == Instruction::FMul && i->getType()->isFloatTy()) {
       for (unsigned k = 0; k < 2; ++k)
         if (zeros.contains(i->getOperand(k)) &&
-            (binary_factor(i->getOperand(1-k)) || packed_binary(i->getOperand(1-k))))
+            (binary_factor(i->getOperand(1 - k)) || packed_binary(i->getOperand(1 - k))))
           zeros.insert(i);
     } else if (weights::named(i, "air.fast_fmax.f32") && zeros.contains(i->getOperand(0)) &&
                zeros.contains(i->getOperand(1))) {
