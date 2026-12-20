@@ -5134,6 +5134,9 @@ public:
           cmd_draw.base_instance = 0;
           cmd_draw.instance_count = 1;
 
+          // the clear installed its own states, even if the next draw keeps the same pipeline and view
+          pass_dsso_ = cmd_ds.depth_stencil_state;
+          pass_rasterizer_set_ = false;
           dirty_state_.set(
               DirtyState::GraphicsPipelineState, DirtyState::Viewport, DirtyState::ScissorRect, DirtyState::StencilRef
           );
