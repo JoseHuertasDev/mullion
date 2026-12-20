@@ -654,6 +654,10 @@ emit_template(Patch patch, tess_output out, device const uint *templates) {
     out.groups[out.next[1]++] = m | 0xffff << 16;
   }
   out.next[0] = max(out.next[0], t.count);
+  // With no frames the group vertex accumulator is unused. Identify a whole, small triangle
+  // template so the object stage can dispatch several consecutive patches together.
+  if (!quad && !interior && t.count == 1 && record.n <= 3)
+    out.next[2] = -int(record.n);
   return true;
 }
 
@@ -1260,6 +1264,24 @@ generate_group(
     int first, int end, object_data int *data, Mesh mesh, threadgroup uint *behind, int vertices, int lane,
     device const uint *templates
 ) {
+  // A negative first names a batch of identical whole templates. Their vertices occupy
+  // consecutive ranges, in patch order, as must the triangles and their primitive IDs.
+  if (first < 0) {
+    tess_record record;
+    tess_meshlet m = template_meshlet(0, 0xffff, data, templates, record);
+    uint count = -first * m.triangle_count;
+    if (lane < count) {
+      uint t = record.n == 2 ? 0 : lane % 6;
+      uint word = templates[m.triangles + t];
+      short offset = record.n == 2 ? lane * 3 : (lane / 6) * 7;
+      put_triangle(mesh, behind, lane, short3((word & 0xff) + offset, (word >> 8 & 0xff) + offset,
+                                             (word >> 16 & 0xff) + offset),
+                   vertices == 3 ? 0 : 3);
+    }
+    if (lane == 0)
+      mesh.set_primitive_count(count);
+    return;
+  }
   // a template's meshlet's triangles, as they are
   if (is_template(first, end)) {
     tess_record record;

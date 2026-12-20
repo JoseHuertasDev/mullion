@@ -191,6 +191,14 @@ tessellation_templates(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_A
              mesh_size_limit;
 }
 
+// Whole triangle templates with two or three points per side make 3 or 7 vertices
+// and 1 or 6 triangles. A batch fits in one SIMD group, even with a wide domain output.
+static bool
+batch_triangles(SM50ShaderInternal *hs, bool templates, uint32_t patches) {
+  return templates && hs->tessellation_domain == microsoft::D3D11_SB_TESSELLATOR_DOMAIN_TRI && patches > 1 &&
+         patches <= 8;
+}
+
 // the payload the hull stage leaves the mesh stage: the control points and patch constants of an object threadgroup's
 // patches, its first patch's number, and its workloads
 llvm::StructType *
@@ -960,7 +968,13 @@ convert_dxbc_vertex_hull_shader(
           builder.getInt32(0), max_workload_count, workloads_at(room),
           builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(6), room})
       );
-      builder.CreateStore(builder.CreateLoad(types._int, next_at(1)), group_count(group_counts, patch_offset_in_group));
+      bool batch = batch_triangles(pHullStage, templates, patch_per_group);
+      llvm::Value *count = builder.CreateLoad(types._int, next_at(1));
+      if (batch) {
+        auto tag = builder.CreateLoad(types._int, next_at(2));
+        count = builder.CreateSelect(builder.CreateICmpSLT(tag, builder.getInt32(0)), tag, count);
+      }
+      builder.CreateStore(count, group_count(group_counts, patch_offset_in_group));
       builder.CreateBr(counted);
 
       builder.SetInsertPoint(counted);
@@ -975,14 +989,36 @@ convert_dxbc_vertex_hull_shader(
       write_workloads->eraseFromParent();
 
       builder.SetInsertPoint(dispatch_mesh);
-      llvm::Value *groups = builder.getInt32(0);
+      llvm::Value *groups = builder.getInt32(0), *tag = nullptr, *uniform = nullptr;
       for (uint32_t i = 0; i < patch_per_group; i++) {
-        builder.CreateStore(
-            groups, builder.CreateGEP(payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(7), builder.getInt32(i)})
-        );
-        groups = builder.CreateAdd(groups, builder.CreateLoad(types._int, group_count(group_counts, builder.getInt32(i))));
+        if (i)
+          builder.CreateStore(
+              groups, builder.CreateGEP(
+                          payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(7), builder.getInt32(i)}
+                      )
+          );
+        llvm::Value *part = builder.CreateLoad(types._int, group_count(group_counts, builder.getInt32(i)));
+        if (batch) {
+          // Only a complete, uniform batch. Empty, culled or mixed patches keep the original dispatch.
+          if (!i) {
+            tag = part;
+            uniform = builder.CreateICmpSLT(tag, builder.getInt32(0));
+            if (patch_per_group > 4)
+              uniform = builder.CreateICmpEQ(tag, builder.getInt32(-2));
+          } else
+            uniform = builder.CreateAnd(uniform, builder.CreateICmpEQ(part, tag));
+          part = builder.CreateSelect(builder.CreateICmpSLT(part, builder.getInt32(0)), builder.getInt32(1), part);
+        }
+        groups = builder.CreateAdd(groups, part);
       }
-      dispatched = groups;
+      // No groups precede patch zero. Use that slot for the batch shape.
+      builder.CreateStore(
+          batch ? builder.CreateSelect(uniform, tag, builder.getInt32(0)) : builder.getInt32(0),
+          builder.CreateGEP(
+              payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(7), builder.getInt32(0)}
+          )
+      );
+      dispatched = batch ? builder.CreateSelect(uniform, builder.getInt32(1), groups) : groups;
     } else {
       builder.CreateStore(
           generate(builder.getInt32(0), 0, workloads_at(builder.getInt32(0)), nullptr), workload_count(patch_offset_in_group)
@@ -1310,7 +1346,9 @@ convert_dxbc_tesselator_domain_shader(
   );
   // with groups, the threadgroup's place is its group's: a group of the patch whose groups' first is the last at or
   // before it (the patches before it have as many), in the patch's room. the group's first workload names its patch
-  llvm::Value *group_end = nullptr;
+  auto thread_index = builder.CreateExtractElement(function->getArg(thread_id_idx), 0ull);
+  llvm::Value *group_end = nullptr, *vertex_offset = builder.getInt32(0), *primitive_offset = nullptr;
+  llvm::Value *primitive_workload = workload_index;
   if (group_limit) {
     auto payload = builder.CreateBitCast(function->getArg(payload_idx), payload_struct_type->getPointerTo(6));
     uint32_t patch_per_group = next_pow2(32 / next_pow2(pHullStage->hull_maximum_threads_per_patch));
@@ -1334,8 +1372,34 @@ convert_dxbc_tesselator_domain_shader(
     );
     workload_index = builder.CreateAdd(base, builder.CreateAnd(entry, builder.getInt32(0xffff)));
     group_end = builder.CreateAdd(base, builder.CreateLShr(entry, builder.getInt32(16)));
+    primitive_workload = workload_index;
+    if (batch_triangles(pHullStage, templates, patch_per_group)) {
+      auto tag = builder.CreateLoad(
+          types._int, builder.CreateGEP(
+                          payload_struct_type, payload, {builder.getInt32(0), builder.getInt32(7), builder.getInt32(0)}
+                      )
+      );
+      auto batch = builder.CreateICmpNE(tag, builder.getInt32(0));
+      auto single = builder.CreateICmpEQ(tag, builder.getInt32(-2));
+      auto vertex_patch = builder.CreateSelect(
+          single, builder.CreateUDiv(thread_index, builder.getInt32(3)),
+          builder.CreateUDiv(thread_index, builder.getInt32(7))
+      );
+      // Inactive lanes stay in the last patch, beyond its vertex count.
+      vertex_patch = builder.CreateSelect(
+          builder.CreateICmpULT(vertex_patch, builder.getInt32(patch_per_group)), vertex_patch,
+          builder.getInt32(patch_per_group - 1)
+      );
+      auto start = builder.CreateMul(vertex_patch, builder.getInt32(room));
+      workload_index = builder.CreateSelect(batch, start, workload_index);
+      group_end = builder.CreateSelect(batch, builder.CreateAdd(start, builder.getInt32(0xffff)), group_end);
+      auto stride = builder.CreateSelect(single, builder.getInt32(3), builder.getInt32(7));
+      vertex_offset = builder.CreateSelect(batch, builder.CreateMul(vertex_patch, stride), builder.getInt32(0));
+      primitive_workload = builder.CreateSelect(batch, builder.getInt32(-patch_per_group), workload_index);
+      auto owner = builder.CreateSelect(single, thread_index, builder.CreateUDiv(thread_index, builder.getInt32(6)));
+      primitive_offset = builder.CreateSelect(batch, builder.CreateSub(owner, vertex_patch), builder.getInt32(0));
+    }
   }
-  auto thread_index = builder.CreateExtractElement(function->getArg(thread_id_idx), 0ull);
   // the first of the workload's primitives that are the threadgroup's, when several share them
   auto first_primitive = builder.CreateMul(
       builder.CreateExtractElement(function->getArg(tg_id_idx), 1), builder.getInt32(pieces.primitives)
@@ -1396,11 +1460,11 @@ convert_dxbc_tesselator_domain_shader(
                               workload_index, first_primitive, actual_thread_index, pieces.primitives,
                               get_output_primitive(pHullStage), data
                           )
-                        : group_limit
-                            ? dxbc.DomainGetGroupLocation(
-                                  workload_index, group_end, actual_thread_index, layout, data, templates_ptr
-                              )
-                            : dxbc.DomainGetLocation(workload_index, actual_thread_index, data);
+      : group_limit ? dxbc.DomainGetGroupLocation(
+                          workload_index, group_end, builder.CreateSub(actual_thread_index, vertex_offset), layout,
+                          data, templates_ptr
+                      )
+                    : dxbc.DomainGetLocation(workload_index, actual_thread_index, data);
 
   resource_map.domain = domain_location(location, builder, air);
 
@@ -1469,7 +1533,8 @@ convert_dxbc_tesselator_domain_shader(
     builder.CreateStore(mine, builder.CreateInBoundsGEP(behind->getValueType(), behind, {builder.getInt32(0), vertex_id}));
   }
 
-  air.CreateSetMeshPrimitiveID(primitive_id, resource_map.patch_id);
+  if (!group_limit)
+    air.CreateSetMeshPrimitiveID(primitive_id, resource_map.patch_id);
   if (point_rasterization) {
     air.CreateSetMeshPointSize(vertex_id, air.getFloat(1.0));
   }
@@ -1594,10 +1659,10 @@ convert_dxbc_tesselator_domain_shader(
     );
   else if (group_limit) {
     dxbc.DomainGenerateGroup(
-        workload_index, group_end, data, get_output_primitive(pHullStage), behind_ptr, thread_index, templates_ptr
+        primitive_workload, group_end, data, get_output_primitive(pHullStage), behind_ptr, thread_index, templates_ptr
     );
-    // a group may have more primitives than vertices, and only as many have their patch's number from the vertices'
-    // threads: every primitive the mesh may have gets it here
+    auto owner = primitive_offset ? builder.CreateAdd(resource_map.patch_id, primitive_offset) : resource_map.patch_id;
+    // Vertex and primitive owners can differ in a batch. Only the primitive's own lane writes its ID.
     for (uint32_t p = 0; p < mesh_primitives; p += 32) {
       auto primitive = builder.CreateAdd(thread_index, builder.getInt32(p));
       if (p + 32 > mesh_primitives) {
@@ -1605,11 +1670,11 @@ convert_dxbc_tesselator_domain_shader(
         auto done = llvm::BasicBlock::Create(context, "group_primitive_ids", function, real_return);
         builder.CreateCondBr(builder.CreateICmpULT(primitive, builder.getInt32(mesh_primitives)), set, done);
         builder.SetInsertPoint(set);
-        air.CreateSetMeshPrimitiveID(primitive, resource_map.patch_id);
+        air.CreateSetMeshPrimitiveID(primitive, owner);
         builder.CreateBr(done);
         builder.SetInsertPoint(done);
       } else {
-        air.CreateSetMeshPrimitiveID(primitive, resource_map.patch_id);
+        air.CreateSetMeshPrimitiveID(primitive, owner);
       }
     }
   } else

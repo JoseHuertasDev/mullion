@@ -5,11 +5,36 @@
 // it as the first active stage after the domain shader (4.4.4). each quad patch covers its own 3x3 pixels and is
 // tessellated at factor 3, so each of its pixels is in another of its triangles; instances have rows of their own.
 // every pixel must be its patch's index in its instance plus one, drawn directly, indexed and through ExecuteIndirect
+// The triangle case covers one column per patch. Uniform batches at factors 1 and 2, a mixed
+// batch with a culled patch, and a partial final batch must all preserve patch IDs.
 #include "d3d12_test.hpp"
 
 static const char hlsl[] = R"hlsl(
 cbuffer Size : register(b0) { uint patches, instances; };
 struct Point { float2 at : PIXEL; };
+#if TRIANGLES
+Point vs(uint id : SV_VertexID, uint instance : SV_InstanceID) {
+  Point p;
+  uint corner = id % 3;
+  p.at = float2(id / 3 + 0.5 + (corner == 0 ? -0.9 : corner == 1 ? 0.9 : 0), instance * 3 + (corner == 2 ? 3 : 0));
+  return p;
+}
+struct Factors { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; uint owner : OWNER; };
+Factors factors(uint id : SV_PrimitiveID) {
+  Factors f;
+  f.edges[0] = f.edges[1] = f.edges[2] = f.inside = id < 16 ? 1 : id < 32 ? 2 : id == 34 ? 0 : 1 + id % 3;
+  f.owner = id;
+  return f;
+}
+[domain("tri")] [partitioning("integer")] [outputtopology("triangle_cw")] [outputcontrolpoints(3)]
+[patchconstantfunc("factors")] [maxtessfactor(64.0)]
+Point hs(InputPatch<Point, 3> patch, uint i : SV_OutputControlPointID) { return patch[i]; }
+[domain("tri")] float4 ds(Factors f, float3 uv : SV_DomainLocation, const OutputPatch<Point, 3> p,
+                          uint id : SV_PrimitiveID) : SV_Position {
+  float2 at = p[0].at * uv.x + p[1].at * uv.y + p[2].at * uv.z;
+  return float4(at.x / patches * 2 - 1, 1 - at.y / (3 * instances) * 2, id == f.owner ? 0 : -1, 1);
+}
+#else
 Point vs(uint id : SV_VertexID, uint instance : SV_InstanceID) {
   uint patch = id / 4, corner = id % 4;
   Point p;
@@ -28,18 +53,17 @@ Factors factors() {
   float2 at = lerp(lerp(patch[0].at, patch[1].at, uv.x), lerp(patch[2].at, patch[3].at, uv.x), uv.y);
   return float4(at.x / (3 * patches) * 2 - 1, 1 - at.y / (3 * instances) * 2, 0, 1);
 }
+#endif
 uint ps(uint id : SV_PrimitiveID) : SV_Target { return id + 1; }
 )hlsl";
 
-int
-main(int argc, char **argv) {
-  Compiler compiler;
-  if (!front_end(argc, argv, compiler)) {
-    printf("skipped: dxcompiler.dll not found\n");
-    return 77;
-  }
-  auto vs = compiler.compile(hlsl, "vs", "vs"), hs = compiler.compile(hlsl, "hs", "hs"),
-       ds = compiler.compile(hlsl, "ds", "ds"), ps = compiler.compile(hlsl, "ps", "ps");
+static int
+run(const Compiler &compiler, bool triangles) {
+  std::vector<std::string> defines{triangles ? "TRIANGLES=1" : "TRIANGLES=0"};
+  auto vs = compiler.compile(hlsl, "vs", compiler.dxc ? "vs" : "vs_5_0", defines),
+       hs = compiler.compile(hlsl, "hs", compiler.dxc ? "hs" : "hs_5_0", defines),
+       ds = compiler.compile(hlsl, "ds", compiler.dxc ? "ds" : "ds_5_0", defines),
+       ps = compiler.compile(hlsl, "ps", compiler.dxc ? "ps" : "ps_5_0", defines);
   if (vs.empty() || hs.empty() || ds.empty() || ps.empty()) {
     printf("failed: HLSL did not compile\n");
     return 1;
@@ -47,7 +71,8 @@ main(int argc, char **argv) {
   ComPtr<ID3D12Device> device;
   CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
 
-  const UINT patches = 200, instances = 3, width = 3 * patches, height = 3 * instances, size[2] = {patches, instances};
+  const UINT patches = triangles ? 43 : 200, instances = 3, width = triangles ? patches : 3 * patches;
+  const UINT height = 3 * instances, size[2] = {patches, instances};
   D3D12_ROOT_PARAMETER param{D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS};
   param.Constants = {0, 0, 2};
   auto rs = root_signature(device.Get(), {1, &param, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
@@ -91,7 +116,7 @@ main(int argc, char **argv) {
   device->GetCopyableFootprints(&target_desc, 0, 1, 0, &footprint, nullptr, nullptr, &readback_size);
   auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, readback_size, D3D12_RESOURCE_STATE_COPY_DEST);
   // the indexed draw's indices name the vertices in order; the indirect draw's arguments are the direct draw's
-  const UINT vertices = 4 * patches;
+  const UINT vertices = (triangles ? 3 : 4) * patches;
   auto indices = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, vertices * sizeof(UINT), D3D12_RESOURCE_STATE_GENERIC_READ);
   auto arguments = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, sizeof(D3D12_DRAW_ARGUMENTS),
                           D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -134,7 +159,9 @@ main(int argc, char **argv) {
     list->ClearRenderTargetView(rtv, zero, 0, nullptr);
     list->SetGraphicsRootSignature(rs.Get());
     list->SetGraphicsRoot32BitConstants(0, 2, size, 0);
-    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST);
+    list->IASetPrimitiveTopology(
+        triangles ? D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST : D3D_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST
+    );
     D3D12_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
     D3D12_RECT scissor{0, 0, LONG(width), LONG(height)};
     list->RSSetViewports(1, &viewport);
@@ -162,7 +189,8 @@ main(int argc, char **argv) {
     unsigned wrong = 0;
     for (UINT y = 0; y < height; y++)
       for (UINT x = 0; x < width; x++) {
-        UINT value = ((const UINT *)(got + y * footprint.Footprint.RowPitch))[x], want = x / 3 + 1;
+        UINT value = ((const UINT *)(got + y * footprint.Footprint.RowPitch))[x],
+             want = triangles ? (x == 34 ? 0 : x + 1) : x / 3 + 1;
         if (value != want && wrong++ < 4)
           printf("%s: pixel (%u, %u) of instance %u is %u, want %u\n", names[way], x, y, y / 3, value, want);
       }
@@ -174,4 +202,15 @@ main(int argc, char **argv) {
   printf("%s: %u of %d ways of drawing gave a pixel another patch's ID\n", failures ? "failed" : "passed", failures,
          int(Ways));
   return failures != 0;
+}
+
+int
+main(int argc, char **argv) {
+  Compiler compiler;
+  if (!front_end(argc, argv, compiler)) {
+    printf("skipped: dxcompiler.dll not found\n");
+    return 77;
+  }
+  int result = run(compiler, false);
+  return result | run(compiler, true);
 }
