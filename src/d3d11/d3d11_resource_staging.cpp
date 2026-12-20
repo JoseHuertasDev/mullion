@@ -3,6 +3,7 @@
 #include "mullion_dynamic.hpp"
 #include "mullion_staging.hpp"
 #include "d3d11_resource.hpp"
+#include "util_cpu_copy.hpp"
 namespace mullion {
 
 #pragma region StagingBuffer
@@ -91,13 +92,8 @@ HRESULT CreateStagingTexture(MTLD3D11Device *pDevice,
       auto mapped = buffer->mappedImmediateMemory();
       auto bpi_read = is_3d_tex ? pInitialData[sub.SubresourceId].SysMemSlicePitch : 0;
       auto bpr_read = is_1d_tex ? initial_row_bytes : pInitialData[sub.SubresourceId].SysMemPitch;
-      for (auto image = 0u; image < d; image++) {
-        for (auto row = 0u; row < (bpi / bpr); row++) {
-          auto dst_data = ptr_add(mapped, image * bpi + row * bpr);
-          auto src_data = ptr_add(pInitialData[sub.SubresourceId].pSysMem, image * bpi_read + row * bpr_read);
-          memcpy(dst_data, src_data, std::min(bpr, bpr_read));
-        }
-      }
+      Copy3D(mapped, bpr, bpi, pInitialData[sub.SubresourceId].pSysMem, bpr_read, bpi_read,
+             std::min(bpr, bpr_read), bpi / bpr, d);
     }
     subresources.push_back(buffer);
   }

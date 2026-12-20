@@ -1,5 +1,6 @@
 #include "ftl.hpp"
 #include "mullion_format.hpp"
+#include "util_cpu_copy.hpp"
 #include "util_error.hpp"
 #include "dxgi.h"
 #include "d3d11.h"
@@ -1200,15 +1201,7 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
 
 void
 CopyRGB32(void *dst, const void *src, size_t count, bool expand) {
-  using RGB = std::array<uint32_t, 3>;
-  using RGBA = std::array<uint32_t, 4>;
-  const size_t src_stride = expand ? sizeof(RGB) : sizeof(RGBA), dst_stride = expand ? sizeof(RGBA) : sizeof(RGB);
-  for (size_t x = 0; x < count; x++) {
-    auto output = static_cast<char *>(dst) + x * dst_stride;
-    memcpy(output, static_cast<const char *>(src) + x * src_stride, sizeof(RGB));
-    if (expand)
-      memset(output + sizeof(RGB), 0, sizeof(RGBA) - sizeof(RGB));
-  }
+  CopyRGB32Bytes(dst, src, count, expand);
 }
 
 uint32_t

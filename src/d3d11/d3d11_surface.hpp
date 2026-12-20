@@ -5,6 +5,7 @@
 #include "com/com_private_data.hpp"
 #include "d3d11_1.h"
 #include "dxgi1_2.h"
+#include "util_cpu_copy.hpp"
 
 namespace mullion {
 
@@ -162,9 +163,8 @@ public:
         DeleteDC(dc);
         return hr;
       }
-      for (UINT y = 0; y < desc.Height; y++)
-        memcpy(static_cast<char *>(gdi_->bits) + size_t(y) * desc.Width * texel,
-               static_cast<char *>(mapped.pData) + size_t(y) * mapped.RowPitch, size_t(desc.Width) * texel);
+      const size_t row_bytes = size_t(desc.Width) * texel;
+      Copy2D(gdi_->bits, row_bytes, mapped.pData, mapped.RowPitch, row_bytes, desc.Height);
       context_->Unmap(staging.ptr(), 0);
     }
     ID3D11RenderTargetView *targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];

@@ -4352,7 +4352,10 @@ public:
     if (auto dst = GetTexture(cmd.pDst, cmd.Plane); dst || staging_dst) {
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
       auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
-      if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
+      if (cmd.EffectiveBytesPerRow == SrcRowPitch &&
+          (cmd.DstSize.depth == 1 || bytes_per_depth_slice == SrcDepthPitch)) {
+        staging_buffer.updateContents(offset, pSrcData, bytes_per_depth_slice * cmd.DstSize.depth);
+      } else if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
         for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
           auto dst_offset = offset + depthSlice * bytes_per_depth_slice;
           const char *src = ((const char *)pSrcData) + std::uintptr_t(depthSlice) * SrcDepthPitch;
