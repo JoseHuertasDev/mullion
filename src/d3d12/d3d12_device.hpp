@@ -934,14 +934,24 @@ public:
   // (PopulateWMTSamplerInfo), a minimum or maximum filter Metal's sampler does not apply (mullion::Sampler), or a
   // placement-sparse typed texel buffer view (AddShaderResourceView/AddUnorderedAccessView). pipelines made from now on
   // emulate it (MTLD3D12PipelineState::left_out)
-  static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
-                                                 SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
-                                                 SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER |
+  // Only sampler requirements persist. Texture view workarounds depend on current resource bindings.
+  static constexpr unsigned kRecordedSamplers = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
+                                                SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
+                                                SM50_SHADER_FLAG_NO_SAMPLER_LOD_BIAS;
+  static constexpr unsigned kSamplerEmulations = kRecordedSamplers | SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER |
                                                  SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP |
                                                  SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER |
-                                                 SM50_SHADER_FLAG_NO_SAMPLER_LOD_BIAS |
                                                  SM50_SHADER_FLAG_NO_UNBOUND_TEXTURE;
   std::atomic<unsigned> sampler_emulations{0};
+  void RecordSamplerEmulations(unsigned emulations);
+  void
+  NeedSamplerEmulations(unsigned emulations) {
+    if (emulations & ~sampler_emulations.load()) {
+      sampler_emulations |= emulations;
+      if (recorder)
+        RecordSamplerEmulations(emulations);
+    }
+  }
   uint32_t
   UnusedSamplerEmulations() const {
     return kSamplerEmulations & ~sampler_emulations.load();

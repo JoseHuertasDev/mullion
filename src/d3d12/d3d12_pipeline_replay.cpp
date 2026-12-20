@@ -24,6 +24,7 @@ struct Recorder {
   bool separate = false;
   mullion::mutex mutex;
   std::unordered_set<Sha1Digest> keys;
+  uint32_t sampler_emulations = 0;
   uint32_t part = 0;
   std::vector<Sha1Digest> current;
 };
@@ -121,6 +122,20 @@ PartKey(uint32_t part) {
   h.update(kListMagic, sizeof(kListMagic));
   h.update(part);
   return h.final();
+}
+
+// The AIR store can be shared by multiple programs. A sampler used by a launcher must not widen a game's shaders.
+Sha1Digest
+SamplersKey() {
+  static const auto key = [] {
+    Sha1HashState h;
+    constexpr char magic[] = "SAMPLERS";
+    h.update(magic, sizeof(magic));
+    auto exe = env::getExePath();
+    h.update(exe.data(), exe.size());
+    return h.final();
+  }();
+  return key;
 }
 
 struct Writer {
@@ -349,6 +364,18 @@ Prebuild(MTLD3D12Device *device) {
   static std::unordered_map<ShaderCache *, Recorder> recorders;
   auto [entry, first] = recorders.try_emplace(&cache);
   auto &recorder = entry->second;
+  // Seed before choosing the replay index or creating a pipeline. Only the versioned AIR store contains these
+  // implementation flags, even when raw D3D12 recipes survive a converter upgrade.
+  {
+    std::lock_guard lock(recorder.mutex);
+    if (first) {
+      uint32_t known;
+      if (auto stored = air_reader.get(SamplersKey()); stored && stored.getBytes(nullptr, 0) == sizeof(known) &&
+          stored.getBytes(&known, sizeof(known)) == sizeof(known))
+        recorder.sampler_emulations = known & MTLD3D12Device::kRecordedSamplers;
+    }
+    device->sampler_emulations |= recorder.sampler_emulations;
+  }
   if (!first) {
     if (recorder.writer)
       device->recorder = &recorder;
@@ -565,3 +592,16 @@ Prebuild(MTLD3D12Device *device) {
 }
 
 } // namespace mullion::replay
+
+void
+mullion::MTLD3D12Device::RecordSamplerEmulations(unsigned emulations) {
+  auto writer = ShaderCache::getInstance(WMTMetalVersion(GetMetalVersion())).getWriter();
+  if (!writer)
+    return;
+  std::lock_guard lock(recorder->mutex);
+  auto &known = recorder->sampler_emulations;
+  if (!(emulations & ~known))
+    return;
+  known |= emulations;
+  writer.set(replay::SamplersKey(), WMT::MakeDispatchData(&known, sizeof(known)));
+}

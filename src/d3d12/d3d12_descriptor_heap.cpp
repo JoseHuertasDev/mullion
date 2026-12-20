@@ -872,9 +872,8 @@ public:
       return hr;
     auto &sampler = cached.sampler;
     slot_emulations_[Index] = cached.emulations;
-    if ((desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
-        (cached.emulations & ~device_->sampler_emulations))
-      device_->sampler_emulations |= cached.emulations;
+    if (desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+      device_->NeedSamplerEmulations(cached.emulations);
     if (trace::On(trace::Shader) &&
         (cached.emulations || (D3D12_DECODE_IS_ANISOTROPIC_FILTER(pDesc->Filter) && pDesc->MipLODBias != 0)))
       TraceSampler(*pDesc, cached.emulations & SM50_SHADER_FLAG_NO_CUSTOM_BORDER);
@@ -913,8 +912,7 @@ public:
       uint32_t copied = 0;
       for (UINT i = DescriptorTo; i < DescriptorTo + CopyCount; i++)
         copied |= pHeapTo->slot_emulations_[i];
-      if (copied & ~device_->sampler_emulations)
-        device_->sampler_emulations |= copied;
+      device_->NeedSamplerEmulations(copied);
     }
   }
 };

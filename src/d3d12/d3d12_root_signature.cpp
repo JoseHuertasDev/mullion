@@ -670,10 +670,10 @@ public:
         hr = GetSampler(device_, SamplerDescription(desc.pStaticSamplers[i]), cached);
         if (FAILED(hr))
           return hr;
-        if (unsigned emu = cached.emulations & (SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
-                                                SM50_SHADER_FLAG_NO_SAMPLER_LOD_BIAS);
-            emu & ~device_->sampler_emulations)
-          device_->sampler_emulations |= emu;
+        device_->NeedSamplerEmulations(
+            cached.emulations & (SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
+                                 SM50_SHADER_FLAG_NO_SAMPLER_LOD_BIAS)
+        );
         auto &sampler = cached.sampler;
         static_samplers_encoded_.push_back(sampler->sampler_state_handle);
         static_samplers_encoded_.push_back(sampler->sampler_state_cube_handle);

@@ -1,0 +1,12 @@
+# the new process ignores the sampler mask in the shader cache
+# family native
+--- a/src/d3d12/d3d12_pipeline_replay.cpp
++++ b/src/d3d12/d3d12_pipeline_replay.cpp
+@@ -374,7 +374,6 @@
+           stored.getBytes(&known, sizeof(known)) == sizeof(known))
+         recorder.sampler_emulations = known & MTLD3D12Device::kRecordedSamplers;
+     }
+-    device->sampler_emulations |= recorder.sampler_emulations;
+   }
+   if (!first) {
+     if (recorder.writer)
