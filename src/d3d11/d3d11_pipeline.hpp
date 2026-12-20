@@ -166,7 +166,8 @@ public:
   /**
   NOTE: the current thread is blocked if it's not ready
    */
-  const MTL_GRAPHICS_PIPELINE_DESC *description;
+  MTL_GRAPHICS_PIPELINE_DESC description_storage{};
+  const MTL_GRAPHICS_PIPELINE_DESC *description = &description_storage;
   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline, bool statistics = false) = 0;
 };
 
@@ -177,13 +178,15 @@ public:
 
 class MTLCompiledGeometryPipeline : public ThreadpoolWork {
 public:
-  const MTL_GRAPHICS_PIPELINE_DESC *description;
+  MTL_GRAPHICS_PIPELINE_DESC description_storage{};
+  const MTL_GRAPHICS_PIPELINE_DESC *description = &description_storage;
   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGeometryPipeline, bool statistics = false) = 0;
 };
 
 class MTLCompiledTessellationMeshPipeline : public ThreadpoolWork {
 public:
-  const MTL_GRAPHICS_PIPELINE_DESC *description;
+  MTL_GRAPHICS_PIPELINE_DESC description_storage{};
+  const MTL_GRAPHICS_PIPELINE_DESC *description = &description_storage;
   virtual void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline, bool statistics = false) = 0;
 };
 
@@ -198,7 +201,7 @@ struct PipelineTargets {
   UINT sample_count;
   // explicit shader coverage disables alpha to coverage (D3D11.3 17.18)
   bool coverage_output;
-  CompiledShader *PixelShader = nullptr;
+  std::shared_ptr<CompiledShader> PixelShader;
   UINT ps_valid_render_targets = 0;
 
   template <typename Adjust = void (*)(ShaderVariantPixel &)>

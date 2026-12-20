@@ -11,6 +11,7 @@
 #include "mullion_qos.hpp"
 #include "mullion_shader_cache.hpp"
 #include "util_cpu_fence.hpp"
+#include <memory>
 #include <variant>
 
 struct MTL_COMPILED_SHADER {
@@ -272,8 +273,8 @@ public:
   virtual MTL_SHADER_REFLECTION &reflection() = 0;
   virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() = 0;
   virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() = 0;
-  virtual CompiledShader *get_shader(ShaderVariant variant) = 0;
-  CompiledShader *
+  virtual std::shared_ptr<CompiledShader> get_shader(ShaderVariant variant) = 0;
+  std::shared_ptr<CompiledShader>
   get_pixel_shader(ShaderVariantPixel variant, std::span<const WMTPixelFormat> formats, IMTLD3D11BlendState *blend,
                    bool minmax_filtering) {
     // UNORM correction is emitted only for declared pixel-shader outputs.

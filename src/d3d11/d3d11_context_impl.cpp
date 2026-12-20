@@ -5189,22 +5189,22 @@ public:
   }
 
   // the pipelines the context took last, by their description's hash, in front of the device's cache: a draw that
-  // changes shaders or states among a few finds its pipeline without the cache's lock and table. the device keeps
-  // every pipeline it makes, and its description, for as long as it lives
+  // changes shaders or states among a few finds its pipeline without the cache's lock and table. each slot retains
+  // a shared_ptr so the pipeline and its description stay live even if evicted from the device's bounded S3-FIFO cache
   struct RecentPipeline {
     size_t hash = 0;
-    MTLCompiledGraphicsPipeline *pipeline = nullptr;
+    std::shared_ptr<MTLCompiledGraphicsPipeline> pipeline;
   };
   std::array<RecentPipeline, 64> recent_pipelines_{};
 
-  MTLCompiledGraphicsPipeline *
+  std::shared_ptr<MTLCompiledGraphicsPipeline>
   RecentGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC &desc) {
     size_t hash = std::hash<MTL_GRAPHICS_PIPELINE_DESC>{}(desc);
     auto &recent = recent_pipelines_[hash % recent_pipelines_.size()];
     if (recent.pipeline && recent.hash == hash &&
         std::equal_to<MTL_GRAPHICS_PIPELINE_DESC>{}(*recent.pipeline->description, desc))
       return recent.pipeline;
-    MTLCompiledGraphicsPipeline *pipeline;
+    std::shared_ptr<MTLCompiledGraphicsPipeline> pipeline;
     device->CreateGraphicsPipeline(&desc, &pipeline);
     recent = {hash, pipeline};
     return pipeline;
@@ -5229,7 +5229,7 @@ public:
       return DrawCallStatus::Invalid;
     }
 
-    MTLCompiledTessellationMeshPipeline *pipeline;
+    std::shared_ptr<MTLCompiledTessellationMeshPipeline> pipeline;
 
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
@@ -5289,7 +5289,7 @@ public:
       return DrawCallStatus::Invalid;
     }
 
-    MTLCompiledGeometryPipeline *pipeline;
+    std::shared_ptr<MTLCompiledGeometryPipeline> pipeline;
 
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
@@ -5361,7 +5361,7 @@ public:
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
 
-    MTLCompiledGraphicsPipeline *pipeline = RecentGraphicsPipeline(pipelineDesc);
+    std::shared_ptr<MTLCompiledGraphicsPipeline> pipeline = RecentGraphicsPipeline(pipelineDesc);
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
       if (enc.pipelineStatisticsActive())
         enc.currentRenderEncoder()->statistics_separate_rasterization = false;
@@ -5672,7 +5672,7 @@ public:
       ERR("Shader not found?");
       return false;
     }
-    MTLCompiledComputePipeline *pipeline;
+    std::shared_ptr<MTLCompiledComputePipeline> pipeline;
     MTL_COMPUTE_PIPELINE_DESC desc{CS};
     device->CreateComputePipeline(&desc, &pipeline);
 

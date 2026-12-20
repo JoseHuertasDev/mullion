@@ -10,6 +10,7 @@
 #include "mullion_texture.hpp"
 #include "thread.hpp"
 #include <atomic>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -84,20 +85,16 @@ public:
   virtual WMT::Device STDMETHODCALLTYPE GetMTLDevice() = 0;
 
   virtual HRESULT CreateGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
-                                         MTLCompiledGraphicsPipeline *
-                                             *ppPipeline) = 0;
+                                         std::shared_ptr<MTLCompiledGraphicsPipeline> *ppPipeline) = 0;
 
   virtual HRESULT CreateComputePipeline(MTL_COMPUTE_PIPELINE_DESC * pDesc,
-                                        MTLCompiledComputePipeline *
-                                            *ppPipeline) = 0;
+                                        std::shared_ptr<MTLCompiledComputePipeline> *ppPipeline) = 0;
 
   virtual HRESULT CreateGeometryPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
-                                             MTLCompiledGeometryPipeline *
-                                                 *ppPipeline) = 0;
+                                         std::shared_ptr<MTLCompiledGeometryPipeline> *ppPipeline) = 0;
 
   virtual HRESULT CreateTessellationMeshPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
-                                             MTLCompiledTessellationMeshPipeline *
-                                                 *ppPipeline) = 0;
+                                                 std::shared_ptr<MTLCompiledTessellationMeshPipeline> *ppPipeline) = 0;
 
   virtual bool IsTraced() = 0;
 

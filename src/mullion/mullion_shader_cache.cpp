@@ -1,8 +1,26 @@
 #include "mullion_shader_cache.hpp"
 #include "util_env.hpp"
 #include "util_string.hpp"
+#include <cstdlib>
 
 namespace mullion {
+
+namespace {
+size_t
+S3FifoEnvLimit(const char *name, size_t fallback, size_t min_value = 16) {
+  auto raw = env::getEnvVar(name);
+  if (raw.empty())
+    return fallback;
+  char *end = nullptr;
+  unsigned long long parsed = std::strtoull(raw.c_str(), &end, 10);
+  if (!end || *end != '\0' || parsed < min_value)
+    return fallback;
+  return static_cast<size_t>(parsed);
+}
+
+constexpr size_t kDefaultReflectionCacheEntries = 4096;
+constexpr size_t kDefaultArchivedCacheEntries = 65536;
+} // namespace
 
 ShaderCache &
 ShaderCache::getInstance(WMTMetalVersion version) {
@@ -80,8 +98,8 @@ ShaderCache::archivedShard(const Sha1Digest &pipeline) {
     return std::nullopt;
   {
     std::shared_lock lock(archived_mutex_);
-    if (auto found = archived_.find(pipeline); found != archived_.end())
-      return found->second;
+    if (auto *found = archived_.find(pipeline))
+      return *found;
   }
   auto marker = getReader().get(ArchivedKey(pipeline));
   if (!marker)
@@ -93,7 +111,8 @@ ShaderCache::archivedShard(const Sha1Digest &pipeline) {
   else if (size != sizeof(shard) || shard == UINT16_MAX)
     return std::nullopt;
   std::unique_lock lock(archived_mutex_);
-  return archived_.try_emplace(pipeline, shard).first->second;
+  auto [entry, _] = archived_.insert(pipeline, shard);
+  return entry ? std::optional<uint16_t>(*entry) : std::optional<uint16_t>(shard);
 }
 
 bool
@@ -112,7 +131,7 @@ ShaderCache::seedArchived(std::span<const std::pair<Sha1Digest, uint16_t>> entri
   std::unique_lock lock(archived_mutex_);
   archived_.reserve(archived_.size() + entries.size());
   for (const auto &[key, shard] : entries)
-    archived_.try_emplace(key, shard);
+    archived_.insert(key, shard);
 }
 
 void
@@ -121,11 +140,12 @@ ShaderCache::setArchived(const Sha1Digest &pipeline, uint16_t shard) {
     return;
   {
     std::unique_lock lock(archived_mutex_);
-    auto [entry, added] = archived_.try_emplace(pipeline, shard);
+    auto [entry, added] = archived_.insert(pipeline, shard);
     // after losing a file, replay may put the pipeline in a later shard
-    if (!added && entry->second == shard)
+    if (!added && entry && *entry == shard)
       return;
-    entry->second = shard;
+    if (entry)
+      *entry = shard;
   }
   getWriter().set(ArchivedKey(pipeline), WMT::MakeDispatchData(&shard, sizeof(shard)));
 }
@@ -136,8 +156,8 @@ ShaderCache::getReflection(const Sha1Digest &shader, ShaderReflection &reflectio
     return false;
   {
     std::shared_lock lock(reflections_mutex_);
-    if (auto found = reflections_.find(shader); found != reflections_.end()) {
-      reflection = found->second;
+    if (auto *found = reflections_.find(shader)) {
+      reflection = *found;
       return true;
     }
   }
@@ -170,7 +190,7 @@ ShaderCache::getReflection(const Sha1Digest &shader, ShaderReflection &reflectio
            record.arguments * sizeof(MTL_SM50_SHADER_ARGUMENT));
   reflection = read;
   std::unique_lock lock(reflections_mutex_);
-  reflections_.emplace(shader, std::move(read));
+  reflections_.insert(shader, std::move(read));
   return true;
 }
 
@@ -180,7 +200,7 @@ ShaderCache::setReflection(const Sha1Digest &shader, const ShaderReflection &ref
     return;
   {
     std::unique_lock lock(reflections_mutex_);
-    if (!reflections_.emplace(shader, reflection).second)
+    if (!reflections_.insert(shader, reflection).second)
       return;
   }
   ReflectionRecord record{{}, {}, sizeof(MTL_SM50_SHADER_ARGUMENT), uint32_t(reflection.arguments.size())};
@@ -196,7 +216,9 @@ ShaderCache::setReflection(const Sha1Digest &shader, const ShaderReflection &ref
     writer.set(ReflectionKey(shader), WMT::MakeDispatchData(bytes.data(), bytes.size()));
 }
 
-ShaderCache::ShaderCache(WMTMetalVersion metal_version) {
+ShaderCache::ShaderCache(WMTMetalVersion metal_version) :
+    reflections_(S3FifoEnvLimit("MULLION_S3FIFO_REFLECTIONS", kDefaultReflectionCacheEntries)),
+    archived_(S3FifoEnvLimit("MULLION_S3FIFO_ARCHIVED", kDefaultArchivedCacheEntries)) {
   auto path = ShaderCacheDirectory();
   if (path.empty())
     return;

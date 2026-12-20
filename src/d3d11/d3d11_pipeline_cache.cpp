@@ -11,8 +11,11 @@
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
 #include "thread.hpp"
+#include "util_env.hpp"
 #include "util_md5.hpp"
+#include "util_s3fifo.hpp"
 #include "../d3d10/d3d10_shader.hpp"
+#include <cstdlib>
 #include <optional>
 #include "../d3d10/d3d10_input_layout.hpp"
 #include <cstring>
@@ -53,6 +56,29 @@ template <> struct task_trait<ThreadpoolWork *> {
 };
 
 class PipelineCache : public MTLD3D11PipelineCacheBase {
+  static size_t
+  EnvLimit(const char *name, size_t fallback, size_t min_value = 16) {
+    auto raw = env::getEnvVar(name);
+    if (raw.empty())
+      return fallback;
+    char *end = nullptr;
+    unsigned long long parsed = std::strtoull(raw.c_str(), &end, 10);
+    if (!end || *end != '\0' || parsed < min_value)
+      return fallback;
+    return static_cast<size_t>(parsed);
+  }
+
+  template <typename T>
+  static bool
+  CanEvictTask(const std::shared_ptr<T> &entry) {
+    return entry && entry->GetIsDone() && entry.use_count() == 1;
+  }
+
+  static constexpr size_t kDefaultShaderVariants = 128;
+  static constexpr size_t kDefaultGraphicsPipelines = 2048;
+  static constexpr size_t kDefaultGeometryPipelines = 512;
+  static constexpr size_t kDefaultTessellationPipelines = 512;
+  static constexpr size_t kDefaultComputePipelines = 1024;
 
   class CachedSM50Shader final : public Shader {
     PipelineCache *cache;
@@ -63,7 +89,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     mullion::mutex shader_mutex;
     Sha1Digest sha1_;
     ShaderReflection info_;
-    std::unordered_map<ShaderVariant, std::unique_ptr<CompiledShader>> variants;
+    S3FifoCache<ShaderVariant, std::shared_ptr<CompiledShader>> variants;
     // a pipeline asks for variants where it is made, and again where it is built
     mullion::mutex variants_mutex;
 
@@ -71,7 +97,12 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     // `shader_transferred`: its state, or null with the `bytecode` it is made of when first needed
     CachedSM50Shader(PipelineCache *cache, sm50_shader_t shader_transferred, std::string_view bytecode,
                      const Sha1Digest &hash, ShaderReflection &&info)
-        : cache(cache), shader(shader_transferred), bytecode_(bytecode), sha1_(hash), info_(std::move(info)) {}
+        : cache(cache), shader(shader_transferred), bytecode_(bytecode), sha1_(hash), info_(std::move(info)),
+          variants(
+              EnvLimit("MULLION_S3FIFO_D3D11_VARIANTS", kDefaultShaderVariants, 8),
+              0,
+              &PipelineCache::CanEvictTask<CompiledShader>
+          ) {}
 
     ~CachedSM50Shader() {
       if (shader) {
@@ -104,18 +135,19 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() {
       return info_.arguments.data() + info_.reflection.NumConstantBuffers;
     };
-    virtual CompiledShader *get_shader(ShaderVariant variant) {
+    virtual std::shared_ptr<CompiledShader> get_shader(ShaderVariant variant) {
       std::lock_guard<mullion::mutex> lock(variants_mutex);
-      auto c = variants.insert({variant, nullptr});
-      if (c.second) {
-        c.first->second = std::visit(
-            [=, this](auto var) {
-              return CreateVariantShader(cache->device, this, var);
-            },
-            variant);
-        cache->scheduler_.submit(c.first->second.get());
-      }
-      return c.first->second.get();
+      if (auto *found = variants.find(variant))
+        return *found;
+      std::shared_ptr<CompiledShader> created = std::visit(
+          [=, this](auto var) -> std::shared_ptr<CompiledShader> {
+            return CreateVariantShader(cache->device, this, var);
+          },
+          variant);
+      auto [stored, inserted] = variants.insert(variant, created);
+      if (inserted)
+        cache->scheduler_.submit(created.get());
+      return stored ? *stored : created;
     }
     virtual const Sha1Digest &sha1() { return sha1_; };
 
@@ -196,16 +228,16 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   std::unordered_map<Sha1Digest, std::unique_ptr<CachedSM50Shader>> shaders_;
   mullion::shared_mutex mutex_shares;
 
-  std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledGraphicsPipeline>> pipelines_;
+  S3FifoCache<MTL_GRAPHICS_PIPELINE_DESC, std::shared_ptr<MTLCompiledGraphicsPipeline>> pipelines_;
   mullion::mutex mutex_;
 
-  std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledGeometryPipeline>> pipelines_gs_;
+  S3FifoCache<MTL_GRAPHICS_PIPELINE_DESC, std::shared_ptr<MTLCompiledGeometryPipeline>> pipelines_gs_;
   mullion::mutex mutex_gs_;
 
-  std::unordered_map<MTL_GRAPHICS_PIPELINE_DESC, std::unique_ptr<MTLCompiledTessellationMeshPipeline>> pipelines_ts_;
+  S3FifoCache<MTL_GRAPHICS_PIPELINE_DESC, std::shared_ptr<MTLCompiledTessellationMeshPipeline>> pipelines_ts_;
   mullion::mutex mutex_ts_;
 
-  std::unordered_map<ManagedShader, std::unique_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
+  S3FifoCache<ManagedShader, std::shared_ptr<MTLCompiledComputePipeline>> pipelines_cs_;
   mullion::mutex mutex_cs_;
 
   task_scheduler<ThreadpoolWork *> scheduler_;
@@ -308,7 +340,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     // a compute pipeline depends only on its shader, so queue its compile now (usually on a loading screen) instead
     // of at the first dispatch; the dispatch still waits for it, nothing is skipped
     if constexpr (std::is_same_v<Interface, ID3D11ComputeShader>) {
-      MTLCompiledComputePipeline *pipeline;
+      std::shared_ptr<MTLCompiledComputePipeline> pipeline;
       MTL_COMPUTE_PIPELINE_DESC desc{managed_shader};
       GetComputePipeline(&desc, &pipeline);
     }
@@ -422,42 +454,44 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     return blend_states.CreateStateObject(pBlendDesc, ppBlendState);
   }
 
-  // the pipeline of `key`, made and queued for compile on its first ask. a graphics pipeline's description points at
-  // the map's key, which outlives the caller's
+  // the pipeline of `key`, made and queued for compile on its first ask. each pipeline owns its description copy so
+  // references in flight stay valid even after cache eviction, and in-use or compiling entries stay pinned in S3-FIFO
   template <typename Key, typename Pipeline, typename Make>
-  Pipeline *
-  GetOrMake(std::unordered_map<Key, std::unique_ptr<Pipeline>> &pipelines, mullion::mutex &mutex, const Key &key,
-            Make make) {
+  std::shared_ptr<Pipeline>
+  GetOrMake(S3FifoCache<Key, std::shared_ptr<Pipeline>> &pipelines, mullion::mutex &mutex, const Key &key, Make make) {
     std::lock_guard lock(mutex);
-    auto it = pipelines.try_emplace(key, nullptr).first;
-    if (!it->second) {
-      it->second = make();
-      if constexpr (requires { it->second->description; })
-        it->second->description = &it->first;
-      scheduler_.submit(it->second.get());
+    if (auto *found = pipelines.find(key))
+      return *found;
+    std::shared_ptr<Pipeline> created = make();
+    if constexpr (requires { created->description_storage; }) {
+      created->description_storage = key;
+      created->description = &created->description_storage;
     }
-    return it->second.get();
+    auto [stored, inserted] = pipelines.insert(key, created);
+    if (inserted)
+      scheduler_.submit(created.get());
+    return stored ? *stored : created;
   }
 
   void GetGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                           MTLCompiledGraphicsPipeline **ppPipeline) override {
+                           std::shared_ptr<MTLCompiledGraphicsPipeline> *ppPipeline) override {
     *ppPipeline = GetOrMake(pipelines_, mutex_, *pDesc, [&] { return CreateGraphicsPipeline(device, pDesc); });
   }
 
   void GetGeometryPipeline(
       MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-      MTLCompiledGeometryPipeline **ppPipeline) override {
+      std::shared_ptr<MTLCompiledGeometryPipeline> *ppPipeline) override {
     *ppPipeline = GetOrMake(pipelines_gs_, mutex_gs_, *pDesc, [&] { return CreateGeometryPipeline(device, pDesc); });
   }
 
   void GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                                   MTLCompiledTessellationMeshPipeline **ppPipeline) override {
+                               std::shared_ptr<MTLCompiledTessellationMeshPipeline> *ppPipeline) override {
     *ppPipeline =
         GetOrMake(pipelines_ts_, mutex_ts_, *pDesc, [&] { return CreateTessellationMeshPipeline(device, pDesc); });
   }
 
   void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
-                                  MTLCompiledComputePipeline **ppPipeline) override {
+                          std::shared_ptr<MTLCompiledComputePipeline> *ppPipeline) override {
     *ppPipeline = GetOrMake(pipelines_cs_, mutex_cs_, pDesc->ComputeShader,
                             [&] { return CreateComputePipeline(device, pDesc->ComputeShader); });
   }
@@ -467,7 +501,27 @@ public:
       scache_(ShaderCache::getInstance(pDevice->GetMullionDevice().metalVersion())),
       device(pDevice),
       blend_states(pDevice),
-      so_layouts(pDevice) {};
+      so_layouts(pDevice),
+      pipelines_(
+          EnvLimit("MULLION_S3FIFO_D3D11_PIPELINES", kDefaultGraphicsPipelines),
+          0,
+          &PipelineCache::CanEvictTask<MTLCompiledGraphicsPipeline>
+      ),
+      pipelines_gs_(
+          EnvLimit("MULLION_S3FIFO_D3D11_GS_PIPELINES", kDefaultGeometryPipelines),
+          0,
+          &PipelineCache::CanEvictTask<MTLCompiledGeometryPipeline>
+      ),
+      pipelines_ts_(
+          EnvLimit("MULLION_S3FIFO_D3D11_TS_PIPELINES", kDefaultTessellationPipelines),
+          0,
+          &PipelineCache::CanEvictTask<MTLCompiledTessellationMeshPipeline>
+      ),
+      pipelines_cs_(
+          EnvLimit("MULLION_S3FIFO_D3D11_CS_PIPELINES", kDefaultComputePipelines),
+          0,
+          &PipelineCache::CanEvictTask<MTLCompiledComputePipeline>
+      ) {};
 };
 
 std::unique_ptr<MTLD3D11PipelineCacheBase>

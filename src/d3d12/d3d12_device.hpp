@@ -41,9 +41,12 @@
 #include "com/com_pointer.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
+#include "util_env.hpp"
+#include "util_s3fifo.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <map>
@@ -970,14 +973,44 @@ public:
   // a copy of `code` that outlives the application's, the one other pipelines of the shader hold while they live
   std::shared_ptr<const std::string> KeepShader(D3D12_SHADER_BYTECODE code);
   // the Metal functions pipelines are made of, with what they were loaded from, by their conversion's key
-  // (CompileFunction): made once while any pipeline holds them
+  // (CompileFunction): live pipelines pin them via shared_ptr in `made`, while `hot` retains a bounded S3-FIFO
+  // working set across pipeline destruction/recreation without leaking dead weak_ptr tombstones
   struct SharedFunction {
     WMT::Reference<WMT::Function> function;
     WMT::Reference<WMT::DispatchData> data;
+    size_t data_bytes = 0;
   };
-  struct {
+  struct FunctionCache {
+    static constexpr size_t kDefaultMaxEntries = 1024;
+    static constexpr size_t kDefaultMaxMB = 64;
+
+    FunctionCache() :
+        hot(
+            envLimit("MULLION_S3FIFO_FUNCTIONS", kDefaultMaxEntries, 16),
+            envLimit("MULLION_S3FIFO_FUNCTION_MB", kDefaultMaxMB, 1) << 20,
+            {},
+            [this](const Sha1Digest &key, std::shared_ptr<const SharedFunction> &&evicted) {
+              evicted.reset();
+              if (auto it = made.find(key); it != made.end() && it->second.expired())
+                made.erase(it);
+            }
+        ) {}
+
+    static size_t
+    envLimit(const char *name, size_t fallback, size_t min_value) {
+      auto raw = env::getEnvVar(name);
+      if (raw.empty())
+        return fallback;
+      char *end = nullptr;
+      unsigned long long parsed = std::strtoull(raw.c_str(), &end, 10);
+      if (!end || *end != '\0' || parsed < min_value)
+        return fallback;
+      return static_cast<size_t>(parsed);
+    }
+
     mullion::mutex mutex;
     std::unordered_map<Sha1Digest, std::weak_ptr<const SharedFunction>> made;
+    S3FifoCache<Sha1Digest, std::shared_ptr<const SharedFunction>> hot;
   } functions;
   // the ray tracing shaders state objects are made of, by their conversion's key (d3d12_state_object.cpp), which
   // names their Metal function: a pipeline links one function of a name, so there is one while any state object

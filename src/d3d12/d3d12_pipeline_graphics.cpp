@@ -621,27 +621,39 @@ CompileFunction(
     return kept->function;
   };
   auto share = [&](WMT::Reference<WMT::Function> function, WMT::Reference<WMT::DispatchData> data) {
-    auto kept = std::make_shared<const MTLD3D12Device::SharedFunction>(std::move(function), std::move(data));
+    size_t data_bytes = data ? data.getBytes(nullptr, 0) : 0;
+    auto kept = std::make_shared<const MTLD3D12Device::SharedFunction>(
+        MTLD3D12Device::SharedFunction{std::move(function), std::move(data), data_bytes}
+    );
     if (enabled) {
       std::lock_guard lock(shared.mutex);
       auto &made = shared.made[key];
       if (auto other = made.lock())
-        kept = other;
+        kept = std::move(other);
       else
         made = kept;
+      shared.hot.insert(key, kept, kept->data_bytes);
     }
-    return keep(kept);
+    return keep(std::move(kept));
   };
-  // the function a pipeline of the device already holds
+  // the function a pipeline of the device already holds or that remains warm in S3-FIFO
   auto made = [&]() -> WMT::Reference<WMT::Function> {
     if (!enabled)
       return {};
     std::unique_lock lock(shared.mutex);
-    if (auto found = shared.made.find(key); found != shared.made.end())
+    if (auto *hot = shared.hot.find(key)) {
+      auto kept = *hot;
+      lock.unlock();
+      return keep(std::move(kept));
+    }
+    if (auto found = shared.made.find(key); found != shared.made.end()) {
       if (auto kept = found->second.lock()) {
+        shared.hot.insert(key, kept, kept->data_bytes);
         lock.unlock();
-        return keep(kept);
+        return keep(std::move(kept));
       }
+      shared.made.erase(found);
+    }
     return {};
   };
   if (auto function = made())

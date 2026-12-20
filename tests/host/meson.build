@@ -202,3 +202,5 @@ test('host_thunk32_args', find_program('python3', native : true),
 test('host_router', executable('host_router', 'router.cpp', override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # OLLA lifetime-bounded transient resource planner (mullion_olla.hpp)
 test('host_olla', executable('host_olla', 'olla.cpp', override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# S3-FIFO bounded cache policy: small/main/ghost queues, byte budgets, in-use pinning and concurrent read hits
+test('host_s3fifo', executable('host_s3fifo', 's3fifo.cpp', override_options : ['cpp_std=c++20'], native : true), suite : 'host')

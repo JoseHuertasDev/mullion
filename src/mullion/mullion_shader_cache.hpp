@@ -4,10 +4,10 @@
 #include "airconv_public.h"
 #include "mullion_format.hpp"
 #include "sha1/sha1_util.hpp"
+#include "util_s3fifo.hpp"
 #include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -95,11 +95,11 @@ public:
   ShaderCache(const ShaderCache &copy) = delete;
 
 private:
-  // those read or stored in this process
+  // those read or stored in this process, bounded by S3-FIFO (disk cache backs misses)
   mullion::shared_mutex reflections_mutex_;
-  std::unordered_map<Sha1Digest, ShaderReflection> reflections_;
+  S3FifoCache<Sha1Digest, ShaderReflection> reflections_;
   mullion::shared_mutex archived_mutex_;
-  std::unordered_map<Sha1Digest, uint16_t> archived_;
+  S3FifoCache<Sha1Digest, uint16_t> archived_;
 
   WMT::Reference<WMT::CacheWriter> scache_writer_;
   WMT::Reference<WMT::CacheReader> scache_reader_;

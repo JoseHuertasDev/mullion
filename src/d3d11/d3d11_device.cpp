@@ -1388,28 +1388,28 @@ public:
 
   HRESULT
   CreateGraphicsPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                         MTLCompiledGraphicsPipeline **ppPipeline) override {
+                         std::shared_ptr<MTLCompiledGraphicsPipeline> *ppPipeline) override {
     pipeline_cache_->GetGraphicsPipeline(pDesc, ppPipeline);
     return S_OK;
   };
 
   HRESULT
   CreateComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc,
-                        MTLCompiledComputePipeline **ppPipeline) override {
+                        std::shared_ptr<MTLCompiledComputePipeline> *ppPipeline) override {
     pipeline_cache_->GetComputePipeline(pDesc, ppPipeline);
     return S_OK;
   };
 
   virtual HRESULT
   CreateGeometryPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                         MTLCompiledGeometryPipeline **ppPipeline) override {
+                         std::shared_ptr<MTLCompiledGeometryPipeline> *ppPipeline) override {
     pipeline_cache_->GetGeometryPipeline(pDesc, ppPipeline);
     return S_OK;
   };
 
   HRESULT
   CreateTessellationMeshPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc,
-                         MTLCompiledTessellationMeshPipeline **ppPipeline) override {
+                                 std::shared_ptr<MTLCompiledTessellationMeshPipeline> *ppPipeline) override {
     pipeline_cache_->GetTessellationPipeline(pDesc, ppPipeline);
     return S_OK;
   };

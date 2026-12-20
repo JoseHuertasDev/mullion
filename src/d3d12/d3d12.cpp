@@ -24,16 +24,18 @@
 #include "dxgi_interfaces.h"
 #include "dxcore_interface.h"
 #include "log/log.hpp"
+#include "util_env.hpp"
+#include "util_hash.hpp"
 #include "util_md5.hpp"
+#include "util_s3fifo.hpp"
 #include "DXBCParser/BlobContainer.h"
 #include "util_string.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <optional>
-#include <unordered_map>
 
 // ID3D12SDKConfiguration (d3d12.idl), which include/native/directx/d3d12.h only forward-declares (mingw's d3d12.h,
 // which some targets build with, defines it). "Sets the SDK version and the path to the Direct3D 12 runtime"
@@ -171,8 +173,41 @@ ExperimentalShaderModelsEnabled() {
 // checks the hash (Direct3D refuses a container whose bytes it does not match). a hash of one byte value 0, 1 or 2 is
 // none (md5::checkDxbcHash) and tells containers apart by nothing, so theirs are hashed each time
 using OwnHash = std::pair<decltype(md5::Digest::data), size_t>;
+
+struct OwnHashHasher {
+  size_t
+  operator()(const OwnHash &key) const noexcept {
+    HashState state;
+    uint64_t lo = 0, hi = 0;
+    std::memcpy(&lo, key.first.data(), sizeof(lo));
+    std::memcpy(&hi, key.first.data() + sizeof(lo), sizeof(hi));
+    state.add(lo);
+    state.add(hi);
+    state.add(key.second);
+    return state;
+  }
+};
+
+static size_t
+ParseS3FifoEnv(const char *name, size_t fallback, size_t min_value = 16) {
+  auto raw = env::getEnvVar(name);
+  if (raw.empty())
+    return fallback;
+  char *end = nullptr;
+  unsigned long long parsed = std::strtoull(raw.c_str(), &end, 10);
+  if (!end || *end != '\0' || parsed < min_value)
+    return fallback;
+  return static_cast<size_t>(parsed);
+}
+
 static mullion::shared_mutex known_lock;
-static std::map<OwnHash, Sha1Digest> known;
+static S3FifoCache<OwnHash, Sha1Digest, OwnHashHasher> &
+KnownDigests() {
+  static S3FifoCache<OwnHash, Sha1Digest, OwnHashHasher> cache(
+      ParseS3FifoEnv("MULLION_S3FIFO_KNOWN_SHADERS", 16384)
+  );
+  return cache;
+}
 
 static std::optional<OwnHash>
 Own(const void *container, size_t size) {
@@ -192,14 +227,15 @@ ShaderContainerHolds(const void *container, size_t size) {
     return false;
   auto hash = md5::checkDxbcHash(container, size);
   if (auto own = Own(container, size); hash == md5::DxbcHash::Holds && own) {
+    auto &known = KnownDigests();
     {
       std::shared_lock lock(known_lock);
-      if (known.contains(*own))
+      if (known.find(*own))
         return true;
     }
     auto digest = Sha1HashState::compute(container, size);
     std::lock_guard lock(known_lock);
-    known.emplace(*own, digest);
+    known.insert(*own, digest);
   }
   return hash == md5::DxbcHash::Holds || (hash == md5::DxbcHash::None && experimental_shader_models);
 }
@@ -225,46 +261,48 @@ ShaderContainerLength(const void *code, size_t size) {
 }
 
 // Memoize shader bytecode SHA-1 digests by (ptr, size) with byte comparison verification
-// so repeated pipeline creations with unsigned/unregistered blobs avoid redundant hashing (blackwine 0026c5c).
+// using a bounded S3-FIFO cache (with ghost queue) so one-shot shaders are evicted rather
+// than freezing the cache once the byte budget is reached.
 class BytecodeDigestMemo {
 public:
+  BytecodeDigestMemo() :
+      entries_(
+          ParseS3FifoEnv("MULLION_S3FIFO_DIGEST_ENTRIES", kDefaultMaxEntries),
+          ParseS3FifoEnv("MULLION_S3FIFO_DIGEST_MB", kDefaultMaxRetainedMB, 1) << 20
+      ) {}
+
   Sha1Digest
   digest(const void *ptr, size_t len) {
     if (!ptr || len == 0)
       return Sha1HashState::compute(ptr, len);
     {
       std::shared_lock lock(mutex_);
-      auto it = entries_.find(ptr);
-      if (it != entries_.end() && it->second.len == len && !std::memcmp(it->second.copy.get(), ptr, len))
-        return it->second.digest;
+      if (auto *e = entries_.find(ptr); e && e->len == len && !std::memcmp(e->copy.get(), ptr, len))
+        return e->digest;
     }
     Sha1Digest d = Sha1HashState::compute(ptr, len);
-    std::lock_guard lock(mutex_);
-    auto &e = entries_[ptr];
-    size_t retained = bytes_ - (e.copy ? e.len : 0);
-    if (retained + len > kMaxRetainedBytes) {
-      if (!e.copy)
-        entries_.erase(ptr);
+    if (len > entries_.max_bytes())
       return d;
-    }
-    e.copy.reset(new uint8_t[len]);
-    std::memcpy(e.copy.get(), ptr, len);
-    e.len = len;
-    e.digest = d;
-    bytes_ = retained + len;
+    Entry entry;
+    entry.copy.reset(new uint8_t[len]);
+    std::memcpy(entry.copy.get(), ptr, len);
+    entry.len = len;
+    entry.digest = d;
+    std::lock_guard lock(mutex_);
+    entries_.insert_or_assign(ptr, std::move(entry), len);
     return d;
   }
 
 private:
-  static constexpr size_t kMaxRetainedBytes = 64u << 20;
+  static constexpr size_t kDefaultMaxEntries = 8192;
+  static constexpr size_t kDefaultMaxRetainedMB = 64;
   struct Entry {
     std::unique_ptr<uint8_t[]> copy;
     size_t len = 0;
     Sha1Digest digest{};
   };
   mullion::shared_mutex mutex_;
-  std::unordered_map<const void *, Entry> entries_;
-  size_t bytes_ = 0;
+  S3FifoCache<const void *, Entry> entries_;
 };
 
 static BytecodeDigestMemo &
@@ -278,8 +316,8 @@ ShaderDigest(const void *code, size_t size) {
   size = ShaderContainerLength(code, size);
   if (auto own = Own(code, size)) {
     std::shared_lock lock(known_lock);
-    if (auto found = known.find(*own); found != known.end())
-      return found->second;
+    if (auto *found = KnownDigests().find(*own))
+      return *found;
   }
   return GetBytecodeDigestMemo().digest(code, size);
 }

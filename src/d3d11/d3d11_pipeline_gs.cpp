@@ -101,7 +101,7 @@ public:
     if (statistics && (description->PixelShader || description->GeometryShader) && !description->PipelineStatistics) {
       auto desc = *description;
       desc.PipelineStatistics = true;
-      MTLCompiledGeometryPipeline *pipeline;
+      std::shared_ptr<MTLCompiledGeometryPipeline> pipeline;
       device_->CreateGeometryPipeline(&desc, &pipeline);
       return pipeline->GetPipeline(pPipeline);
     }
@@ -116,14 +116,14 @@ public:
 
     for (int counting = 0; counting < 2 && VertexShader[counting]; counting++) {
       if (!VertexShader[counting]->GetShader(&vs[counting])) {
-        return VertexShader[counting];
+        return VertexShader[counting].get();
       }
       if (!vs[counting].Function) {
         ERR("Failed to create mesh PSO: Invalid vertex shader.");
         return this;
       }
       if (!GeometryShader[counting]->GetShader(&gs[counting])) {
-        return GeometryShader[counting];
+        return GeometryShader[counting].get();
       }
       if (!gs[counting].Function) {
         ERR("Failed to create mesh PSO: Invalid geometry shader.");
@@ -132,7 +132,7 @@ public:
     }
     if (targets.PixelShader) {
       if (!targets.PixelShader->GetShader(&ps)) {
-        return targets.PixelShader;
+        return targets.PixelShader.get();
       }
       if (!ps.Function) {
         ERR("Failed to create mesh PSO: Invalid pixel shader.");
@@ -187,8 +187,8 @@ private:
   uint32_t MeshInstances;
   uint32_t MeshInvocations;
 
-  CompiledShader *VertexShader[2] = {};
-  CompiledShader *GeometryShader[2] = {};
+  std::shared_ptr<CompiledShader> VertexShader[2];
+  std::shared_ptr<CompiledShader> GeometryShader[2];
 };
 
 std::unique_ptr<MTLCompiledGeometryPipeline>

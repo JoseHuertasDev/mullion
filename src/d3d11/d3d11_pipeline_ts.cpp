@@ -92,7 +92,7 @@ public:
     if (statistics && description->PixelShader && !description->PipelineStatistics) {
       auto desc = *description;
       desc.PipelineStatistics = true;
-      MTLCompiledTessellationMeshPipeline *pipeline;
+      std::shared_ptr<MTLCompiledTessellationMeshPipeline> pipeline;
       device_->CreateTessellationMeshPipeline(&desc, &pipeline);
       return pipeline->GetPipeline(pPipeline);
     }
@@ -108,14 +108,14 @@ public:
 
     for (int counting = 0; counting < 2 && VertexHullShader[counting]; counting++) {
       if (!VertexHullShader[counting]->GetShader(&vhs[counting])) {
-        return VertexHullShader[counting];
+        return VertexHullShader[counting].get();
       }
       if (!vhs[counting].Function) {
         ERR("Failed to create tess-mesh PSO: Invalid vertex-hull shader.");
         return this;
       }
       if (!DomainShader[counting]->GetShader(&ds[counting])) {
-        return DomainShader[counting];
+        return DomainShader[counting].get();
       }
       if (!ds[counting].Function) {
         ERR("Failed to create tess-mesh PSO: Invalid domain shader.");
@@ -124,7 +124,7 @@ public:
     }
     if (targets.PixelShader) {
       if (!targets.PixelShader->GetShader(&ps)) {
-        return targets.PixelShader;
+        return targets.PixelShader.get();
       }
       if (!ps.Function) {
         ERR("Failed to create mesh PSO: Invalid pixel shader.");
@@ -200,8 +200,8 @@ private:
   uint32_t max_mesh_threadgroups;
   uint32_t parts;
   // the pipeline's, and with stream output [1] its counting pass's
-  CompiledShader *VertexHullShader[2] = {};
-  CompiledShader *DomainShader[2] = {};
+  std::shared_ptr<CompiledShader> VertexHullShader[2];
+  std::shared_ptr<CompiledShader> DomainShader[2];
 };
 
 std::unique_ptr<MTLCompiledTessellationMeshPipeline>

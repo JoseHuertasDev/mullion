@@ -25,7 +25,7 @@ public:
     if (statistics && description->PixelShader && !description->PipelineStatistics) {
       auto desc = *description;
       desc.PipelineStatistics = true;
-      MTLCompiledGraphicsPipeline *pipeline;
+      std::shared_ptr<MTLCompiledGraphicsPipeline> pipeline;
       device_->CreateGraphicsPipeline(&desc, &pipeline);
       return pipeline->GetPipeline(pPipeline);
     }
@@ -40,10 +40,10 @@ public:
     WMT::Reference<WMT::Error> err;
     MTL_COMPILED_SHADER vs, ps;
     if (!VertexShader->GetShader(&vs)) {
-      return VertexShader;
+      return VertexShader.get();
     }
     if (targets.PixelShader && !targets.PixelShader->GetShader(&ps)) {
-      return targets.PixelShader;
+      return targets.PixelShader.get();
     }
 
     WMTRenderPipelineInfo info;
@@ -78,7 +78,7 @@ private:
   PipelineTargets targets;
   WMTPrimitiveTopologyClass topology_class;
   MTLD3D11Device *device_;
-  CompiledShader *VertexShader;
+  std::shared_ptr<CompiledShader> VertexShader;
   WMT::Reference<WMT::RenderPipelineState> state_;
   bool RasterizationEnabled;
 };
@@ -114,7 +114,7 @@ public:
     WMT::Reference<WMT::Error> err;
     MTL_COMPILED_SHADER cs;
     if (!ComputeShader->GetShader(&cs)) {
-      return ComputeShader;
+      return ComputeShader.get();
     }
 
     WMTComputePipelineInfo info;
@@ -138,7 +138,7 @@ public:
 
 private:
   MTLD3D11Device *device_;
-  CompiledShader *ComputeShader;
+  std::shared_ptr<CompiledShader> ComputeShader;
   WMT::Reference<WMT::ComputePipelineState> state_;
   bool tgsize_is_multiple_of_sgwidth;
 };
