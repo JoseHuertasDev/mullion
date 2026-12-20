@@ -133,6 +133,13 @@ executable('dxilops', ['dxilops.cpp'], include_directories : llvm_include_path_d
 # the tests' own container hash against the hashes real shaders carry; it wants directories of them (MULLION_HASHED)
 test('host_dxbc_hash', executable('host_dxbc_hash', ['dxbchash.cpp'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host')
+test('metal_render_pass_descriptor',
+     executable('metal_render_pass_descriptor', 'render_pass_descriptor.cpp',
+                include_directories : include_directories('../../src/winemetal'),
+                cpp_args : ['-x', 'objective-c++', '-fobjc-arc', '-UNDEBUG'],
+                link_args : ['-framework', 'Foundation', '-framework', 'Metal'],
+                override_options : ['cpp_std=c++20'], native : true),
+     suite : 'native-metal')
 # the bridge's shader store, which is Objective-C built as the bridge builds it
 test('host_shader_store',
      executable('host_shader_store', ['shader_store.c', '../../src/winemetal/unix/cache.c'],

@@ -26,6 +26,7 @@
 #include "mullion_occlusion.h"
 #include "mullion_placement.h"
 #include "display_cache.h"
+#include "render_pass.h"
 
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
@@ -811,30 +812,7 @@ renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *samp
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
   struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)params->arg;
   MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
-  MTLRenderPassColorAttachmentDescriptorArray *colorAttachments = descriptor.colorAttachments;
-  for (unsigned i = 0; i < 8; i++) {
-    if (!info->colors[i].texture)
-      continue;
-    MTLRenderPassColorAttachmentDescriptor *att = colorAttachments[i];
-    att.texture = (id<MTLTexture>)info->colors[i].texture;
-    att.level = info->colors[i].level;
-    att.slice = info->colors[i].slice;
-    att.depthPlane = info->colors[i].depth_plane;
-    att.loadAction = (MTLLoadAction)info->colors[i].load_action;
-    att.storeAction = (MTLStoreAction)info->colors[i].store_action;
-    if (info->colors[i].load_action == WMTLoadActionClear) {
-      att.clearColor = MTLClearColorMake(
-          info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
-          info->colors[i].clear_color.a
-      );
-    }
-    if (info->colors[i].resolve_texture) {
-      att.resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
-      att.resolveLevel = info->colors[i].resolve_level;
-      att.resolveSlice = info->colors[i].resolve_slice;
-      att.resolveDepthPlane = info->colors[i].resolve_depth_plane;
-    }
-  }
+  SetRenderPassColors(descriptor, info);
 
   if (info->depth.texture) {
     descriptor.depthAttachment.clearDepth = info->depth.clear_depth;
