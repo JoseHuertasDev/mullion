@@ -38,6 +38,7 @@
 #include "mullion_memory.hpp"
 #include "mullion_texture.hpp"
 #include "com/com_pointer.hpp"
+#include "config/config.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
 #include <array>
@@ -1157,13 +1158,17 @@ public:
   // controls in those keys even when a particular shader fails the proof.
   static uint32_t
   ShaderVariantFlags() {
+    static const bool finite_volume_rgb = [] {
+      auto value = env::getEnvVar("MULLION_D3D12_FINITE_VOLUME_RGB");
+      return value.empty() ? Config::getInstance().getOption<bool>("d3d12.finiteVolumeRGB", false) : value == "1";
+    }();
     static const uint32_t variants =
         (env::getEnvVar("MULLION_D3D12_SPARSE_MASK") == "1" ? SM50_SHADER_FLAG_GUARD_SPARSE_MASK : 0) |
         (env::getEnvVar("MULLION_D3D12_MASK_WEIGHTS") == "1" ? SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS : 0) |
         (env::getEnvVar("MULLION_D3D12_UNIFORM_CASES") == "1" ? SM50_SHADER_FLAG_UNIFORM_CASES : 0) |
         (env::getEnvVar("MULLION_D3D12_SIMD_SPHERE_BOUNDS") == "1" ? SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS : 0) |
         (env::getEnvVar("MULLION_D3D12_REUSE_TEXEL_ROWS") == "1" ? SM50_SHADER_FLAG_REUSE_TEXEL_ROWS : 0) |
-        (env::getEnvVar("MULLION_D3D12_FINITE_VOLUME_RGB") == "1" ? SM50_SHADER_FLAG_FINITE_VOLUME_RGB : 0) |
+        (finite_volume_rgb ? SM50_SHADER_FLAG_FINITE_VOLUME_RGB : 0) |
         (env::getEnvVar("MULLION_D3D12_INTERVAL_BOUNDS") == "1" ? SM50_SHADER_FLAG_INTERVAL_BOUNDS : 0);
     return variants;
   }
