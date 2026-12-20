@@ -75,6 +75,7 @@ init_encoder_errors(void) {
 }
 
 #include "bw_scale.h"
+#include "bw_pacing.h"
 
 // Sample command buffers only during sustained slow presentation. The completion blocks
 // never retain a view. The generation also keeps old completions out of the next sample.
@@ -1830,13 +1831,109 @@ _MTLTexture_replaceRegion(void *obj) {
   return STATUS_SUCCESS;
 }
 
+// Opt in for immediate presents only. Metal's minimum duration is a frame cap. Here
+// the producer sets the rate, and up to one frame of latency absorbs uneven GPU work.
+static bool
+pace_immediate(void) {
+  static dispatch_once_t once;
+  static bool enabled;
+  dispatch_once(&once, ^{
+    const char *setting = getenv("MULLION_FRAME_PACING");
+    const char *fg = getenv("ALLOY_FRAMEGEN");
+    enabled = setting && !strcmp(setting, "1") && (!fg || strcmp(fg, "1"));
+  });
+  return enabled;
+}
+
+@interface MullionFramePacer : NSObject {
+  dispatch_queue_t delivery;
+  struct bw_pacing clock;
+  _Atomic uint64_t submitted;
+  uint64_t scheduled, delivered;
+  _Atomic uint64_t epoch;
+}
+- (void)enqueue:(id<MTLDrawable>)drawable buffer:(id<MTLCommandBuffer>)buffer;
+- (void)reset;
+@end
+
+@implementation MullionFramePacer
+- (instancetype)init {
+  if ((self = [super init]))
+    delivery = dispatch_queue_create("mullion-present",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+  return self;
+}
+
+- (void)dealloc {
+  dispatch_release(delivery);
+  [super dealloc];
+}
+
+- (void)reset {
+  atomic_fetch_add_explicit(&epoch, 1, memory_order_relaxed);
+  dispatch_async(delivery, ^{ self->clock = (struct bw_pacing){0}; });
+}
+
+- (void)enqueue:(id<MTLDrawable>)drawable buffer:(id<MTLCommandBuffer>)buffer {
+  uint64_t frame = atomic_fetch_add_explicit(&submitted, 1, memory_order_relaxed) + 1;
+  uint64_t generation = atomic_load_explicit(&epoch, memory_order_relaxed);
+  [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+    if (completed.status != MTLCommandBufferStatusCompleted)
+      return;
+    double ready = bw_now_sec();
+    // Keep the deadline calculation and presentation ordered per layer. Neither Metal's
+    // callback nor the CPU issuing the next frame waits for the presentation deadline.
+    dispatch_async(self->delivery, ^{
+      if (generation != atomic_load_explicit(&self->epoch, memory_order_relaxed) || frame <= self->scheduled)
+        return;
+      self->scheduled = frame;
+      double due = bw_pacing_next(&self->clock, ready);
+      int64_t delay = (int64_t)(fmax(0, due - bw_now_sec()) * NSEC_PER_SEC);
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), self->delivery, ^{
+        if (generation != atomic_load_explicit(&self->epoch, memory_order_relaxed) || frame <= self->delivered)
+          return;
+        self->delivered = frame;
+        [drawable present];
+      });
+    });
+  }];
+}
+@end
+
+static char pacer_key;
+
+static MullionFramePacer *
+pacer_for(id<MTLDrawable> drawable, bool create) {
+  if (!pace_immediate() || ![drawable conformsToProtocol:@protocol(CAMetalDrawable)])
+    return nil;
+  CAMetalLayer *layer = [(id<CAMetalDrawable>)drawable layer];
+  if (!layer)
+    return nil;
+  MullionFramePacer *pacer = objc_getAssociatedObject(layer, &pacer_key);
+  if (!pacer && create) {
+    @synchronized(layer) {
+      pacer = objc_getAssociatedObject(layer, &pacer_key);
+      if (!pacer) {
+        pacer = [[MullionFramePacer alloc] init];
+        objc_setAssociatedObject(layer, &pacer_key, pacer, OBJC_ASSOCIATION_RETAIN);
+        [pacer release];
+      }
+    }
+  }
+  return pacer;
+}
+
 static NTSTATUS
 _MTLCommandBuffer_presentDrawable(void *obj) {
   struct unixcall_generic_obj_obj_noret *params = obj;
   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
   id<MTLDrawable> drawable = (id<MTLDrawable>)params->arg;
   bw_metrics_record_present(cmdbuf, drawable);
-  [cmdbuf presentDrawable:drawable];
+  MullionFramePacer *pacer = pacer_for(drawable, true);
+  if (pacer)
+    [pacer enqueue:drawable buffer:cmdbuf];
+  else
+    [cmdbuf presentDrawable:drawable];
   return STATUS_SUCCESS;
 }
 
@@ -1846,6 +1943,7 @@ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
   id<MTLDrawable> drawable = (id<MTLDrawable>)params->arg0;
   bw_metrics_record_present(cmdbuf, drawable);
+  [pacer_for(drawable, false) reset];
   [cmdbuf presentDrawable:drawable afterMinimumDuration:params->arg1];
   return STATUS_SUCCESS;
 }
