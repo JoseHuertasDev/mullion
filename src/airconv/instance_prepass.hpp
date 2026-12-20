@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
@@ -57,7 +59,12 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
   per.insert(instance);
   per.insert(base);
   ReturnInst *exit = nullptr;
-  unsigned count = 0;
+  unsigned count = 0, samples = 0;
+  auto isSample = [](const Instruction &i) {
+    auto call = dyn_cast<CallInst>(&i);
+    auto f = call ? call->getCalledFunction() : nullptr;
+    return f && f->getName().startswith("air.sample_texture_");
+  };
   for (auto &i : instructions(fn)) {
     if (auto r = dyn_cast<ReturnInst>(&i)) {
       if (exit)
@@ -69,7 +76,15 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
         return false;
       auto n = f->getName();
       if (!n.startswith("air.") || n.contains("simd") || n.contains("thread") || n.contains("barrier") ||
-          n.contains("atomic") || n.contains("sample_") || n.contains("derivative"))
+          n.contains("atomic") || n.contains("derivative"))
+        return false;
+      // A texture sample is a vertex-rate term even if its coordinates
+      // happen to be uniform. Pin it and its dependents to that stage. A
+      // sample-dependent branch is still rejected by the CFG walk below.
+      if (isSample(i)) {
+        varying.insert(&i);
+        ++samples;
+      } else if (n.contains("sample_"))
         return false;
     } else if ((i.isTerminator() && !isa<BranchInst>(i)) || i.mayHaveSideEffects() ||
                isa<AllocaInst>(i) || i.isAtomic() || (isa<LoadInst>(i) && cast<LoadInst>(i).isVolatile()))
@@ -89,7 +104,7 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
       continue;
     seen.insert(bb);
     for (auto &i : *bb) {
-      if (any_of(i.operands(), [&](const Use &u) { return varying.count(u.get()); })) {
+      if (varying.count(&i) || any_of(i.operands(), [&](const Use &u) { return varying.count(u.get()); })) {
         if (isa<BranchInst>(i))
           return false;
         varying.insert(&i);
@@ -105,8 +120,13 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
   DominatorTree dom(*fn);
   struct Field {
     Instruction *source;
-    unsigned word, size;
+    unsigned word, size, broadcast;
     bool mask;
+
+    Type *payload() const {
+      auto type = source->getType();
+      return broadcast ? type->getScalarType() : type;
+    }
   };
   SmallVector<Field, 32> fields;
   unsigned used = 0;
@@ -121,10 +141,22 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
     auto element = ty->getScalarType();
     if (!element->isIntegerTy(32) && !element->isIntegerTy(1) && !element->isFloatTy())
       return false;
+    if (isa<ScalableVectorType>(ty))
+      return false;
     auto size = ty->isVectorTy() ? cast<FixedVectorType>(ty)->getNumElements() : 1u;
+    // Choose a scalar import for a proven broadcast. Rebuild the shuffle
+    // in the consumer instead of spending one word and load per lane.
+    unsigned broadcast = 0;
+    if (auto shuffle = dyn_cast<ShuffleVectorInst>(&i); shuffle && size > 1) {
+      auto lanes = shuffle->getShuffleMask();
+      if (lanes.front() >= 0 && all_of(lanes, [&](int x) { return x == lanes.front(); })) {
+        broadcast = size;
+        size = 1;
+      }
+    }
     if (used + size > words)
       return false;
-    fields.push_back({&i, used, size, element->isIntegerTy(1)});
+    fields.push_back({&i, used, size, broadcast, element->isIntegerTy(1)});
     used += size;
   }
   if (fields.empty())
@@ -176,9 +208,11 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
       }
     b.SetInsertPoint(exit);
     for (auto field : fields) {
-      auto type = field.source->getType();
-      Type *storage = type->isVectorTy() ? (Type *)FixedVectorType::get(i32, field.size) : i32;
-      auto value = field.mask ? b.CreateZExt(field.source, storage) : b.CreateBitCast(field.source, storage);
+      Type *storage = field.payload()->isVectorTy() ? (Type *)FixedVectorType::get(i32, field.size) : i32;
+      Value *source = field.source;
+      if (field.broadcast)
+        source = b.CreateExtractElement(source, b.getInt32(0));
+      auto value = field.mask ? b.CreateZExt(source, storage) : b.CreateBitCast(source, storage);
       auto address = b.CreateGEP(i32, data, b.getInt32(field.word));
       b.CreateAlignedStore(value, b.CreateBitCast(address, storage->getPointerTo(1)), Align(4));
     }
@@ -196,11 +230,12 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
     auto offset = b.CreateMul(next->getArg(instance->getArgNo()), b.getInt32(words));
     data = b.CreateGEP(i32, next->getArg(fn->arg_size()), offset);
     for (auto field : fields) {
-      auto ty = field.source->getType();
+      auto ty = field.payload();
       Type *storage = ty->isVectorTy() ? (Type *)FixedVectorType::get(i32, field.size) : i32;
       auto address = b.CreateGEP(i32, data, b.getInt32(field.word));
       auto value = b.CreateAlignedLoad(storage, b.CreateBitCast(address, storage->getPointerTo(2)), Align(4));
-      field.source->replaceAllUsesWith(field.mask ? b.CreateTrunc(value, ty) : b.CreateBitCast(value, ty));
+      auto unpacked = field.mask ? b.CreateTrunc(value, ty) : b.CreateBitCast(value, ty);
+      field.source->replaceAllUsesWith(field.broadcast ? b.CreateVectorSplat(field.broadcast, unpacked) : unpacked);
     }
     SmallVector<Metadata *> args;
     for (auto &op : inputs->operands())
@@ -217,6 +252,17 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
   pass.doInitialization();
   pass.run(*next);
   pass.doFinalization();
-  return !verifyModule(module, &out);
+  // Do not publish a pair if the producer retained a sample or the
+  // consumer did not preserve the original number of sample calls.
+  if (samples && unsigned(llvm::count_if(instructions(next), isSample)) != (producer ? 0u : samples))
+    return false;
+  if (verifyModule(module, &out))
+    return false;
+  if (!producer && samples) {
+    static std::atomic_flag reported{};
+    if (!reported.test_and_set(std::memory_order_relaxed))
+      llvm::errs() << "mullion: Spire split, " << samples << " VS samples, " << used << " instance words\n";
+  }
+  return true;
 }
 }
