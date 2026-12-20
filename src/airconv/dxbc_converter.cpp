@@ -30,6 +30,7 @@
 #include "transforms/uniform_cases.hpp"
 #include "transforms/texel_run.hpp"
 #include "transforms/sphere_bounds.hpp"
+#include "transforms/clarberg.hpp"
 #include <bit>
 #include <memory>
 #include <string>
@@ -2619,7 +2620,7 @@ AIRCONV_API int SM50Compile(
   if (mullion::dxbc::args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common) &&
       (common->flags & (SM50_SHADER_FLAG_GUARD_SPARSE_MASK | SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS |
                         SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS | SM50_SHADER_FLAG_UNIFORM_CASES |
-                        SM50_SHADER_FLAG_REUSE_TEXEL_ROWS))) {
+                        SM50_SHADER_FLAG_REUSE_TEXEL_ROWS | SM50_SHADER_FLAG_INTERVAL_BOUNDS))) {
     if (!mullion::runOptimizationPasses(*c.module, c.out))
       return c.Fail();
     if ((common->flags & SM50_SHADER_FLAG_REUSE_TEXEL_ROWS) &&
@@ -2654,6 +2655,9 @@ AIRCONV_API int SM50Compile(
       if (unsigned taps = mullion::sparse::guard(*pixel, common->flags & SM50_SHADER_FLAG_GUARD_SPARSE_MASK,
                                                    common->flags & SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS))
         llvm::errs() << "mullion: sparse mask guards " << taps << " explicit samples in " << FunctionName << "\n";
+    if (auto *entry = c.module->getFunction(FunctionName);
+        entry && (common->flags & SM50_SHADER_FLAG_INTERVAL_BOUNDS))
+      mullion::clarberg::simplify(*entry);
     return c.Write(ppBitcode);
   }
 

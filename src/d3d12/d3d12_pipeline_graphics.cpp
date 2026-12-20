@@ -1946,7 +1946,7 @@ public:
       // Keep the feature in the shader cache key, limited to the pixel stage.
       auto pixel_common = common;
       constexpr uint32_t pixel_options = SM50_SHADER_FLAG_GUARD_SPARSE_MASK | SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS |
-                                         SM50_SHADER_FLAG_UNIFORM_CASES;
+                                         SM50_SHADER_FLAG_UNIFORM_CASES | SM50_SHADER_FLAG_INTERVAL_BOUNDS;
       pixel_common.flags = SM50_SHADER_FLAG(pixel_common.flags | (device_->ShaderVariantFlags() & pixel_options));
       data_ps.next = &pixel_common;
       data_ps.pipeline_statistics = false;

@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 191
+#define AIRCONV_VERSION 192
 
 #ifdef __cplusplus
 #include <string>
@@ -652,6 +652,8 @@ enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_UNIFORM_CASES = 1 << 26,
   /* Reuse identical, bounds-checked typed buffer rows inside a read-only vertex shader. */
   SM50_SHADER_FLAG_REUSE_TEXEL_ROWS = 1 << 27,
+  /* Prove scalar ranges in the final fragment program before folding clamps. */
+  SM50_SHADER_FLAG_INTERVAL_BOUNDS = 1 << 28,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */
