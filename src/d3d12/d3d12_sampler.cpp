@@ -225,6 +225,8 @@ GetSampler(
   // read off the metadata as the shaders test it: any comparison by Equal or NotEqual (ComparePointAtZero and
   // GatherCmp), an anisotropy past 1 (SampleImplicit)
   auto metadata = made.sampler->metadata;
+  if (uint16_t(metadata))
+    made.emulations |= SM50_SHADER_FLAG_NO_SAMPLER_LOD_BIAS;
   auto compare = metadata >> SM50_SAMPLER_METADATA_COMPARE &
                  ((1ull << (SM50_SAMPLER_METADATA_ADDRESS - SM50_SAMPLER_METADATA_COMPARE)) - 1);
   if (compare == WMTCompareFunctionEqual || compare == WMTCompareFunctionNotEqual)

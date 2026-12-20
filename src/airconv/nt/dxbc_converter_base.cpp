@@ -112,7 +112,10 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
     );
     return ir.CreateTrunc(Dword & 1 ? ir.CreateLShr(Field, 32) : Field, air.getIntTy());
   };
-  // a row's dwords load one by one, only those read: a vector load reads all four, and costs the shader more
+  // Use a vector load when all four words are requested. Keep partial reads scalar
+  // and keep root constants on their declared 64-bit field path.
+  if (!Buffer.Fields && Component < 0 && Dwords == kMaskAll)
+    return ir.CreateAlignedLoad(TyIntVec4, RowPointer, llvm::Align(4));
   llvm::Value *Value = Component >= 0 ? Load(Component) : llvm::PoisonValue::get(TyIntVec4);
   for (unsigned i = 0; Component < 0 && i < 4; i++)
     if (Dwords & (1 << i))
@@ -2141,7 +2144,10 @@ Converter::TexelAddress(
     if (air.Has(SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP)) {
       if (auto *C = llvm::dyn_cast<llvm::ConstantInt>(Level); !C || !C->isZero()) {
         auto Mips = air.CreateTextureQuery(Tex.Texture, Tex.Handle, llvm::air::Texture::num_mip_levels, ir.getInt32(0));
-        OOB = ir.CreateICmpUGE(Level, Mips);
+        // DXBC often builds the coordinates in a temporary. Its mip becomes a
+        // constant only after promotion. Level zero exists on every bound view,
+        // and CreateTextureCall already masks the result for an unbound view.
+        OOB = ir.CreateAnd(ir.CreateIsNotNull(Level), ir.CreateICmpUGE(Level, Mips));
       }
     } else {
       auto MinLOD = DecodeTextureMinLODClamp(Tex.Metadata);
@@ -2752,7 +2758,7 @@ Converter::SampleImplicit(
     return !Skip || !strstr(Skip, "anisotropic-gradients");
   }();
   if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact ||
-      air.Has(SM50_SHADER_FLAG_NO_ANISO_BIAS))
+      air.Has(SM50_SHADER_FLAG_NO_ANISO_BIAS) || (isa<ConstantFP>(Bias) && cast<ConstantFP>(Bias)->isZero()))
     return Biased();
   // a static sampler is known when the pipeline is made: one that is not anisotropic, or a sample whose only bias is
   // the sampler's own and that is none, reads Metal's own LOD. Metal's gradient sample below costs about twice its

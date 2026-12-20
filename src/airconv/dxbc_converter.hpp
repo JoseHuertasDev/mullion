@@ -264,6 +264,11 @@ struct io_binding_map {
   llvm::Value *base_vertex_id = nullptr;
   llvm::Value *base_instance_id = nullptr;
   llvm::Value *vertex_buffer_table = nullptr;
+  // Input elements in the same slot share the binding, even with different offsets or step rates.
+  struct VertexBufferEntry {
+    llvm::Value *base, *stride, *length;
+  };
+  std::array<VertexBufferEntry, 32> vertex_buffer_entries{};
 
   // a mesh shader's outputs, per DXIL element (per vertex, then per primitive): the clip or cull distance its first
   // component is, and for each of its components, row by row, the Metal mesh data the pixel shader takes it as (~0u

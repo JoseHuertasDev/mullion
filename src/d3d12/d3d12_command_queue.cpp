@@ -54,6 +54,7 @@
 namespace mullion {
 
 constexpr auto kCommandQueueSize = 32u;
+const bool native_ui_enabled = env::getEnvVar("MULLION_D3D12_NATIVE_UI") == "1";
 const std::string dump_frames = env::getEnvVar("MULLION_D3D12_DUMP_FRAMES"); // as d3d12_device.hpp declares it
 
 struct ComputeOverlapStats {
@@ -347,10 +348,235 @@ const GUID kD3D12CommandQueueDownlevelUUID = {
     0x38a8c5ef, 0x7ccb, 0x4e81, {0x91, 0x4f, 0xa6, 0xe9, 0xd0, 0x72, 0xc4, 0x94}
 };
 
+// One presentation queue, under mutex_commit_. Learn the source views from actual Presents, never from a
+// resolution or shader name. Rotate with the swap chain and forget the views whenever its scaler is replaced.
+struct NativeUI {
+  struct Source {
+    obj_handle_t allocation;
+    WMT::Reference<WMT::Texture> shown;
+  };
+  std::vector<Source> sources;
+  Rc<SpatialScaler> scaler;
+  WMT::Reference<WMT::Texture> output;
+  uint32_t width = 0, height = 0, out_width = 0, out_height = 0;
+  WMTPixelFormat format = WMTPixelFormatInvalid;
+  obj_handle_t scene = 0, prepared = 0;
+  const D3D12RenderEncoderData *pending = nullptr;
+  WMT::Texture input{};
+  bool announced = false;
+
+  bool
+  Present(TextureView &view, SpatialScaler *next, WMT::Texture upscaled) {
+    scene = 0;
+    auto ready = std::exchange(prepared, 0);
+    if (!next || !upscaled || next != scaler.ptr() || upscaled.handle != output.handle) {
+      sources.clear();
+      scaler = nullptr;
+      output = nullptr;
+      ready = 0;
+      if (!next || !upscaled)
+        return false;
+      width = view.texture.width();
+      height = view.texture.height();
+      out_width = upscaled.width();
+      out_height = upscaled.height();
+      format = upscaled.pixelFormat();
+      if (!width || !height || out_width <= width || out_height <= height ||
+          out_width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || out_height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+          uint64_t(width) * out_height != uint64_t(height) * out_width)
+        return false;
+      scaler = next;
+      output = upscaled;
+    }
+    for (const auto &source : sources)
+      if (source.shown.handle == view.texture.handle) {
+        if (ready != source.shown.handle)
+          return false;
+        if (!std::exchange(announced, true))
+          Logger::info(str::format("D3D12: MetalFX before native UI (", width, "x", height, " to ",
+                                   out_width, "x", out_height, ")"));
+        return true;
+      }
+    if (sources.size() < DXGI_MAX_SWAP_CHAIN_BUFFERS && view.texture.pixelFormat() == format &&
+        view.texture.width() == width && view.texture.height() == height)
+      sources.push_back({view.allocation->texture().handle, view.texture});
+    return false;
+  }
+
+  // This is scratch for synchronous encoding, never part of the recording. Copy only a small, bounded overlay.
+  // Keep the original descriptor, vertex and index bindings alive by encoding before the original draws.
+  std::vector<std::byte> storage;
+  wmtcmd_render_nop head{WMTRenderCommandNop};
+
+  bool
+  Commands(const D3D12RenderEncoderData &pass, bool overlay) {
+    constexpr size_t limit = 128 * 1024;
+    if (overlay && storage.empty())
+      storage.resize(limit);
+    size_t cursor = 0;
+    auto *tail = reinterpret_cast<wmtcmd_base *>(&head);
+    head.next.set(nullptr);
+    auto copy = [&](const void *from, size_t size) -> void * {
+      size_t aligned = (size + 15) & ~size_t(15);
+      if (aligned > limit - cursor)
+        return nullptr;
+      cursor += aligned;
+      return overlay ? memcpy(storage.data() + cursor - aligned, from, size) : nullptr;
+    };
+    unsigned draws = 0, quads = 0;
+    bool viewport = false, scissor = false, pipeline = false;
+    for (auto cmd = static_cast<const wmtcmd_base *>(pass.cmd_head.next.ptr); cmd;
+         cmd = static_cast<const wmtcmd_base *>(cmd->next.ptr)) {
+      auto size = RenderCommandSize(cmd->type);
+      if (!size || size > limit - cursor)
+        return false;
+      auto dst = static_cast<wmtcmd_base *>(copy(cmd, size));
+      if (overlay) {
+        if (!dst)
+          return false;
+        tail->next.set(dst);
+        tail = dst;
+        tail->next.set(nullptr);
+      }
+      switch (WMTRenderCommandType(cmd->type)) {
+      case WMTRenderCommandNop:
+      case WMTRenderCommandSetVertexBuffer:
+      case WMTRenderCommandSetFragmentBuffer:
+      case WMTRenderCommandSetVertexBufferOffset:
+      case WMTRenderCommandSetFragmentBufferOffset:
+      case WMTRenderCommandSetVertexBytes:
+      case WMTRenderCommandSetFragmentBytes:
+      case WMTRenderCommandSetRasterizerState:
+      case WMTRenderCommandSetDepthStencilState:
+      case WMTRenderCommandSetStencilRef:
+      case WMTRenderCommandSetBlendFactor:
+      case WMTRenderCommandSetBlendFactorAndStencilRef:
+        break;
+      case WMTRenderCommandSetPSO:
+        pipeline = !!reinterpret_cast<const wmtcmd_render_setpso *>(cmd)->pso;
+        break;
+      case WMTRenderCommandSetViewports: {
+        const auto &v = *reinterpret_cast<const wmtcmd_render_setviewports *>(cmd);
+        auto src = static_cast<const WMTViewport *>(v.viewports.ptr);
+        if (!src || !v.viewport_count || v.viewport_count > SM50_VIEWPORTS)
+          return false;
+        // The list repeats slot zero for a single viewport, then enlarges it about its
+        // center. The VS uses the inverse from its original raster-scale binding.
+        WMTViewport expected{0, 0, double(width), double(height), 0, 1};
+        auto inverse = EnlargeViewports({&expected, 1}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
+        for (unsigned i = 0; i < v.viewport_count; i++)
+          if (src[i].originX != expected.originX || src[i].originY != expected.originY ||
+              src[i].width != expected.width || src[i].height != expected.height)
+            return false;
+        if (overlay) {
+          WMTViewport target{0, 0, double(out_width), double(out_height), 0, 1};
+          if (EnlargeViewports({&target, 1}, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) != inverse)
+            return false;
+          auto scaled = static_cast<WMTViewport *>(copy(src, v.viewport_count * sizeof(*src)));
+          if (!scaled)
+            return false;
+          for (unsigned i = 0; i < v.viewport_count; i++) {
+            scaled[i].originX = target.originX;
+            scaled[i].originY = target.originY;
+            scaled[i].width = target.width;
+            scaled[i].height = target.height;
+          }
+          reinterpret_cast<wmtcmd_render_setviewports *>(dst)->viewports.set(scaled);
+        }
+        viewport = true;
+        break;
+      }
+      case WMTRenderCommandSetScissorRects: {
+        const auto &v = *reinterpret_cast<const wmtcmd_render_setscissorrects *>(cmd);
+        auto src = static_cast<const WMTScissorRect *>(v.scissor_rects.ptr);
+        if (!src || !v.rect_count || v.rect_count > SM50_VIEWPORTS)
+          return false;
+        for (unsigned i = 1; i < v.rect_count; i++)
+          if (src[i].width || src[i].height)
+            return false;
+        auto r = src[0];
+        if (r.x > width || r.y > height || r.width > width - r.x || r.height > height - r.y ||
+            (!overlay && (r.width != width || r.height != height)))
+          return false;
+        if (overlay) {
+          auto scaled = static_cast<WMTScissorRect *>(copy(src, v.rect_count * sizeof(*src)));
+          if (!scaled)
+            return false;
+          // Shared edges round identically, including at fractional scale factors.
+          auto x = [&](uint64_t p) { return (p * out_width + width / 2) / width; };
+          auto y = [&](uint64_t p) { return (p * out_height + height / 2) / height; };
+          scaled[0] = {x(r.x), y(r.y), x(r.x + r.width) - x(r.x), y(r.y + r.height) - y(r.y)};
+          reinterpret_cast<wmtcmd_render_setscissorrects *>(dst)->scissor_rects.set(scaled);
+        }
+        scissor = true;
+        break;
+      }
+      case WMTRenderCommandDraw:
+      case WMTRenderCommandDrawIndexed: {
+        if (!viewport || !scissor || !pipeline)
+          return false;
+        if (cmd->type == WMTRenderCommandDraw) {
+          const auto &draw = *reinterpret_cast<const wmtcmd_render_draw *>(cmd);
+          if (overlay || draw.primitive_type != WMTPrimitiveTypeTriangle || draw.instance_count != 1 ||
+              draw.vertex_count != 3)
+            return false;
+        } else {
+          const auto &draw = *reinterpret_cast<const wmtcmd_render_draw_indexed *>(cmd);
+          auto n = draw.index_count;
+          if (draw.primitive_type != WMTPrimitiveTypeTriangle || draw.instance_count != 1 ||
+              (overlay ? (!n || n % 6 || n > 4096) : n != 3))
+            return false;
+          quads += n == 6;
+        }
+        if (++draws > (overlay ? 512u : 1u))
+          return false;
+        break;
+      }
+      default:
+        return false;
+      }
+    }
+    return overlay ? quads >= 4 && quads * 2 >= draws : draws == 1;
+  }
+
+  // Called while finding list ends. A final ordering marker is harmless. No actual work may follow a candidate.
+  void
+  Observe(const EncoderData *pass) {
+    pending = nullptr;
+    if (pass->type != EncoderType::Render)
+      return;
+    auto &r = *static_cast<const D3D12RenderEncoderData *>(pass);
+    auto &color = r.colors[0];
+    if (r.render_target_count != 1 || !color.attachment || r.depth.attachment || r.stencil.attachment)
+      return;
+    auto allocation = color.attachment->allocation->texture().handle;
+    auto src = std::ranges::find(sources, allocation, &Source::allocation);
+    if (src == sources.end())
+      return;
+    bool overlay = std::exchange(scene, 0) == allocation;
+    if (r.render_target_width != width || r.render_target_height != height || r.render_target_array_length > 1 ||
+        r.default_raster_sample_count > 1 || r.programmed_samples || color.level || color.slice || color.depth_plane ||
+        color.resolve_attachment || color.store_action != WMTStoreActionStore || r.before_head.next.ptr ||
+        r.statistics || r.visibility_buffer || r.use_visibility_result || r.use_mesh || r.use_geometry ||
+        r.use_tessellation || r.rasterless || r.shared_icb || r.omitted ||
+        color.attachment.texture().pixelFormat() != format)
+      return;
+    if (r.presentation_draws == PresentationOpaque && Commands(r, false))
+      scene = allocation;
+    else if (overlay && color.load_action == WMTLoadActionLoad &&
+             (r.presentation_draws == PresentationAlpha ||
+              r.presentation_draws == (PresentationAlpha | PresentationAdditive)) && Commands(r, true)) {
+      input = src->shown;
+      pending = &r;
+    }
+  }
+};
+
 template <bool Metal4>
 class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory> {
 
   D3D12_COMMAND_QUEUE_DESC desc_;
+  NativeUI native_ui_;
 
   using MetalCommandBuffer = std::conditional_t<Metal4, WMT::Metal4CommandBuffer, WMT::CommandBuffer>;
   using MetalCommandQueue = std::conditional_t<Metal4, WMT::MTL4CommandQueue, WMT::CommandQueue>;
@@ -429,10 +655,41 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     }
   }
 
+  // A transition to PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE by itself does not identify a
+  // vertex-stage dependency. For adjacent, unmerged render encoders in the *same* recorded list, check
+  // what the previous encoder could actually write and what this encoder's vertex stages can access.
+  // Never carry an address across list boundaries or dereference a queued successor.
+  const EncoderData *next_render_ = nullptr;
+
+  bool
+  LateVertices(const EncoderData *pass, bool standalone, bool ordered_next) {
+    auto expected = std::exchange(next_render_, nullptr);
+    if (!standalone || pass->type != EncoderType::Render || pass->stamps || pass->start_stamps)
+      return false;
+    auto r = static_cast<const D3D12RenderEncoderData *>(pass);
+    // RecordRenderReads stops tracking on any UAV, stream output, predication, indirect draw or
+    // directly indexed heap. Exclude private writes (resolvers, queries) and aliasing barriers as well.
+    if (!r->read_trackable || r->aliasing_after || r->shared_icb || r->before_head.next.ptr || r->omitted ||
+        r->statistics || r->visibility_buffer || r->use_visibility_result || r->rasterless ||
+        r->use_geometry || r->use_mesh || r->use_tessellation || !r->commands)
+      return false;
+    if (r->next && r->next->type == EncoderType::Render)
+      next_render_ = r->next;
+    // A single member of the previous group produced only render attachments. The caller still waits
+    // before vertices for all older work, and before fragments for the previous group, including depth.
+    if (pass != expected || ordered_next || pass->late || pass->overlap != PassOverlap::Ordered ||
+        group_count_ != 1 || !r->buffer_vertices || device_->HasSparseBuffers() || device_->ImportedAliases())
+      return false;
+    static std::atomic_flag reported{};
+    if (!reported.test_and_set(std::memory_order_relaxed))
+      WARN("M3: waiting at fragment for an attachment-only predecessor");
+    return true;
+  }
+
   // the next pass's waits and update, in the order the passes are submitted. a pass that may do nothing (and a pass
   // of no encoder) neither waits nor updates: it has no work to order
   PassSync
-  NextSync(const EncoderData *pass) {
+  NextSync(const EncoderData *pass, bool standalone = false) {
     PassSync sync;
     // a Metal 4 pass of compute or blit work that waits for every pass before it, as WaitAll's encoders do, is a
     // segment of the buffer's one compute encoder, which barriers order and whose end updates fence_ (closeCompute).
@@ -444,6 +701,12 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       return sync;
     }
     bool ordered_next = std::exchange(order_next_, false);
+    bool late = pass->late && !ordered_next;
+    if constexpr (!Metal4) {
+      static const bool stage_fences = env::getEnvVar("MULLION_M3_STAGE_FENCES") == "1";
+      if (stage_fences)
+        late |= LateVertices(pass, standalone, ordered_next);
+    }
     auto overlap = ordered_next ? PassOverlap::Ordered : pass->overlap;
     if (segment && (overlap == PassOverlap::Ordered || !group_count_ || group_count_ == kGroupPasses)) {
       WaitAll([&](WMT::Fence fence) { sync.waits[sync.wait_count++] = fence; });
@@ -459,7 +722,6 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     // a late pass's vertices and its work before it (before_head) wait for the group before the last, whose passes each
     // waited for all before them: what they read was written before a barrier that is not for pixel shading alone, so
     // before the last group
-    bool late = pass->late && !ordered_next;
     for (unsigned i = 0; i < previous_count_; i++)
       (late ? sync.pixels[sync.pixel_count++] : sync.waits[sync.wait_count++]) =
           group_fences_[(group_half_ ^ 1) * kGroupPasses + i];
@@ -700,10 +962,12 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // a list's first and last passes that encode, each null where a Null pass that orders or has timestamps is between
   // it and the list's end (MTLD3D12GraphicsCommandList's StartRecord and Close)
   static std::pair<EncoderData *, EncoderData *>
-  Ends(EncoderData *list) {
+  Ends(EncoderData *list, NativeUI *ui) {
     EncoderData *first = nullptr, *last = nullptr;
     bool open = true;
     for (auto pass = list; pass; pass = pass->next) {
+      if (ui && pass->type != EncoderType::Null)
+        ui->Observe(pass);
       bool orders = pass->type == EncoderType::Null &&
                     (pass->overlap == PassOverlap::Ordered || pass->stamps || pass->start_stamps);
       if (pass->type != EncoderType::Null && !first && open)
@@ -1742,8 +2006,20 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       size_t first = markers.size(), last = i + 1, after = k;
       while (size_t end = next(k)) {
         auto p = passes[k + 1].first;
-        if (p->type == EncoderType::Blit && static_cast<const D3D12BlitEncoderData *>(p)->timestamp_only &&
-            p->stamps && !p->start_stamps) {
+        if (p->type == EncoderType::Blit && p->stamps && !p->start_stamps) {
+          auto marker = static_cast<const D3D12BlitEncoderData *>(p);
+          if (!marker->timestamp_only) {
+            if (!marker->timestamp_ordering || marker->aliasing_before)
+              break;
+            // SameTargets will require the same attachments on the following pass. Compare
+            // allocations so transitions on another view or aspect also keep the passes apart.
+            auto named = [&](const auto &rt) {
+              auto textures = marker->timestamp_textures;
+              return rt.attachment && std::ranges::find(textures, rt.attachment->allocation) != textures.end();
+            };
+            if (named(head->depth) || named(head->stencil) || std::ranges::any_of(head->colors, named))
+              break;
+          }
           k = end;
           continue;
         }
@@ -1760,7 +2036,14 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
           markers.reserve(n);
         for (size_t m = after; m < k;) {
           const size_t following = next(m);
-          markers.push_back(passes[m + 1].first->stamps);
+          auto marker = static_cast<const D3D12BlitEncoderData *>(passes[m + 1].first);
+          if (marker->timestamp_ordering) {
+            static std::atomic_flag reported{};
+            if (!reported.test_and_set(std::memory_order_relaxed))
+              WARN("M3 marker join: absorbed an ordered timestamp list, colors=", head->render_target_count,
+                   " textures=", marker->timestamp_textures.size());
+          }
+          markers.push_back(marker->stamps);
           commands -= passes[m + 1].second;
           passes[m + 1] = {passes[m].first, 0};
           m = following;
@@ -1778,6 +2061,73 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         patches[i + 1].markers = {markers.data() + first, markers.size() - first};
         i = after - 1;
       }
+    }
+  }
+
+  // FlushPendingStartStamps emits an otherwise empty blit for a list of timestamps. After joining
+  // compatible draws, some of these lists remain at the end of a run or between unrelated encoders.
+  // The previous encoder's end already measures that point if it waits for all earlier work. Leave
+  // the ordering Null in place, including for a transition on the very attachment just written.
+  static bool
+  TailMarker(const EncoderData *p) {
+    if (p->type != EncoderType::Blit || !p->stamps || p->start_stamps || p->commands != 1)
+      return false;
+    auto b = static_cast<const D3D12BlitEncoderData *>(p);
+    return (b->timestamp_only || b->timestamp_ordering) && !b->aliasing_before;
+  }
+
+  static void
+  AttachTailMarkers(
+      std::vector<std::pair<EncoderData *, uint64_t>> &passes, const std::vector<char> &kept,
+      const std::vector<char> &ordered, std::vector<RenderPassPatch> &patches, std::vector<Stamp *> &tails,
+      uint64_t &commands, bool order_next
+  ) {
+    const size_t n = passes.size();
+    size_t head = n, extended = n, first = 0;
+    bool open = false;
+    for (size_t i = 0; i < n; ++i) {
+      auto p = passes[i].first;
+      if (p->type == EncoderType::Null) {
+        if (ordered[i] || p->start_stamps || p->stamps)
+          head = n; // never move a sample across ExecuteCommandLists
+        if (!open)
+          order_next |= ordered[i] || p->overlap == PassOverlap::Ordered;
+        continue;
+      }
+      if (!open && head != n && i && i + 1 < n && !kept[i] && !ordered[i] && !ordered[i + 1] &&
+          TailMarker(p) && !patches[i].entry_count && patches[i].markers.empty()) {
+        auto entry = passes[i - 1].first, end = passes[i + 1].first;
+        if (entry->type == EncoderType::Null && entry->overlap != PassOverlap::Ordered && entry->next == p &&
+            !entry->stamps && !entry->start_stamps && p->next == end && end->type == EncoderType::Null &&
+            end->overlap == PassOverlap::Ordered && !end->stamps && !end->start_stamps && !end->next) {
+          // Sample is called on the physical encoder's head. Retain all the inner queries previously
+          // attached by JoinTimestampLists. Both the old set and the new chains have at most n items.
+          if (tails.empty())
+            tails.reserve(2 * n);
+          auto &markers = patches[head].markers;
+          if (head != extended) {
+            first = tails.size();
+            extended = head;
+            if (!markers.empty())
+              tails.insert(tails.end(), markers.begin(), markers.end());
+          }
+          tails.push_back(p->stamps);
+          markers = {tails.data() + first, tails.size() - first};
+          commands -= passes[i].second;
+          passes[i] = {end, 0};
+          order_next = true;
+          continue;
+        }
+      }
+      // Mirror NextSync conservatively. A readback observes the samples so far and cannot move.
+      const bool encodes = p->type == EncoderType::Render || p->type == EncoderType::Clear ||
+                           p->type == EncoderType::Blit || p->type == EncoderType::Compute;
+      if (!open || !encodes) {
+        const bool ordered_here = order_next || ordered[i] || p->overlap == PassOverlap::Ordered;
+        head = ordered_here && encodes && Encodes(p) ? i : n;
+        order_next = false;
+      }
+      open = encodes && kept[i];
     }
   }
 
@@ -3015,6 +3365,7 @@ public:
     // second workload (B)": the call's first pass waits for all before it
     order_next_ = true;
     auto scope = StartCommitting();
+    native_ui_.prepared = 0;
     // the lists' allocators stay, and count the lists as pending, until the last command buffer of theirs completes
     struct Keeps {
       CommittingScope &scope;
@@ -3077,9 +3428,13 @@ public:
     // not where something of the queue's is between passes
     std::vector<std::pair<EncoderData *, EncoderData *>> ends(recorded.size());
     std::vector<char> joins(recorded.size());
+    NativeUI *ui = nullptr;
+    if (!Metal4 && native_ui_enabled && native_ui_.scaler && !isolate && !profile_ && !record_totals_ &&
+        !sparse_mappings && !native_ui_.sources.empty())
+      ui = &native_ui_;
     // the rectangles of the pass a list's last goes on in
     for (uint32_t i = 0, scissors = 0, viewports = 0; i < recorded.size(); i++) {
-      ends[i] = Ends(recorded[i]);
+      ends[i] = Ends(recorded[i], ui);
       bool boundary = i < boundaries.size() && boundaries[i];
       joins[i] = i && !boundary && !isolate && !record_totals_ &&
                  Continues(ends[i - 1].second, ends[i].first, scissors, viewports);
@@ -3088,6 +3443,16 @@ public:
       if (auto last = ends[i].second; last && last->type == EncoderType::Render)
         scissors += static_cast<RenderEncoderData *>(last)->scissors,
             viewports += static_cast<RenderEncoderData *>(last)->viewports;
+    }
+    auto *overlay = std::exchange(native_ui_.pending, nullptr);
+    if (overlay) {
+      // A recorded list can be submitted twice in one call. Do not select a replay by pointer in that case.
+      unsigned occurrences = 0;
+      for (auto list : recorded)
+        for (auto pass = list; pass; pass = pass->next)
+          occurrences += pass == overlay;
+      if (occurrences != 1)
+        overlay = nullptr;
     }
     OpenPass open;
     // a list's passes, and those of the list the queue records on. `kept` goes on in the next list's first
@@ -3528,6 +3893,46 @@ public:
             queries -= size_t(!!current->start_stamps) + size_t(!!current->stamps);
           Sample(*scope.inflight, current, attachment);
         }
+        WMT::Fence pending_scale{};
+        if constexpr (!Metal4) {
+          if (current == overlay && !open.encoder.handle && !open.compute_encoder.handle && !open.blit_encoder.handle &&
+              current != kept && joined.empty() && unresolved_.empty() && !own && ui->scaler->fence().handle) {
+            // Scale the scene before its overlay. This pass waits on all the game's work and the original low-res
+            // draws run after it, preserving the game's own backbuffer (including screenshots and subsequent reads).
+            if (auto begin = cmdbuf.blitCommandEncoder(); begin.handle) {
+              WaitAll([&](WMT::Fence fence) { begin.waitForFence(fence); });
+              begin.updateFence(ui->scaler->fence());
+              begin.endEncoding();
+              cmdbuf.encodeSpatialScale(ui->scaler->scaler(), ui->input, ui->output, ui->scaler->fence());
+              WMTRenderPassInfo info;
+              WMT::InitializeRenderPassInfo(info);
+              info.colors[0].texture = ui->output;
+              info.colors[0].load_action = WMTLoadActionLoad;
+              info.colors[0].store_action = WMTStoreActionStore;
+              info.render_target_width = ui->out_width;
+              info.render_target_height = ui->out_height;
+              info.render_target_array_length = 1;
+              if (auto encoder = cmdbuf.renderCommandEncoder(info); encoder.handle) {
+                encoder.waitForFence(ui->scaler->fence(), WMTRenderStagePreRaster);
+                encoder.encodeCommands(&ui->head);
+                encoder.updateFence(fence_, WMTRenderStageFragment);
+                encoder.endEncoding();
+                ui->prepared = ui->input.handle;
+              } else {
+                // MetalFX still reads the game's buffer. Order the original UI after it
+                // and let Present upscale the completed low-resolution picture.
+                pending_scale = ui->scaler->fence();
+              }
+              order_next_ = true;
+              // A resize or a different swap chain can replace these before the GPU has consumed them.
+              scope.inflight->completed = [then = std::move(scope.inflight->completed), scaler = ui->scaler,
+                                           input = WMT::Reference<WMT::Texture>(ui->input), output = ui->output] {
+                if (then)
+                  then();
+              };
+            }
+          }
+        }
         // what a pass of Metal's waits for and updates, in the order the passes are submitted. one of none orders the
         // next where it is Ordered (a list's end, MTLD3D12GraphicsCommandList's Close)
         PassSync sync;
@@ -3540,8 +3945,11 @@ public:
         case EncoderType::ComputeParts:
         case EncoderType::Resolve:
           // a pass that goes on in the open encoder is ordered as the one it goes on in
-          sync = (open.encoder.handle || open.compute_encoder.handle || open.blit_encoder.handle) ? PassSync{}
-                                                                                                  : NextSync(current);
+          if (!open.encoder.handle && !open.compute_encoder.handle && !open.blit_encoder.handle)
+            sync = NextSync(current, current != kept && !isolate && !profile_ && !record_totals_ && !sparse_mappings);
+          // WaitAll above drained every group, leaving just fence_ in sync.waits.
+          if (pending_scale.handle)
+            sync.waits[sync.wait_count++] = pending_scale;
           break;
         default:
           break;
@@ -3832,7 +4240,22 @@ public:
     bool parallel = EncodeThreads() > 1 && !profile_ && !stat_sample_this_commit && !record_totals_ && !isolate &&
                     !diag::trace_encoders;
     // a run's passes with timestamps: each part samples into one buffer of samples, and the first part into the scope's
-    const auto samples = device_->timestamp_samples.Limit();
+    auto samples = device_->timestamp_samples.Limit();
+    auto sample_limit = [&] {
+      if constexpr (!Metal4) {
+        // The pool discovers its capacity on the first Take. Discover it only when a parallel
+        // candidate needs a timestamp, otherwise the first submission always runs serially.
+        // Return the probe so whichever part records the first sample can use the same buffer.
+        if (!samples) {
+          auto &pool = device_->timestamp_samples;
+          if (auto first = pool.Take(device_->GetMTLDevice(), false, Metal4)) {
+            samples = pool.Limit();
+            pool.Return(std::move(first));
+          }
+        }
+      }
+      return samples;
+    };
     for (size_t i = 0; i < recorded.size();) {
       size_t j = i;
       uint64_t commands = 0;
@@ -3845,9 +4268,9 @@ public:
         auto pass = recorded[j];
         bool boundary = j < boundaries.size() && boundaries[j];
         for (bool first_in_list = true;
-             pass && Parallel(pass) &&
+             pass && pass != overlay && Parallel(pass) &&
              (!(pass->stamps || pass->start_stamps) ||
-              (stamped += size_t(!!pass->stamps) + size_t(!!pass->start_stamps)) <= samples);
+              (stamped += size_t(!!pass->stamps) + size_t(!!pass->start_stamps)) <= sample_limit());
              pass = pass->next, first_in_list = false) {
           commands += passes.emplace_back(pass, Commands(pass)).second;
           kept.push_back(j + 1 < recorded.size() && joins[j + 1] && pass == ends[j].second);
@@ -3867,20 +4290,28 @@ public:
                                         [](auto &pass) { return pass.first->type; });
           last != passes.rend())
         kept[passes.rend() - last - 1] = false;
-      if (commands >= kParallelCommands && passes.size() > 1) {
+      static const bool tail_stamps = !Metal4 && env::getEnvVar("MULLION_M3_TAIL_STAMPS") == "1";
+      const bool normal_plan = commands >= kParallelCommands;
+      const bool check_tails = tail_stamps && !sparse_mappings && stamped > scope.inflight->sampled.size() &&
+                               !device_->ImportedAliases() && !device_->SparseTilesMapped() &&
+                               std::ranges::any_of(passes, [](const auto &p) { return TailMarker(p.first); });
+      if ((normal_plan || check_tails) && passes.size() > 1) {
         PatchScratchArena patch_arena{this};
         std::vector<RenderPassPatch> pass_patches;
         std::vector<RootArgPatch> all_root_patches;
-        CoalesceRenderBlitPasses(passes, kept, pass_ordered, commands, patch_arena, pass_patches, all_root_patches);
+        if (normal_plan)
+          CoalesceRenderBlitPasses(passes, kept, pass_ordered, commands, patch_arena, pass_patches, all_root_patches);
+        else
+          pass_patches.resize(passes.size());
         std::vector<Stamp *> markers;
         if constexpr (!Metal4) {
-          if (!sparse_mappings && stamped > scope.inflight->sampled.size())
+          if (normal_plan && !sparse_mappings && stamped > scope.inflight->sampled.size())
             JoinTimestampLists(passes, kept, pass_ordered, pass_patches, markers, commands);
         }
         std::vector<int8_t> compute_conc(passes.size(), -1);
         std::vector<char> compute_join_ord(passes.size(), 1);
         if constexpr (!Metal4) {
-          if (!sparse_mappings) {
+          if (normal_plan && !sparse_mappings) {
             size_t prev_comp = ~size_t(0);
             size_t chain_head = ~size_t(0);
             ComputeOverlapStats chain_stats{};
@@ -3930,13 +4361,24 @@ public:
             finish_chain();
           }
         }
+        std::vector<Stamp *> tails;
+        if (check_tails)
+          AttachTailMarkers(passes, kept, pass_ordered, pass_patches, tails, commands, order_next_);
         open.EndCompute();
         open.EndBlit();
-        auto encoded = EncodeParallel(scope, passes, kept, pass_ordered, commands, sparse_mappings, pass_patches,
-                                      all_root_patches, compute_conc, compute_join_ord);
+        // A short run still uses exactly one command buffer and no worker. Declining replays the original lists.
+        auto encoded = !normal_plan && tails.empty()
+                           ? Parts::Declined
+                           : EncodeParallel(scope, passes, kept, pass_ordered, commands, sparse_mappings, pass_patches,
+                                            all_root_patches, compute_conc, compute_join_ord, !normal_plan);
         if (encoded == Parts::Lost)
           return;
         if (encoded == Parts::Encoded) {
+          if (!tails.empty()) {
+            static std::atomic_flag reported{};
+            if (!reported.test_and_set(std::memory_order_relaxed))
+              WARN("M3: sampled trailing timestamps on their preceding encoder");
+          }
           patch_arena.AttachTo(*scope.inflight);
           cmdbuf = scope.inflight->cmdbuf;
           i = j;
@@ -4410,9 +4852,10 @@ public:
       const std::vector<char> &kept, const std::vector<char> &pass_ordered, uint64_t commands,
       WMT::Buffer sparse_mappings, const std::vector<RenderPassPatch> &pass_patches,
       const std::vector<RootArgPatch> &all_root_patches, const std::vector<int8_t> &compute_conc,
-      const std::vector<char> &compute_join_ord
+      const std::vector<char> &compute_join_ord, bool single_part
   ) {
-    auto parts = unsigned(std::min<uint64_t>({EncodeThreads(), commands / std::max<uint64_t>(kChunkCommands, 1), passes.size()}));
+    auto parts = single_part ? 1u : unsigned(std::min<uint64_t>(
+        {EncodeThreads(), commands / std::max<uint64_t>(kChunkCommands, 1), passes.size()}));
     if (encode_threads_.size() + 1 < parts) {
       std::lock_guard<mullion::mutex> lock(encode_mutex_);
       while (encode_threads_.size() + 1 < parts)
@@ -4456,7 +4899,9 @@ public:
       auto pass = passes[i].first;
       if (pass_ordered[i] && !going)
         order_next_ = true;
-      syncs.push_back(going || pass->type == EncoderType::ResolveTimestamps ? PassSync{} : NextSync(pass));
+      syncs.push_back(going || pass->type == EncoderType::ResolveTimestamps
+                          ? PassSync{}
+                          : NextSync(pass, !kept[i] && !pass_patches[i].entry_count && !sparse_mappings));
       if (pass->type == EncoderType::Render || pass->type == EncoderType::Compute ||
           pass->type == EncoderType::Blit)
         going = kept[i];
@@ -4802,6 +5247,7 @@ public:
         if constexpr (Metal4)
           gate->Install([this](auto &signal, uint64_t number) { queue_.waitForEvent(signal, number); });
         gate_ = gate;
+        native_ui_.prepared = 0;
         waited_ = true;
         held_changed_.notify_all();
       }
@@ -4992,6 +5438,13 @@ public:
 
     auto g = reinterpret_cast<MTLD3D12Resource *>(backbuffer);
     auto &view = g->texture->view(g->texture->fullView);
+    bool native_ready = false;
+    if constexpr (!Metal4) {
+      if (native_ui_enabled) {
+        bool full = !occluded && copies.empty() && g->texture->arrayLength() == 1;
+        native_ready = native_ui_.Present(full ? g->texture->view(shown) : view, full ? scaler : nullptr, upscaled);
+      }
+    }
     if (!copies.empty()) {
       auto p = reinterpret_cast<MTLD3D12Resource *>(previous);
       auto blit = cmdbuf.blitCommandEncoder();
@@ -5031,21 +5484,26 @@ public:
     // MetalFX: the shown view, upscaled after all the work before it, and presented from `upscaled` once the scaler
     // is done (as the D3D11 swap chain does)
     WMT::Texture source = g->texture->view(shown).texture;
-    if (scaler && upscaled) {
-      auto begin = cmdbuf.blitCommandEncoder();
-      WaitAll([&](WMT::Fence fence) { begin.waitForFence(fence); });
-      begin.updateFence(scaler->fence());
-      begin.endEncoding();
-      cmdbuf.encodeSpatialScale(scaler->scaler(), source, upscaled, scaler->fence());
-      source = upscaled;
+    bool scaled = native_ready;
+    if (!scaled && scaler && upscaled && scaler->fence().handle) {
+      if (auto begin = cmdbuf.blitCommandEncoder(); begin.handle) {
+        WaitAll([&](WMT::Fence fence) { begin.waitForFence(fence); });
+        begin.updateFence(scaler->fence());
+        begin.endEncoding();
+        cmdbuf.encodeSpatialScale(scaler->scaler(), source, upscaled, scaler->fence());
+        scaled = true;
+      }
     }
+    // The presenter can sample the original source directly if no scaler pass was encoded.
+    if (scaled)
+      source = upscaled;
 
     unsigned present_encoders = 0;
     auto drawable = presenter->encodeCommands(
         MetalCommandBuffer(cmdbuf), source, state,
         [&](auto encoder) {
           WaitAll([&](WMT::Fence fence) { encoder.waitForFence(fence, WMTRenderStageFragment); });
-          if (scaler && upscaled)
+          if (scaled)
             encoder.waitForFence(scaler->fence(), WMTRenderStageFragment);
         },
         [&](auto encoder) { encoder.updateFence(fence_, WMTRenderStageFragment); }, inflight_cmdbuf_seq_.load(),

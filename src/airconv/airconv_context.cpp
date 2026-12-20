@@ -22,6 +22,7 @@
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Scalar/SROA.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Scalar/GVN.h"
 #include "llvm/Transforms/Scalar/LICM.h"
 #include "llvm/Transforms/Scalar/ADCE.h"
 #include "llvm/Transforms/Scalar/LoopPassManager.h"
@@ -490,6 +491,21 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
       }
     };
     GlobalCleanupPM.addPass(AdaptiveEarlyCSEPass());
+    // Lowering exposes identical descriptor addresses and repeated coordinate
+    // arithmetic. Don't speculate loads onto paths that did not access a resource.
+    struct CompactShaderPass : PassInfoMixin<CompactShaderPass> {
+      PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+        if (F.getInstructionCount() < 64)
+          return PreservedAnalyses::all();
+        FunctionPassManager PM;
+        if (F.size() > 1)
+          PM.addPass(GVNPass(GVNOptions().setPRE(false).setLoadPRE(false)));
+        PM.addPass(InstCombinePass());
+        PM.addPass(EarlyCSEPass());
+        return PM.run(F, AM);
+      }
+    };
+    GlobalCleanupPM.addPass(CompactShaderPass());
     GlobalCleanupPM.addPass(ADCEPass());
     // loads move ahead of what uses them, at most 32 registers of values ahead: more, and Metal's compiler spills them
     if (!skip || !strstr(skip, "hoist-loads"))

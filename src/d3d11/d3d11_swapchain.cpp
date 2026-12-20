@@ -180,7 +180,7 @@ public:
       backbuffers[i] = buffer.prvRef();
     }
 
-    if (metalfx_) {
+    if (metalfx_ || AdaptiveOutput(UINT(backbuffer_desc.Width), backbuffer_desc.Height)) {
       // the display's (or the window's) resolution; the factor where the layer has no size yet
       UINT width = backbuffer_desc.Width * scale_factor, height = backbuffer_desc.Height * scale_factor;
       presenter->upscaleOutputSize(desc.Width, desc.Height, width, height);
@@ -189,14 +189,21 @@ public:
         Rc<SpatialScaler> scaler;
         if (HRESULT hr = MakeUpscaler(backbuffer_desc, backbuffers[0]->texture()->pixelFormat(), width, height, upscaled,
                                       scaler);
-            FAILED(hr))
-          return hr;
+            FAILED(hr)) {
+          if (metalfx_)
+            return hr;
+          scaler = nullptr;
+          upscaled = nullptr;
+        }
         upscaled_backbuffer_ = std::move(upscaled);
         metalfx_scaler = std::move(scaler);
       } else {
         upscaled_backbuffer_ = nullptr;
         metalfx_scaler = nullptr;
       }
+    } else {
+      upscaled_backbuffer_ = nullptr;
+      metalfx_scaler = nullptr;
     }
 
     desc_ = desc;
@@ -231,7 +238,8 @@ public:
     info.color_format = format;
     info.output_format = upscaled->texture()->pixelFormat();
     scaler = new SpatialScaler(device_->GetMTLDevice(), info);
-    D3D11_ASSERT(scaler && "otherwise metalfx failed to initialize");
+    if (!scaler->scaler())
+      return E_FAIL;
     return S_OK;
   }
 
@@ -240,8 +248,16 @@ public:
   // at. frames already queued keep the scaler and texture they were given
   void
   FollowLayerSize() {
-    if (!metalfx_ || backbuffers_.empty())
+    if (backbuffers_.empty())
       return;
+    if (!metalfx_ && !AdaptiveOutput(desc_.Width, desc_.Height)) {
+      if (metalfx_scaler || upscaled_backbuffer_) {
+        metalfx_scaler = nullptr;
+        upscaled_backbuffer_ = nullptr;
+        ApplyLayerProps();
+      }
+      return;
+    }
     UINT width = 0, height = 0;
     if (!presenter->upscaleOutputSize(desc_.Width, desc_.Height, width, height))
       return;
@@ -433,6 +449,12 @@ public:
     lock.unlock(); // since PresentBoundary() will and should only stall current thread
 
     cmd_queue.PresentBoundary();
+    // Queries, failed Presents and waitWindowVisible must not advance the adaptive display clock.
+    if (adaptive_display_ && native_view_) {
+      bool hidden = window_occluded || hr != S_OK;
+      bool scaled = !hidden && metalfx_scaler && upscaled_backbuffer_;
+      MetalView_didPresent(native_view_.handle, hidden, scaled ? desc_.Width : 0, scaled ? desc_.Height : 0);
+    }
     if (window_occluded)
       waitWindowVisible(hWnd, native_view_, occluded_wait_ms);
     if (diag::profile) {

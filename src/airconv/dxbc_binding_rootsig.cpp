@@ -55,7 +55,9 @@ public:
     return B.CreateLoad(RootArgumentsType->getElementType(Index), B.CreateStructGEP(RootArgumentsType, Arg, Index));
   };
 
-  // a constant, structured or raw buffer's pointer and metadata (its byte length). `typed`, for a structured or raw
+  enum class BufferLayout { Constant, RawOrTyped, PredecodedSRV };
+
+  // a constant, structured or raw buffer's pointer and metadata (its byte length). RawOrTyped, for a structured or raw
   // SRV or UAV: the descriptor may be a typed view's, which games give to such slots (Hogwarts Legacy reads tile
   // lists written as RWBuffer<uint> through a typed R32_UINT view as StructuredBuffer<uint>), and drivers read it as
   // the memory it views: one is told by the upper half of its metadata, its element count where a byte length leaves
@@ -63,24 +65,27 @@ public:
   std::pair<llvm::Value *, llvm::Value *>
   GetBufferDescriptor(
       llvm::air::AIRBuilder &AIR, llvm::Value *IntPtr, llvm::Value *Index, llvm::Type *HandleType, RangeId RangeId,
-      uint32_t DescriptorOffset, bool typed = false
+      uint32_t DescriptorOffset, BufferLayout Layout = BufferLayout::Constant
   ) {
+    // D3D12 can put the equivalent raw view of either SRV in the descriptor's second half. A UAV may need
+    // its counter there. The first half keeps its original layout for typed reads and other consumers.
+    const bool Predecoded = Layout == BufferLayout::PredecodedSRV;
+    auto I64 = llvm::Type::getInt64Ty(AIR.getContext());
     auto TyBufferDescriptor = llvm::StructType::get(
-        AIR.getContext(), {HandleType, llvm::Type::getInt64Ty(AIR.getContext()),
-                           llvm::Type::getInt64Ty(AIR.getContext()), llvm::Type::getInt64Ty(AIR.getContext())}
+        AIR.getContext(), {Predecoded ? I64 : HandleType, I64, I64, Predecoded ? HandleType : I64}
     );
     auto &B = AIR.builder;
     auto Pointer = B.CreatePointerCast(
         IntPtr, TyBufferDescriptor->getPointerTo(IntPtr->getType()->getPointerAddressSpace())
     );
     auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
-    auto Handle =
-        B.CreateLoad(HandleType, B.CreateGEP(TyBufferDescriptor, Pointer, {IdxDescriptor, AIR.getInt(0) /* pointer */}));
-    auto Metadata = B.CreateLoad(
-        llvm::Type::getInt64Ty(AIR.getContext()),
-        B.CreateGEP(TyBufferDescriptor, Pointer, {IdxDescriptor, AIR.getInt(1) /* metadata */})
+    auto Handle = B.CreateLoad(
+        HandleType, B.CreateGEP(TyBufferDescriptor, Pointer, {IdxDescriptor, AIR.getInt(Predecoded ? 3 : 0)})
     );
-    if (!typed)
+    auto Metadata = B.CreateLoad(
+        I64, B.CreateGEP(TyBufferDescriptor, Pointer, {IdxDescriptor, AIR.getInt(Predecoded ? 2 : 1)})
+    );
+    if (Layout != BufferLayout::RawOrTyped)
       return {Handle, Metadata};
     auto Elements = B.CreateLShr(Metadata, 32);
     auto Typed = B.CreateICmpNE(Elements, B.getInt64(0));
@@ -320,8 +325,13 @@ public:
     if (DescriptorOffset == ~0u) {
       return BufferDescriptor{HeapPointer, Builder.builder.getInt64(0xffffffff), SRV.structure_stride, false, false};
     }
+    // Keep direct heap indexing (SM 6.6), descriptor arrays and dynamic indexing on the general path.
+    auto Register = llvm::dyn_cast<llvm::ConstantInt>(Index);
+    bool Predecoded = Builder.Has(SM50_SHADER_FLAG_PREDECODE_BUFFER_SRVS) && SRV.range.space != kDescriptorHeapSpace &&
+                      SRV.range.size == 1 && Register && Register->getZExtValue() == SRV.range.lower_bound;
     auto [Pointer, Metadata] = GetBufferDescriptor(
-        Builder, HeapPointer, Index, Builder.getIntTy()->getPointerTo(1), SRV.range.lower_bound, DescriptorOffset, true
+        Builder, HeapPointer, Index, Builder.getIntTy()->getPointerTo(1), SRV.range.lower_bound, DescriptorOffset,
+        Predecoded ? BufferLayout::PredecodedSRV : BufferLayout::RawOrTyped
     );
 
     return BufferDescriptor{
@@ -347,7 +357,8 @@ public:
       };
     }
     auto [Pointer, Metadata] = GetBufferDescriptor(
-        Builder, HeapPointer, Index, Builder.getIntTy()->getPointerTo(1), UAV.range.lower_bound, DescriptorOffset, true
+        Builder, HeapPointer, Index, Builder.getIntTy()->getPointerTo(1), UAV.range.lower_bound, DescriptorOffset,
+        BufferLayout::RawOrTyped
     );
 
     return BufferDescriptor{

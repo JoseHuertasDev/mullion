@@ -92,7 +92,14 @@ public:
     auto metal = device_->GetMTLDevice();
     auto args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common;
     HRESULT status = E_FAIL;
-    auto cs_func = CompileFunction(
+    bool bounds = device_->ShaderVariantFlags() & SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS;
+    bool analyze = bounds && !shader_validation && !groups_work_together && common.simd_width == 32 &&
+                   threadgroup_size.width >= 32 && ref_cs.UAVSlotMask == 1 && ref_cs.SRVSlotMaskLo == 3 &&
+                   !ref_cs.SRVSlotMaskHi;
+    auto original_flags = common.flags;
+    if (analyze)
+      common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS);
+    auto compile = [&] { return CompileFunction(
         device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature), std::array{pDesc->CS}, args,
         "cs_main", [&](auto args, auto name, auto bitcode, auto error) {
           sm50_shader_t cs;
@@ -102,7 +109,12 @@ public:
             status = E_INVALIDARG;
           return result;
         }
-    );
+    ); };
+    auto cs_func = compile();
+    if (!cs_func && analyze) {
+      common.flags = original_flags;
+      cs_func = compile();
+    }
     if (!cs_func)
       return status;
     WMT::Reference<WMT::Error> err;

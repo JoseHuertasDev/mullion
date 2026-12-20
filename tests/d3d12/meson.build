@@ -64,6 +64,27 @@ exe = executable('d3d12_xrbias', ['d3d12_xrbias.cpp'], dependencies: d3d12_test_
 foreach front_end : ['dxil', 'dxbc']
   test('d3d12_xrbias_' + front_end, exe, args: [ front_end ], suite: 'window', timeout: 600)
 endforeach
+exe = executable('d3d12_depth_batch', 'd3d12_depth_batch.cpp', dependencies: d3d12_test_deps)
+foreach front_end : ['dxil', 'dxbc']
+  foreach limit : ['1', '1000000']
+    test('d3d12_depth_batch_' + front_end + '_' + limit, exe, args: [front_end],
+         env: ['MULLION_D3D12_METAL4=0', 'MULLION_M3_DEPTH_BATCH=1', 'MULLION_D3D12_PARALLEL_COMMANDS=' + limit],
+         timeout: 600)
+  endforeach
+endforeach
+exe = executable('d3d12_stage_fences', 'd3d12_stage_fences.cpp', dependencies: d3d12_test_deps)
+foreach front_end : ['dxil', 'dxbc']
+  foreach limit : ['1', '4096']
+    test('d3d12_stage_fences_' + front_end + '_' + limit, exe, args: [front_end],
+         env: ['MULLION_D3D12_METAL4=0', 'MULLION_M3_STAGE_FENCES=1', 'MULLION_D3D12_PARALLEL_COMMANDS=' + limit],
+         timeout: 600)
+  endforeach
+endforeach
+exe = executable('d3d12_instance_prepass', 'd3d12_instance_prepass.cpp', dependencies: d3d12_test_deps)
+foreach mode : ['1', 'split', 'prepass']
+  test('d3d12_instance_' + mode, exe, args: ['dxbc'],
+       env: ['MULLION_D3D12_METAL4=0', 'MULLION_D3D12_SINGLE_INSTANCE=' + mode], timeout: 600)
+endforeach
 # the bias d3d12.samplerLodBias adds: none, a positive and a negative one
 exe = executable('d3d12_sampler_lod_bias', ['d3d12_sampler_lod_bias.cpp'], dependencies: d3d12_test_deps)
 foreach front_end : ['dxil', 'dxbc']
@@ -72,11 +93,29 @@ foreach front_end : ['dxil', 'dxbc']
          env: run[1] == '0' ? [] : ['MULLION_CONFIG=d3d12.samplerLodBias=' + run[1]], timeout: 600)
   endforeach
 endforeach
+exe = executable('d3d12_sparse_colors', 'd3d12_sparse_colors.cpp', dependencies: d3d12_test_deps)
+foreach front_end : ['dxil', 'dxbc']
+  test('d3d12_sparse_colors_' + front_end, exe, args: [front_end],
+       env: ['MULLION_D3D12_METAL4=0', 'MULLION_M3_TRIM_MRT=1'], timeout: 600)
+endforeach
 exe = executable('d3d12_timestamp_lists', 'd3d12_timestamp_lists.cpp', dependencies: d3d12_test_deps)
 foreach front_end : ['dxil', 'dxbc']
   foreach mode : ['separate', 'shared', 'barrier']
     test('d3d12_timestamp_lists_' + mode + '_' + front_end, exe, args: [front_end, mode],
          env: ['MULLION_D3D12_PARALLEL_COMMANDS=1', 'MULLION_D3D12_ENCODE_THREADS=4'], timeout: 600)
+  endforeach
+  foreach mode : ['tail-separate', 'tail-disjoint', 'tail-mixed', 'tail-shared', 'tail-noend']
+    test('d3d12_timestamp_lists_' + mode + '_' + front_end, exe, args: [front_end, mode],
+         env: ['MULLION_D3D12_METAL4=0', 'MULLION_M3_MARKER_JOIN=1', 'MULLION_M3_TAIL_STAMPS=1',
+               'MULLION_D3D12_PARALLEL_COMMANDS=1', 'MULLION_D3D12_ENCODE_THREADS=4'], timeout: 600)
+  endforeach
+  test('d3d12_timestamp_lists_short_' + front_end, exe, args: [front_end, 'tail-barrier'],
+       env: ['MULLION_D3D12_METAL4=0', 'MULLION_M3_MARKER_JOIN=1', 'MULLION_M3_TAIL_STAMPS=1',
+             'MULLION_D3D12_PARALLEL_COMMANDS=1000000', 'MULLION_D3D12_ENCODE_THREADS=4'], timeout: 600)
+  foreach mode : ['disjoint', 'mixed']
+    test('d3d12_timestamp_lists_' + mode + '_' + front_end, exe, args: [front_end, mode],
+         env: ['MULLION_D3D12_METAL4=0', 'MULLION_M3_MARKER_JOIN=1',
+               'MULLION_D3D12_PARALLEL_COMMANDS=1', 'MULLION_D3D12_ENCODE_THREADS=4'], timeout: 600)
   endforeach
 endforeach
 

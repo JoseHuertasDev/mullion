@@ -170,6 +170,7 @@ public:
 };
 
 extern const std::string dump_frames;
+extern const bool native_ui_enabled;
 
 class MTLD3D12CommandQueue : public ID3D12CommandQueue {
 public:
@@ -652,6 +653,15 @@ public:
   // whose pixel shader reads them as constants (SM50_SHADER_ROOT_CONSTANTS), which the optimizer folds, and draws
   // with it while the root arguments hold them. One such pipeline for each, 512 in all
   struct RootConstants {
+    // No root parameter can have this index. A pipeline without pixel constants may instead
+    // specialize its VS on a single Metal instance. Its value distinguishes literal zero
+    // from a draw-uniform logical ID in both pipeline and shader caches.
+    static constexpr uint32_t SingleInstance = ~0u;
+    static bool SplitInstancesEnabled();
+    static bool InstancePrepassEnabled();
+    bool MaterializesInstances() const { return IsSingleInstance() && values.size() == 1 && values[0] == 2; }
+    bool IsSingleInstance() const { return parameter == SingleInstance; }
+    bool InstanceFromBase() const { return IsSingleInstance() && values.size() == 1 && values[0] == 1; }
     uint32_t parameter = 0;
     std::vector<uint32_t> values;
   };
@@ -684,8 +694,14 @@ public:
   void Name(std::initializer_list<D3D12_SHADER_BYTECODE> Shaders);
 };
 
+// A presentation candidate must contain only one opaque scene draw or a batch of blended quads.
+enum PresentationDraw : uint8_t {
+  PresentationOpaque = 1, PresentationAlpha = 2, PresentationAdditive = 4, PresentationOther = 8
+};
+
 class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
 public:
+  WMT::Reference<WMT::ComputePipelineState> instance_kernel;
   WMT::Reference<WMT::RenderPipelineState> pso;
   // `pso` while a compile thread makes it (DeferredPipeline): a draw reads it after WaitPipeline
   std::shared_ptr<DeferredPipeline> deferred;
@@ -727,6 +743,8 @@ public:
   bool mesh_reads_root_arguments = true;
   // a stage reads or writes a UAV: only then can a UAV barrier order anything a draw of it does inside a render pass
   bool uses_uav = false;
+  PresentationDraw presentation_draw = PresentationOther;
+  bool buffer_vertices = false;
   bool buffers_only = false;
   // its pixel shader blends a target itself, reading the blend factor after the depth ranges (SM50_SHADER_BLEND)
   bool shader_blend = false;
@@ -776,6 +794,8 @@ public:
   D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
   uint32_t slot_mask = 0;
   uint32_t rtv_mask = 0, dsv_mask = 0;
+  // Bound colors that the pixel shader declares. A zero write mask alone need not rule out a read.
+  uint32_t declared_colors = 0;
   // a pipeline whose DSVFormat is unknown but that tests depth or stencil tests the view bound, whatever its format
   // (dsv_mask has both planes): its variants take the format (RenderTargets)
   bool dsv_any_format = false;
@@ -900,6 +920,10 @@ public:
       const D3D12_RESOURCE_DESC *pDesc, const D3D12_HEAP_PROPERTIES *pHeapProps, const D3D12_CLEAR_VALUE *clear
   ) const;
   TimestampSamples timestamp_samples;
+  // Limit concurrent work and retained variants separately. Rejected vertex
+  // programs must not exhaust the device budget during the first few scenes.
+  std::atomic<int> instance_slots{256};
+  std::atomic<uint32_t> instance_pending{0};
   struct {
     mullion::mutex mutex;
     std::unordered_set<std::shared_ptr<Reached>> values;
@@ -913,7 +937,9 @@ public:
                                                  SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
                                                  SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER |
                                                  SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP |
-                                                 SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER;
+                                                 SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER |
+                                                 SM50_SHADER_FLAG_NO_SAMPLER_LOD_BIAS |
+                                                 SM50_SHADER_FLAG_NO_UNBOUND_TEXTURE;
   std::atomic<unsigned> sampler_emulations{0};
   uint32_t
   UnusedSamplerEmulations() const {
@@ -957,15 +983,20 @@ public:
   auto
   Archived(Info info, WMT::Reference<WMT::Error> &error, Make make, const Sha1Digest &pipeline) {
     std::shared_lock lock(archive_lock);
-    auto archives = PipelineArchives();
+    size_t readable = 0;
+    auto archives = PipelineArchives(&readable);
     if (archives.empty())
       return make(info, error);
-    info.binary_archives_for_lookup.set(archives.data());
-    info.num_binary_archives_for_lookup = archives.size();
-    info.fail_on_binary_archive_miss = true;
-    if (auto found = make(info, error)) {
-      MarkArchivedHit(pipeline);
-      return found;
+    // A private writer may be the only shard on a cold launch. Skip the empty lookup but keep
+    // the descriptor for the writer after the normal compile below.
+    if (readable) {
+      info.binary_archives_for_lookup.set(archives.data());
+      info.num_binary_archives_for_lookup = readable;
+      info.fail_on_binary_archive_miss = true;
+      if (auto found = make(info, error)) {
+        MarkArchivedHit(pipeline);
+        return found;
+      }
     }
     // the miss compiles without the archives, so not under the lock: a write waiting for it would hold every lookup
     // behind it for a whole compile (a shared lock waits while a whole one is waited for)
@@ -983,7 +1014,7 @@ public:
   }
   // the device's archive in shards, the last one added to, opened on a compile thread when the device is made; none
   // without a shader cache (ShaderCacheDirectory)
-  virtual std::span<const obj_handle_t> PipelineArchives() = 0;
+  virtual std::span<const obj_handle_t> PipelineArchives(size_t *readable = nullptr) = 0;
   // a pipeline made with keep_for_binary_archive, for the archive's thread to add, and the key of the D3D12 pipeline
   // it is made for (PipelineKey), recorded once its file is written (InArchive)
   virtual void ArchivePipeline(WMT::Object pipeline, const Sha1Digest &key) = 0;
@@ -1121,6 +1152,20 @@ public:
   virtual SM50_SHADER_METAL_VERSION GetMetalVersion() = 0;
   // the shader compiler's flags for what this GPU lacks (GPUShaderFlags)
   virtual SM50_SHADER_FLAG GetShaderFlags() = 0;
+
+  // Stage-local transforms share the same archive and replay index. Keep their
+  // controls in those keys even when a particular shader fails the proof.
+  static uint32_t
+  ShaderVariantFlags() {
+    static const uint32_t variants =
+        (env::getEnvVar("MULLION_D3D12_SPARSE_MASK") == "1" ? SM50_SHADER_FLAG_GUARD_SPARSE_MASK : 0) |
+        (env::getEnvVar("MULLION_D3D12_MASK_WEIGHTS") == "1" ? SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS : 0) |
+        (env::getEnvVar("MULLION_D3D12_UNIFORM_CASES") == "1" ? SM50_SHADER_FLAG_UNIFORM_CASES : 0) |
+        (env::getEnvVar("MULLION_D3D12_SIMD_SPHERE_BOUNDS") == "1" ? SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS : 0) |
+        (env::getEnvVar("MULLION_D3D12_REUSE_TEXEL_ROWS") == "1" ? SM50_SHADER_FLAG_REUSE_TEXEL_ROWS : 0);
+    return variants;
+  }
+
   // the device's one depth stencil state of this description: pipelines share them
   virtual WMT::Reference<WMT::DepthStencilState> DepthStencilState(const WMTDepthStencilInfo &info) = 0;
 

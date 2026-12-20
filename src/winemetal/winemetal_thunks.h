@@ -350,6 +350,12 @@ struct unixcall_metal_view_is_occluded {
   uint8_t ret;
 };
 
+struct unixcall_metal_view_did_present {
+  obj_handle_t view;
+  uint32_t width, height;
+  uint8_t hidden;
+};
+
 struct unixcall_metal_view_wait_visible {
   obj_handle_t view;
   uint32_t timeout_ms;

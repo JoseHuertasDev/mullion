@@ -23,7 +23,7 @@
   G(NSAutoreleasePool_alloc_init, obj_handle_t, obj_ret, (), (), [[NSAutoreleasePool alloc] init])                     \
   X(MTLCommandQueue_commandBuffer)                                                                                     \
   D(MTLCommandBuffer_commit, obj_noret, (obj_handle_t cmdbuf), (cmdbuf),                                               \
-      [(id<MTLCommandBuffer>)params->handle commit])                                                                   \
+      bw_commit((id<MTLCommandBuffer>)params->handle))                                                                   \
   D(MTLCommandBuffer_waitUntilCompleted, obj_noret, (obj_handle_t cmdbuf), (cmdbuf),                                   \
       [(id<MTLCommandBuffer>)params->handle waitUntilCompleted])                                                       \
   G(MTLCommandBuffer_status, enum WMTCommandBufferStatus, obj_uint64_ret, (obj_handle_t cmdbuf), (cmdbuf),             \
@@ -292,7 +292,8 @@
   X(MTL4CommandQueue_feedback)                                                                                         \
   X(WMTMemoryKeeper)                                                                                                   \
   G(MTLDevice_maxBufferLength, uint64_t, obj_uint64_ret, (obj_handle_t device), (device),                              \
-      [(id<MTLDevice>)params->handle maxBufferLength])
+      [(id<MTLDevice>)params->handle maxBufferLength])                                                                \
+  X(MetalView_didPresent)
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,

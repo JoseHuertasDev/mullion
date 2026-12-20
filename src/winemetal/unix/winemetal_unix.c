@@ -71,6 +71,44 @@ init_encoder_errors(void) {
   encoder_errors = getenv("MULLION_D3D12_GPU_ERRORS") || getenv("DXMT_D3D12_GPU_ERRORS");
 }
 
+#include "bw_scale.h"
+
+// Sample command buffers only during sustained slow presentation. The completion blocks
+// never retain a view. The generation also keeps old completions out of the next sample.
+static os_unfair_lock bw_scale_lock = OS_UNFAIR_LOCK_INIT;
+static struct bw_scale_state bw_pressure;
+static _Atomic uint64_t bw_sample_generation;
+static _Atomic bool bw_temporal;
+static uint64_t bw_generation;
+
+static void
+bw_record_interval(uint64_t gen, double start, double end) {
+  os_unfair_lock_lock(&bw_scale_lock);
+  if (gen == atomic_load_explicit(&bw_sample_generation, memory_order_relaxed))
+    bw_scale_record(&bw_pressure, start, end);
+  os_unfair_lock_unlock(&bw_scale_lock);
+}
+
+static inline void
+bw_commit(id<MTLCommandBuffer> buffer) {
+  uint64_t gen = atomic_load_explicit(&bw_sample_generation, memory_order_relaxed);
+  if (__builtin_expect(gen != 0, 0)) {
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      if (done.status == MTLCommandBufferStatusCompleted)
+        bw_record_interval(gen, done.GPUStartTime, done.GPUEndTime);
+    }];
+  }
+  [buffer commit];
+}
+
+static _Atomic uint64_t bw_spatial;
+
+static inline void
+bw_record_spatial(id<MTLTexture> input) {
+  uint64_t sequence = (atomic_load_explicit(&bw_spatial, memory_order_relaxed) >> 32) + 1;
+  atomic_store_explicit(&bw_spatial, (sequence << 32) | (input.height << 16) | input.width, memory_order_relaxed);
+}
+
 #define BW_METRICS_RESERVOIR_CAP 4096
 #define BW_METRICS_FLUSH_INTERVAL_SEC 15.0
 
@@ -2251,6 +2289,7 @@ _MTLCommandBuffer_encodeTemporalScale(void *obj) {
   scaler.preExposure = props->pre_exposure;
   temporal_scaler_offsets(scaler, props);
   [scaler encodeToCommandBuffer:cmdbuf];
+  atomic_store_explicit(&bw_temporal, true, memory_order_relaxed);
   bw_metrics_mark_metalfx();
   return STATUS_SUCCESS;
 }
@@ -2264,6 +2303,7 @@ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
   scaler.outputTexture = (id<MTLTexture>)params->output;
   scaler.fence = (id<MTLFence>)params->fence;
   [scaler encodeToCommandBuffer:cmdbuf];
+  bw_record_spatial((id<MTLTexture>)params->color);
   bw_metrics_mark_metalfx();
   return STATUS_SUCCESS;
 }
@@ -2653,11 +2693,120 @@ struct macdrv_functions_t {
 }
 @end
 
+// Only Wine can change the logical resolution of a window with the correct input
+// transform. If this runtime lacks that capability, leave the entire chain alone.
+typedef int (*BWScaleWindow)(HWND, unsigned, unsigned);
+
+struct BWScaleView {
+  BWScaleWindow request;
+  unsigned (*status)(HWND);
+  struct bw_scale_watch watch;
+  double retry;
+  bool restore;
+  HWND window;
+  unsigned width, height;
+  double since, next;
+  unsigned presents;
+  uint64_t generation;
+};
+
+static void
+bw_cancel_measurement(struct BWScaleView *view) {
+  if (view->generation) {
+    uint64_t gen = view->generation;
+    atomic_compare_exchange_strong(&bw_sample_generation, &gen, 0);
+    view->generation = 0;
+  }
+  view->since = 0;
+  view->presents = 0;
+}
+
+
+/* Only Wine's one fullscreen owner can request a virtual mode. WM_SIZE can be
+ * ignored, or a temporal path may appear late. In either case give back the
+ * physical resolution. Retain the callback until Wine confirms the restore. */
+static void
+bw_check_pressure(struct BWScaleView *view, bool hidden, unsigned width, unsigned height) {
+  if (!view->request || !view->status)
+    return;
+  unsigned active = view->status(view->window);
+  bool temporal = atomic_load_explicit(&bw_temporal, memory_order_relaxed);
+  double now = bw_now_sec();
+  if (temporal || active || hidden) {
+    bw_cancel_measurement(view);
+    if (temporal)
+      view->restore = true;
+    if (!active || hidden || active == UINT32_MAX) {
+      view->watch = (struct bw_scale_watch){0};
+    } else {
+      uint64_t spatial = atomic_load_explicit(&bw_spatial, memory_order_relaxed);
+      if (bw_scale_missed(&view->watch, active, bw_scale_feedback(width, height, spatial), now))
+        view->restore = true;
+    }
+    if (view->restore) {
+      if (!active) {
+        view->request = NULL;
+      } else if (now >= view->retry) {
+        view->request(view->window, 0, 0);
+        view->retry = now + 1.0;
+      }
+    }
+    return;
+  }
+  if (view->restore) {
+    view->request = NULL;
+    return;
+  }
+  view->watch = (struct bw_scale_watch){0};
+  if (now < view->next)
+    return;
+  if (!view->since) {
+    view->since = now;
+    return;
+  }
+  view->presents++;
+  if (!view->generation) {
+    double elapsed = now - view->since;
+    if (elapsed < 0.75)
+      return;
+    bool slow = elapsed < 1.0 && view->presents >= 6 && view->presents < elapsed * 29;
+    view->since = now;
+    view->presents = 0;
+    if (!slow)
+      return;
+    os_unfair_lock_lock(&bw_scale_lock);
+    if (!atomic_load_explicit(&bw_sample_generation, memory_order_relaxed)) {
+      bw_pressure = (struct bw_scale_state){0};
+      view->generation = ++bw_generation;
+      atomic_store_explicit(&bw_sample_generation, view->generation, memory_order_release);
+    }
+    os_unfair_lock_unlock(&bw_scale_lock);
+    return;
+  }
+  os_unfair_lock_lock(&bw_scale_lock);
+  bool pressure = bw_scale_present(&bw_pressure, now);
+  os_unfair_lock_unlock(&bw_scale_lock);
+  double elapsed = now - view->since;
+  if (!pressure && elapsed < 6.0)
+    return;
+  double fps = view->presents / elapsed;
+  bw_cancel_measurement(view);
+  view->next = now + 4.0;
+  if (!pressure)
+    return;
+  unsigned w, h;
+  if (!bw_scale_size(view->width, view->height, fps, &w, &h))
+    return;
+  if (view->request(view->window, w, h))
+    view->next = now + 12.0;
+}
+
 @interface MullionMetalHost : NSObject {
 @public
   CAMetalLayer *layer;
   NSView *view;
   macdrv_metal_view macdrv_metal;
+  struct BWScaleView adaptive;
   NSWindow *observed_window;
   id occlusion_observer;
   struct WMTOcclusionState occlusion;
@@ -2674,6 +2823,7 @@ struct macdrv_functions_t {
 }
 
 - (void)dealloc {
+  bw_cancel_measurement(&adaptive);
   WMTOcclusionStateDestroy(&occlusion);
   [super dealloc];
 }
@@ -2783,6 +2933,14 @@ _CreateMetalViewFromHWND(void *obj) {
     if (view) {
       MullionMetalHost *host = [[MullionMetalHost alloc] init];
       host->macdrv_metal = view;
+      const char *automatic = getenv("BLACKWINE_ADAPTIVE_DISPLAY");
+      if (automatic && !strcmp(automatic, "1") && [MTLFXSpatialScalerDescriptor supportsDevice:(id<MTLDevice>)params->device]) {
+        host->adaptive.request = (BWScaleWindow)dlsym(RTLD_DEFAULT, "__wine_request_render_scale");
+        host->adaptive.status = (unsigned (*)(HWND))dlsym(RTLD_DEFAULT, "__wine_get_render_scale");
+        host->adaptive.window = (HWND)params->hwnd;
+        host->adaptive.width = params->placement.screen_width;
+        host->adaptive.height = params->placement.screen_height;
+      }
       params->ret_view = (obj_handle_t)host;
       params->ret_layer = (obj_handle_t)pfn_macdrv_view_get_metal_layer(view);
       NSView *nsview = (NSView *)view;
@@ -2839,6 +2997,17 @@ _MetalView_isOccluded(void *obj) {
   if (params->view && [(id)params->view isKindOfClass:[MullionMetalHost class]]) {
     MullionMetalHost *host = (MullionMetalHost *)params->view;
     params->ret = WMTOcclusionStateIsOccluded(&host->occlusion) ? 1 : 0;
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MetalView_didPresent(void *obj) {
+  struct unixcall_metal_view_did_present *params = obj;
+  if (params->view && [(id)params->view isKindOfClass:[MullionMetalHost class]]) {
+    MullionMetalHost *host = (MullionMetalHost *)params->view;
+    if (!WMTOcclusionStateIsReleased(&host->occlusion))
+      bw_check_pressure(&host->adaptive, params->hidden, params->width, params->height);
   }
   return STATUS_SUCCESS;
 }
@@ -6952,8 +7121,11 @@ _MTL4CommandBuffer_commit(void *obj) {
         return STATUS_SUCCESS;
       }
       bool has_drawable = state->drawable != nil;
+      uint64_t gen = atomic_load_explicit(&bw_sample_generation, memory_order_relaxed);
       [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
         @autoreleasepool {
+          if (gen && !feedback.error)
+            bw_record_interval(gen, feedback.GPUStartTime, feedback.GPUEndTime);
           @synchronized(state) {
             state->feedback.error = (obj_handle_t)[feedback.error retain];
             state->feedback.gpu_start = feedback.GPUStartTime * NSEC_PER_SEC;
@@ -7119,6 +7291,7 @@ _MTL4CommandBuffer_encodeSpatialScale(void *obj) {
     scaler.outputTexture = (id<MTLTexture>)params->output;
     scaler.fence = (id<MTLFence>)params->fence;
     [scaler encodeToCommandBuffer:state->buffer];
+    bw_record_spatial((id<MTLTexture>)params->color);
     bw_metrics_mark_metalfx();
   }
   return STATUS_SUCCESS;
@@ -7157,6 +7330,7 @@ _MTL4CommandBuffer_encodeTemporalScale(void *obj) {
     scaler.preExposure = props->pre_exposure;
     temporal_scaler_offsets(scaler, props);
     [scaler encodeToCommandBuffer:state->buffer];
+    atomic_store_explicit(&bw_temporal, true, memory_order_relaxed);
     bw_metrics_mark_metalfx();
   }
   return STATUS_SUCCESS;
@@ -7212,6 +7386,7 @@ _MTLCommandBuffer_encodeDenoisedScale(void *obj) {
       SET_DENOISED_SCALER(scaler, args);
       [scaler encodeToCommandBuffer:(id<MTLCommandBuffer>)params->cmdbuf];
     }
+    atomic_store_explicit(&bw_temporal, true, memory_order_relaxed);
     bw_metrics_mark_metalfx();
   }
   return STATUS_SUCCESS;

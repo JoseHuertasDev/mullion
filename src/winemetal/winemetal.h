@@ -2055,6 +2055,9 @@ WINEMETAL_API bool MetalView_setPlacement(obj_handle_t view, const struct WMTWin
 // true while the view's host macOS window is fully occluded (NSWindowOcclusionStateVisible unset)
 WINEMETAL_API bool MetalView_isOccluded(obj_handle_t view);
 
+// An accepted presentation, never an occlusion poll. The input size is zero when no scaler was queued.
+WINEMETAL_API void MetalView_didPresent(obj_handle_t view, bool hidden, uint32_t width, uint32_t height);
+
 // waits until the view's host window becomes visible again or timeout_ms elapses (returns true if visible)
 WINEMETAL_API bool MetalView_waitUntilVisible(obj_handle_t view, uint32_t timeout_ms);
 

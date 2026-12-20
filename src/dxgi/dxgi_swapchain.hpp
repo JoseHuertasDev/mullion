@@ -126,6 +126,7 @@ public:
         WARN("MetalFX spatial scaler is not supported on this device");
       }
     }
+    adaptive_display_ = hWnd && !metalfx_ && env::getEnvVar("BLACKWINE_ADAPTIVE_DISPLAY") == "1";
     preferred_max_frame_rate =
         d3d12_api ? config.getOption<int>("d3d12.preferredMaxFrameRate", 0)
                   : config.getOption<int>("d3d11.preferredMaxFrameRate", 0);
@@ -869,6 +870,16 @@ protected:
   uint32_t frame_latency;
   DXGI_COLOR_SPACE_TYPE colorspace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   // MetalFX spatial upscaling of the shown buffer, scale_factor times its size
+  // Wine publishes the logical size before sending WM_SIZE. Only scale a chain
+  // that actually recreated its buffers at that size. A native chain is untouched.
+  bool
+  AdaptiveOutput(UINT width, UINT height) const {
+    if (!adaptive_display_ || !width || !height || width > 0xffff || height > 0xffff)
+      return false;
+    return reinterpret_cast<ULONG_PTR>(GetPropW(hWnd, L"BlackWine.RenderSize")) == MAKELONG(width, height);
+  }
+
+  bool adaptive_display_ = false;
   bool metalfx_ = false;
   float scale_factor = 1.0;
   HUDState hud;

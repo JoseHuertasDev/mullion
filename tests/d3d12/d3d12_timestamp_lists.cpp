@@ -14,8 +14,15 @@ float4 ps() : SV_Target { return 1; }
 constexpr UINT size = 8, count = 5, stamps = 4 * count;
 int
 main(int argc, char **argv) {
-  const bool shared = argc > 2 && !strcmp(argv[2], "shared");
-  const bool barrier = argc > 2 && !strcmp(argv[2], "barrier");
+  const char *mode = argc > 2 ? argv[2] : "";
+  const bool tail = !strncmp(mode, "tail-", 5);
+  if (tail)
+    mode += 5;
+  const bool shared = !strcmp(mode, "shared");
+  const bool mixed = !strcmp(mode, "mixed");
+  const bool disjoint = !strcmp(mode, "disjoint");
+  const bool barrier = mixed || !strcmp(mode, "barrier");
+  const bool no_end = tail && !strcmp(mode, "noend");
   Compiler compiler;
   if (!front_end(argc, argv, compiler)) {
     printf("skipped: dxcompiler.dll not found\n");
@@ -44,6 +51,12 @@ main(int argc, char **argv) {
   ComPtr<ID3D12Resource> target;
   CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &texture, D3D12_RESOURCE_STATE_RENDER_TARGET,
                                         nullptr, IID_PPV_ARGS(&target)));
+  // Same dimensions and format, distinct allocation. Avoid implicit initialization in the marker list.
+  ComPtr<ID3D12Resource> other;
+  if (disjoint || mixed) {
+    CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &texture,
+                                         D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&other)));
+  }
   D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
   ComPtr<ID3D12DescriptorHeap> rtvs;
   CHECK(device->CreateDescriptorHeap(&rtv_desc, IID_PPV_ARGS(&rtvs)));
@@ -116,11 +129,18 @@ main(int argc, char **argv) {
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     list->IASetIndexBuffer(&view);
     list->ExecuteIndirect(sig.Get(), 1, args.Get(), i * sizeof(*draw), nullptr, 0);
-    list->EndQuery(times.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 4 * i + 1);
+    if (!no_end)
+      list->EndQuery(times.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 4 * i + 1);
     CHECK(list->Close());
     CHECK(begin(2 * i + 2));
     auto marker = lists[2 * i + 2].Get();
+    if (no_end)
+      marker->EndQuery(times.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 4 * i + 1);
     marker->EndQuery(times.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 4 * i + 2);
+    if (other) {
+      transition(marker, other.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+      transition(marker, other.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
     if (barrier) {
       transition(marker, target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
       transition(marker, target.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -153,6 +173,11 @@ main(int argc, char **argv) {
     }
     if (barrier)
       expect(t[4 * (count - 1) + 1] > t[1], "run %u merged across a resource transition", run);
+    if (disjoint)
+      expect(t[4 * (count - 1) + 1] == t[1], "run %u split on an unrelated transition", run);
+    if (tail)
+      for (UINT i = 0; i < stamps; i += 4)
+        expect(t[i + 1] == t[i + 2] && t[i + 1] == t[i + 3], "run %u extra marker encoder after draw %u", run, i / 4);
     clocks->Unmap(0, nullptr);
     unsigned char *bytes;
     CHECK(pixels->Map(0, nullptr, (void **)&bytes));

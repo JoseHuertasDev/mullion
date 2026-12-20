@@ -24,6 +24,12 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/xxhash.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include "instance_prepass.hpp"
+#include "transforms/sparse_mask.hpp"
+#include "transforms/uniform_cases.hpp"
+#include "transforms/texel_run.hpp"
+#include "transforms/sphere_bounds.hpp"
 #include <bit>
 #include <memory>
 #include <string>
@@ -1596,6 +1602,17 @@ llvm::Error convert_dxbc_vertex_shader(
   resource_map.base_vertex_id = function->getArg(base_vertex_idx);
   resource_map.instance_id_with_base = function->getArg(instance_idx);
   resource_map.base_instance_id = function->getArg(base_instance_idx);
+  // The direct draw proves both Metal inputs zero. Set them before lowering system values
+  // and the input assembler, keeping the public entry point and per-vertex indexing intact.
+  if (shader_flags & SM50_SHADER_FLAG_SINGLE_INSTANCE_ZERO) {
+    resource_map.instance_id_with_base = builder.getInt32(0);
+    resource_map.base_instance_id = builder.getInt32(0);
+  } else if (shader_flags & SM50_SHADER_FLAG_INSTANCE_FROM_BASE) {
+    // For these draws Metal's base is constant across the whole command. Keep the original
+    // D3D base zero so IA step rates and SV_InstanceID still use the logical instance.
+    resource_map.instance_id_with_base = resource_map.base_instance_id;
+    resource_map.base_instance_id = builder.getInt32(0);
+  }
   resource_map.vertex_id = builder.CreateSub(
     resource_map.vertex_id_with_base, resource_map.base_vertex_id
   );
@@ -2577,6 +2594,65 @@ AIRCONV_API int SM50Compile(
   if (shader_info.use_msad)
     linkMSAD(*c.module);
   linkSamplePos(*c.module);
+
+  SM50_SHADER_INSTANCE_PAIR_DATA *pair = nullptr;
+  if (mullion::dxbc::args_get_data<SM50_SHADER_INSTANCE_PAIR, SM50_SHADER_INSTANCE_PAIR_DATA>(pArgs, &pair)) {
+    // Derive both programs from the same optimized module, including its instruction order.
+    // A pair either compiles together or the original vertex shader continues to run.
+    if (!pair->producer || !mullion::runOptimizationPasses(*c.module, c.out))
+      return c.Fail();
+    auto kernel = llvm::CloneModule(*c.module);
+    auto prepare = [&](llvm::Module &module, bool producer) {
+      return mullion::instance::split(module, producer, SM50_BINDING_INDEX_INSTANCE_DATA, SM50_INSTANCE_DWORDS, c.out);
+    };
+    if (!prepare(*kernel, true) || !prepare(*c.module, false)) {
+      c.out << "not an independent instance computation";
+      return c.Fail();
+    }
+    c.module.swap(kernel);
+    c.Write(pair->producer);
+    c.module = std::move(kernel);
+    return c.Write(ppBitcode);
+  }
+
+  SM50_SHADER_COMMON_DATA *common = nullptr;
+  if (mullion::dxbc::args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common) &&
+      (common->flags & (SM50_SHADER_FLAG_GUARD_SPARSE_MASK | SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS |
+                        SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS | SM50_SHADER_FLAG_UNIFORM_CASES |
+                        SM50_SHADER_FLAG_REUSE_TEXEL_ROWS))) {
+    if (!mullion::runOptimizationPasses(*c.module, c.out))
+      return c.Fail();
+    if ((common->flags & SM50_SHADER_FLAG_REUSE_TEXEL_ROWS) &&
+        c.module->getFunction("air.read_texture_buffer_1d.v4f32")) {
+      auto candidate = llvm::CloneModule(*c.module);
+      if (unsigned count = mullion::texel::reuse(*candidate)) {
+        c.module = std::move(candidate);
+        llvm::errs() << "mullion: " << count << " repeated texel groups in " << FunctionName << "\n";
+      }
+    }
+    if ((common->flags & SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS) && common->simd_width == 32) {
+      // A failed proof or an unverified rewrite leaves the original module intact.
+      auto guarded = llvm::CloneModule(*c.module);
+      if (mullion::spheres::prune(*guarded)) {
+        c.module = std::move(guarded);
+        llvm::errs() << "mullion: SIMD sphere bounds in " << FunctionName << "\n";
+      }
+    }
+    if (auto *pixel = c.module->getFunction(FunctionName);
+        pixel && (common->flags & SM50_SHADER_FLAG_UNIFORM_CASES) && pixel->size() >= 10 && pixel->size() <= 34) {
+      auto candidate = llvm::CloneModule(*c.module);
+      if (unsigned count = mullion::uniform_cases::convert(*candidate->getFunction(FunctionName)))
+        if (!llvm::verifyModule(*candidate)) {
+          c.module = std::move(candidate);
+          llvm::errs() << "mullion: " << count << " uniform cases in " << FunctionName << "\n";
+        }
+    }
+    if (auto *pixel = c.module->getFunction(FunctionName); pixel && (common->flags & (SM50_SHADER_FLAG_GUARD_SPARSE_MASK | SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS)))
+      if (unsigned taps = mullion::sparse::guard(*pixel, common->flags & SM50_SHADER_FLAG_GUARD_SPARSE_MASK,
+                                                   common->flags & SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS))
+        llvm::errs() << "mullion: sparse mask guards " << taps << " explicit samples in " << FunctionName << "\n";
+    return c.Write(ppBitcode);
+  }
 
   return c.Optimize(ppBitcode);
 }

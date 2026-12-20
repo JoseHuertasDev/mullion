@@ -60,6 +60,8 @@ test('host_tessellation_templates',
 airconv_host_lib = shared_library('airconv_host', link_whole : [airconv_lib_darwin, dxbc_parser_native_lib],
                                   link_args : [llvm_ld_flags_darwin, llvm_deps], native : true)
 airconv_host_dep = declare_dependency(link_with : airconv_host_lib,
+                                      # Static LLVM builds hide their symbols in the converter dylib.
+                                      link_args : [llvm_ld_flags_darwin, llvm_deps],
                                       include_directories : [mullion_include_path, mullion_native_include_path,
                                                              include_directories('../../src/airconv')])
 test('host_ray_dispatchers',
@@ -94,6 +96,18 @@ test('host_geometry_packing',
      suite : 'host', timeout : 120)
 test('host_dxil_header',
      executable('host_dxil_header', 'dxil_header.cpp', dependencies : airconv_host_dep,
+                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host', timeout : 120)
+test('host_sparse_mask',
+     executable('host_sparse_mask', 'sparse_mask.cpp',
+                include_directories : llvm_include_path_darwin,
+                dependencies : airconv_host_dep,
+                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host', timeout : 120)
+test('host_uniform_cases',
+     executable('host_uniform_cases', 'uniform_cases.cpp',
+                include_directories : llvm_include_path_darwin,
+                dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
 test('host_position_invariance',

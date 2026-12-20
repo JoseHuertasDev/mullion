@@ -490,10 +490,13 @@ pvalue pull_vec4_from_addr(
     loads.push_back(load);
   }
   IRBuilder<> before(offset);
-  auto inside = before.CreateICmpULE(
-    before.CreateAdd(before.CreateZExt(byte_offset, ctx.types._long), before.getInt64(size)),
-    before.CreateZExt(length, ctx.types._long)
-  );
+  // Both the offset and the binding length are uints. Check the length first so
+  // a short binding cannot turn the wrapping subtraction into a valid address.
+  assert(size && size <= UINT32_MAX);
+  auto bytes = before.getInt32(uint32_t(size));
+  auto inside = size == 1 ? before.CreateICmpULT(byte_offset, length)
+                          : before.CreateAnd(before.CreateICmpUGE(length, bytes),
+                                             before.CreateICmpULE(byte_offset, before.CreateSub(length, bytes)));
   offset->setCondition(inside);
   for (auto load : loads) {
     auto loaded = SelectInst::Create(inside, load, Constant::getNullValue(load->getType()));

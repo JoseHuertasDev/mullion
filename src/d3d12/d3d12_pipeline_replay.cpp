@@ -16,11 +16,12 @@
 // made of (its description, shaders and root signature), and the first device of a later run fills archive gaps on
 // background threads as it starts, which leaves their converted functions in the cache and their Metal pipelines in
 // the pipeline archive: a pipeline the program creates during play is then made from those, not compiled. The
-// records live in the cache's table, so they go with its AIRCONV_VERSION. Fossilize's replay, for Metal
+// records can live separately from the converter version. Fossilize-style replay for Metal.
 namespace mullion::replay {
 
 struct Recorder {
-  WMT::CacheWriter writer;
+  WMT::Reference<WMT::CacheWriter> writer;
+  bool separate = false;
   mullion::mutex mutex;
   std::unordered_set<Sha1Digest> keys;
   uint32_t part = 0;
@@ -64,10 +65,8 @@ Sha1Digest
 IndexKey(MTLD3D12Device *device, uint32_t unused_samplers) {
   Sha1HashState h;
   h.update(kIndexMagic, sizeof(kIndexMagic));
-  h.update(uint32_t(device->GetShaderFlags()));
-  h.update(device->UsesMetal4());
   h.update(unused_samplers);
-  return h.final();
+  return device->MakeArchiveKey(h.final());
 }
 
 std::vector<IndexEntry>
@@ -229,7 +228,7 @@ Serialize(const PipelineStateStream &stream, MTLD3D12RootSignature *signature) {
 
 // a recorded pipeline, made again: false when the record is not whole or not of this build's format
 bool
-Make(MTLD3D12Device *device, const std::string &bytes) {
+Make(MTLD3D12Device *device, const std::string &bytes, const Sha1Digest *expected) {
   Reader r{bytes.data(), bytes.data() + bytes.size()};
   std::deque<std::string> keep;
   if (r.get<uint32_t>() != kFormat || !r.ok)
@@ -245,6 +244,12 @@ Make(MTLD3D12Device *device, const std::string &bytes) {
                                          (void **)&signature)))
     return false;
   PipelineStateStream stream{};
+  auto valid = [&] {
+    if (!r.ok || r.at != r.end)
+      return false;
+    Sha1Digest key;
+    return !expected || (SUCCEEDED(stream.Key(key)) && !(key != *expected));
+  };
   auto code = [&](D3D12_SHADER_BYTECODE &into) {
     size_t size = 0;
     into.pShaderBytecode = r.blob(keep, &size);
@@ -281,7 +286,7 @@ Make(MTLD3D12Device *device, const std::string &bytes) {
     if (r.get<uint8_t>())
       stream.depth_stencil2 = r.get<D3D12_DEPTH_STENCIL_DESC2>();
     g.pRootSignature = signature.ptr();
-    if (!r.ok || r.at != r.end)
+    if (!valid())
       return false;
     Com<ID3D12PipelineState> made;
     if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
@@ -289,7 +294,7 @@ Make(MTLD3D12Device *device, const std::string &bytes) {
     // its Metal pipeline is compiled here, and goes to the archive
     return static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr())->WaitForPrebuiltPipelines();
   }
-  if (!r.ok || r.at != r.end)
+  if (!valid())
     return false;
   Com<ID3D12PipelineState> made;
   if (FAILED(stream.Create(device, __uuidof(ID3D12PipelineState), (void **)&made)) || !made)
@@ -309,7 +314,10 @@ Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSign
   if (replaying || !device->recorder)
     return;
   auto &recorder = *device->recorder;
-  auto writer = recorder.writer;
+  // Format 1 does not serialize view locations. Let a future version record those precisely.
+  if (recorder.separate && stream.views.ViewInstanceCount)
+    return;
+  WMT::CacheWriter writer = recorder.writer;
   {
     std::lock_guard lock(recorder.mutex);
     if (!recorder.keys.insert(key).second)
@@ -333,8 +341,8 @@ Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSign
 void
 Prebuild(MTLD3D12Device *device) {
   auto &cache = ShaderCache::getInstance(WMTMetalVersion(device->GetMetalVersion()));
-  auto reader = cache.getReader();
-  if (!reader)
+  auto air_reader = cache.getReader();
+  if (!air_reader)
     return;
   // device creation holds the singleton lock. devices sharing the same store append to one list
   // for its lifetime, loaded before the first device is published
@@ -345,6 +353,34 @@ Prebuild(MTLD3D12Device *device) {
     if (recorder.writer)
       device->recorder = &recorder;
     return;
+  }
+  // Raw D3D12 descriptions are independent of AIR and Metal compiler versions. Keep them in a
+  // separate file scoped to this executable and native descriptor layout. Bump kFormat for changes
+  // to serialization or the D3D12 key. Converted functions, shard markers and replay indices stay
+  // in the converter's own versioned cache. Never import an unscoped application's records here.
+  WMT::Reference<WMT::CacheReader> reader = air_reader;
+  WMT::Reference<WMT::CacheWriter> record_writer = cache.getWriter();
+  const bool separate = env::getEnvVar("MULLION_D3D12_RECIPE_CACHE") == "1";
+  if (separate) {
+    auto exe = env::getExePath();
+    auto directory = ShaderCacheDirectory();
+    if (exe.empty() || directory.empty())
+      return;
+    Sha1HashState id;
+    id.update(exe.data(), exe.size());
+    const uint32_t layout[] = {
+        sizeof(void *), sizeof(D3D12_COMPUTE_PIPELINE_STATE_DESC), sizeof(D3D12_GRAPHICS_PIPELINE_STATE_DESC),
+        sizeof(D3D12_INPUT_ELEMENT_DESC), sizeof(D3D12_SO_DECLARATION_ENTRY), sizeof(D3D12_DEPTH_STENCIL_DESC2)
+    };
+    id.update(layout, sizeof(layout));
+    auto path = directory + "recipes_" + id.final().string() + ".db";
+    record_writer = WMT::CacheWriter::alloc_init(path.c_str(), kFormat);
+    reader = WMT::CacheReader::alloc_init(path.c_str(), kFormat);
+    if (!reader || !record_writer) {
+      WARN("pipeline replay: could not open the executable's D3D12 recipe cache");
+      return;
+    }
+    recorder.separate = true;
   }
   auto keys = std::make_shared<std::vector<Sha1Digest>>();
   Sha1Digest part[kPart];
@@ -363,7 +399,7 @@ Prebuild(MTLD3D12Device *device) {
     recorder.part--;
     recorder.current.assign(part, part + count);
   }
-  recorder.writer = cache.getWriter();
+  recorder.writer = std::move(record_writer);
   if (recorder.writer)
     device->recorder = &recorder;
   if (keys->empty())
@@ -383,7 +419,7 @@ Prebuild(MTLD3D12Device *device) {
   }
   WARN("pipeline replay: checking ", keys->size(), " recorded pipelines on ", threads, " threads");
   Com<MTLD3D12Device> held = device;
-  auto writer = recorder.writer;
+  auto writer = cache.getWriter();
   auto metal_version = WMTMetalVersion(device->GetMetalVersion());
   mullion::thread([=]() mutable {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -401,7 +437,15 @@ Prebuild(MTLD3D12Device *device) {
 
     uint32_t unused = held->UnusedSamplerEmulations();
     Sha1Digest index_key = IndexKey(held.ptr(), unused);
-    auto index = std::make_shared<std::vector<IndexEntry>>(LoadIndex(reader, index_key, keys->size()));
+    if (separate) {
+      // IndexEntry is positional. A rebuilt list, or a different executable sharing the AIR directory,
+      // must never inherit a shard hint by position from an unrelated recipe.
+      Sha1HashState scoped;
+      scoped.update(index_key);
+      scoped.update(keys->data(), keys->size() * sizeof(Sha1Digest));
+      index_key = scoped.final();
+    }
+    auto index = std::make_shared<std::vector<IndexEntry>>(LoadIndex(air_reader, index_key, keys->size()));
     auto pending = std::make_shared<std::vector<size_t>>();
     auto index_dirty = std::make_shared<std::atomic<bool>>(false);
 
@@ -496,7 +540,7 @@ Prebuild(MTLD3D12Device *device) {
             size_t body = bytes.size() - sizeof(Sha1Digest);
             if (!memcmp(Sha1HashState::compute(bytes.data(), body).data, bytes.data() + body, sizeof(Sha1Digest))) {
               bytes.resize(body);
-              ok = Make(held.ptr(), bytes);
+              ok = Make(held.ptr(), bytes, separate ? &key : nullptr);
             }
           }
         }

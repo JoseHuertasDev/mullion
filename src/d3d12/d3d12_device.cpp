@@ -476,6 +476,10 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // and draw, which would wait for them otherwise: an archive's shards take tens of milliseconds to seconds to open. a
   // device released at once waits for it (~MTLD3D12DeviceImpl)
   std::shared_ptr<DeferredPipeline> archive_opener_;
+  // The writer alone delays its own work. Never make a draw or the replay worker wait for idleness.
+  bool idle_archive_ = false;
+  std::chrono::steady_clock::time_point archive_ready_{};
+  static constexpr size_t kIdlePending = 2 * kPipelinesPerArchive;
   bool archive_closing_ = false;
   mullion::thread archive_writer_;
   mullion::mutex depth_stencil_lock_;
@@ -489,7 +493,10 @@ public:
   MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter)
       : adapter_(adapter), command_library(adapter_->GetMTLDevice()),
         metal_version_(SM50_SHADER_METAL_VERSION(ShaderMetalVersion(adapter_->GetMTLDevice()))),
-        shader_flags_(GPUShaderFlags(adapter_->GetMTLDevice())) {
+        shader_flags_(SM50_SHADER_FLAG(
+            GPUShaderFlags(adapter_->GetMTLDevice()) |
+            (env::getEnvVar("MULLION_D3D12_PREDECODE_BUFFER_SRVS") == "1" ? SM50_SHADER_FLAG_PREDECODE_BUFFER_SRVS : 0)
+        )) {
     mesh_bytes_per_draw = MeshBytesPerDraw(adapter_->GetMTLDevice());
     if (GetMTLDevice().supportsPlacementSparse())
       for (auto page : {WMTSparsePageSize16, WMTSparsePageSize64, WMTSparsePageSize256})
@@ -795,7 +802,7 @@ public:
   }
 
   std::span<const obj_handle_t>
-  PipelineArchives() override {
+  PipelineArchives(size_t *readable = nullptr) override {
     std::call_once(archive_opened_, [this] {
       WMT::Reference<WMT::Error> error;
       WMT::Reference<WMT::BinaryArchive> added;
@@ -818,8 +825,13 @@ public:
       archives_.push_back(std::move(added));
       for (auto &archive : archives_)
         archive_handles_.push_back(archive.handle);
+      idle_archive_ = env::getEnvVar("MULLION_M3_ARCHIVE_IDLE") == "1" && !UsesMetal4();
       archive_writer_ = mullion::thread([this] { WriteArchive(); });
     });
+    // The regular lookup must not contend with Metal adding a pipeline to its mutable archive.
+    // Replay still sees the full list and can identify the current writer at the end.
+    if (readable)
+      *readable = idle_archive_ ? std::min(persisted_shards_, archive_handles_.size()) : archive_handles_.size();
     return archive_handles_;
   }
 
@@ -828,6 +840,13 @@ public:
     {
       std::lock_guard lock(archive_mutex_);
       archive_adds_.emplace_back(pipeline, key);
+      if (idle_archive_) {
+        // Bound the deferred batch to two shards. The original replay backpressure remains in force.
+        if (archive_adds_.size() < kIdlePending && !replay::Active() && first_present.load().time_since_epoch().count())
+          archive_ready_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        else
+          archive_ready_ = {};
+      }
     }
     archive_changed_.notify_one();
   }
@@ -861,6 +880,7 @@ public:
     Sha1HashState h;
     h.update(key);
     h.update(uint32_t(shader_flags_));
+    h.update(ShaderVariantFlags());
     h.update(UsesMetal4());
     return h.final();
   }
@@ -895,6 +915,17 @@ public:
     std::vector<Sha1Digest> keys;
     for (;;) {
       archive_changed_.wait(lock, [&] { return archive_closing_ || !archive_adds_.empty(); });
+      if (idle_archive_ && !archive_closing_ && archive_adds_.size() < kIdlePending) {
+        auto now = std::chrono::steady_clock::now();
+        if (now < archive_ready_) {
+          static std::atomic_flag reported{};
+          if (!reported.test_and_set(std::memory_order_relaxed))
+            WARN("M3: deferring archive additions during a pipeline burst");
+          // A new entry, shutdown or the timeout re-evaluates the deadline with the lock held.
+          archive_changed_.wait_for(lock, std::chrono::ceil<std::chrono::milliseconds>(archive_ready_ - now));
+          continue;
+        }
+      }
       while (!archive_adds_.empty() && keys.size() < kPipelinesPerArchive) {
         auto [pipeline, key] = std::move(archive_adds_.front());
         archive_adds_.pop_front();

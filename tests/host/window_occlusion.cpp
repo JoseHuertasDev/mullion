@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "unix/mullion_occlusion.h"
+#include "unix/bw_scale.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -20,6 +21,22 @@ int64_t ms_since(Clock::time_point a) {
 } // namespace
 
 int main() {
+  {
+    constexpr uint32_t size = (600u << 16) | 960u;
+    constexpr uint64_t encoded = (7ull << 32) | size;
+    check("matching_present", bw_scale_feedback(960, 600, encoded) == encoded);
+    check("different_width", !bw_scale_feedback(959, 600, encoded));
+    check("different_height", !bw_scale_feedback(960, 601, encoded));
+    check("out_of_range", !bw_scale_feedback(65536 + 960, 600, encoded));
+    bw_scale_watch watch{};
+    bool missed = false;
+    for (unsigned i = 0; i < 40; ++i) {
+      auto other = encoded + (uint64_t(i) << 32);
+      missed = bw_scale_missed(&watch, size, bw_scale_feedback(0, 0, other), 0.05 * i);
+    }
+    check("unscaled_present_times_out_despite_other_encodes", missed);
+    check("matching_encode_resets_watch", !bw_scale_missed(&watch, size, bw_scale_feedback(960, 600, encoded), 2.1));
+  }
   // 1. Initial state + occluded timeout (0ms immediate, 50ms waits >= ~35ms).
   {
     WMTOcclusionState s;

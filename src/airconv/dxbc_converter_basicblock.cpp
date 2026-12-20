@@ -370,26 +370,28 @@ pull_vertex_input(
         )air::AddressSpace::constant)
       );
     }
-    unsigned int shift = 32u - element_info.slot;
-    unsigned int vertex_buffer_entry_index =
-      element_info.slot ? __builtin_popcount((slot_mask << shift) >> shift) : 0;
-    auto vertex_buffer_table = ctx.resource.vertex_buffer_table;
-    auto vertex_buffer_entry = builder.CreateLoad(
-      types._mullion_vertex_buffer_entry,
-      builder.CreateConstGEP1_32(
-        types._mullion_vertex_buffer_entry, vertex_buffer_table,
-        vertex_buffer_entry_index
-      )
-    );
-    auto base_addr = builder.CreateExtractValue(vertex_buffer_entry, {0});
-    auto stride = builder.CreateExtractValue(vertex_buffer_entry, {1});
+    // The prologue pulls elements in order. Extract the immutable slot fields
+    // before the first null check so they dominate every later use of this slot.
+    if (element_info.slot >= ctx.resource.vertex_buffer_entries.size())
+      return;
+    auto &[base_addr, stride, length] = ctx.resource.vertex_buffer_entries[element_info.slot];
+    if (!base_addr) {
+      auto packed = std::popcount(slot_mask & ((1u << element_info.slot) - 1));
+      auto entry = builder.CreateLoad(
+        types._mullion_vertex_buffer_entry,
+        builder.CreateConstGEP1_32(types._mullion_vertex_buffer_entry, ctx.resource.vertex_buffer_table, packed)
+      );
+      base_addr = builder.CreateExtractValue(entry, {0});
+      stride = builder.CreateExtractValue(entry, {1});
+      length = builder.CreateExtractValue(entry, {2});
+    }
     auto byte_offset = builder.CreateAdd(
       builder.CreateMul(stride, index),
       builder.getInt32(element_info.aligned_byte_offset)
     );
     auto vec4 = air::pull_vec4_from_addr(
       {ctx.llvm, ctx.module, ctx.builder, ctx.types, ctx.air}, (air::MTLAttributeFormat)element_info.format, base_addr, byte_offset,
-      builder.CreateExtractValue(vertex_buffer_entry, {2})
+      length
     );
     if (vec4->getType() == types._float4) {
       store_at_vec4_array_masked(

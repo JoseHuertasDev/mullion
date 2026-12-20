@@ -784,6 +784,12 @@ MetalView_isOccluded(obj_handle_t view) {
   return params.ret;
 }
 
+WINEMETAL_API void
+MetalView_didPresent(obj_handle_t view, bool hidden, uint32_t width, uint32_t height) {
+  struct unixcall_metal_view_did_present params = {.view = view, .width = width, .height = height, .hidden = hidden};
+  UNIX_CALL(WMTUnix_MetalView_didPresent, &params);
+}
+
 WINEMETAL_API bool
 MetalView_waitUntilVisible(obj_handle_t view, uint32_t timeout_ms) {
   struct unixcall_metal_view_wait_visible params;

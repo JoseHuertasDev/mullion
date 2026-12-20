@@ -6,7 +6,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 184
+#define AIRCONV_VERSION 191
 
 #ifdef __cplusplus
 #include <string>
@@ -62,6 +62,8 @@ enum SM50_BINDING_INDEX: uint32_t {
   /* a view instanced pipeline's every stage (SM50_SHADER_FLAG_VIEW_INSTANCING): the draw's view, SM50_VIEW_INSTANCE */
   SM50_BINDING_INDEX_VIEW_INSTANCE = SM50_BINDING_INDEX_TESSELLATION_TEMPLATES + 1,
 
+  /* the per-instance results of SM50_SHADER_INSTANCE_PAIR; bound only for a direct indexed draw */
+  SM50_BINDING_INDEX_INSTANCE_DATA = SM50_BINDING_INDEX_VIEW_INSTANCE + 1,
   SM50_BINDING_INDEX_ROOT_ARGUMENTS = 0,
   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
 };
@@ -331,6 +333,7 @@ enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE {
   SM50_SHADER_RAY_SHADER = 12,
   SM50_SHADER_LIBRARIES = 13,
   SM50_SHADER_ROOT_CONSTANTS = 14,
+  SM50_SHADER_INSTANCE_PAIR = 15,
   SM50_SHADER_ARGUMENT_TYPE_MAX = 0xffffffff,
 };
 
@@ -629,6 +632,26 @@ enum SM50_SHADER_FLAG {
   /* no RGB32 emulated typed texel buffer SRV has been created on the device: texel buffer reads omit the 3-texel
      RGB32 branch diamond and element-stride multiplication */
   SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER = 1 << 17,
+  /* Only a plain VS compiled for a draw with one instance starting at zero. */
+  SM50_SHADER_FLAG_SINGLE_INSTANCE_ZERO = 1 << 18,
+  /* One Metal instance per direct command. Its base is the logical D3D instance, D3D base is zero. */
+  SM50_SHADER_FLAG_INSTANCE_FROM_BASE = 1 << 24,
+  /* No sampler in use has a nonzero encoded LOD bias. Shader-provided bias is independent. */
+  SM50_SHADER_FLAG_NO_SAMPLER_LOD_BIAS = 1 << 19,
+  /* No descriptor in use points to a texture standing in for an unbound SRV or UAV. */
+  SM50_SHADER_FLAG_NO_UNBOUND_TEXTURE = 1 << 20,
+  /* D3D12 buffer SRVs also carry their raw byte length and pointer in qwords 2 and 3. */
+  SM50_SHADER_FLAG_PREDECODE_BUFFER_SRVS = 1 << 21,
+  /* Guard explicit-level samples masked by unsigned integer textures in pixel shaders. */
+  SM50_SHADER_FLAG_GUARD_SPARSE_MASK = 1 << 22,
+  /* Cull distant members of bounded, read-only sphere loops in a compute shader. */
+  SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS = 1 << 23,
+  /* Guard inactive weighted color filters whose factors pass through D3D saturate. */
+  SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS = 1 << 25,
+  /* Select an arithmetic case directly when a constant buffer supplies its tag. */
+  SM50_SHADER_FLAG_UNIFORM_CASES = 1 << 26,
+  /* Reuse identical, bounds-checked typed buffer rows inside a read-only vertex shader. */
+  SM50_SHADER_FLAG_REUSE_TEXEL_ROWS = 1 << 27,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */
@@ -993,6 +1016,15 @@ struct SM50_SHADER_ROOT_CONSTANTS_DATA {
   uint32_t parameter;
   uint32_t count;
   const uint32_t *values;
+};
+
+/* Each lane of the producer reads four qwords: vertex table, root arguments,
+ * output address and instance number. The consumer indexes that draw's output. */
+#define SM50_INSTANCE_DWORDS 48
+struct SM50_SHADER_INSTANCE_PAIR_DATA {
+  void *next;
+  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+  sm50_bitcode_t *producer;
 };
 
 struct SM50_SHADER_ROOT_SIGNATURE_DATA {

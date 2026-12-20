@@ -222,7 +222,7 @@ public:
     }
     Rc<SpatialScaler> scaler;
     WMT::Reference<WMT::Texture> upscaled;
-    if (metalfx_) {
+    if (metalfx_ || AdaptiveOutput(UINT(backbuffer_desc.Width), backbuffer_desc.Height)) {
       // the display's (or the window's) resolution; the factor where the layer has no size yet
       uint32_t width = uint32_t(backbuffer_desc.Width * scale_factor), height = uint32_t(backbuffer_desc.Height * scale_factor);
       presenter->upscaleOutputSize(uint32_t(backbuffer_desc.Width), backbuffer_desc.Height, width, height);
@@ -290,8 +290,16 @@ public:
   // display, and kept). the scaler follows the layer, so the frame is upscaled to what it is shown at
   void
   FollowLayerSize() {
-    if (!metalfx_ || backbuffers_.empty())
+    if (backbuffers_.empty())
       return;
+    if (!metalfx_ && !AdaptiveOutput(desc_.Width, desc_.Height)) {
+      if (metalfx_scaler_ || upscaled_) {
+        metalfx_scaler_ = nullptr;
+        upscaled_ = {};
+        ApplyLayerProps();
+      }
+      return;
+    }
     uint32_t width = 0, height = 0;
     if (!presenter->upscaleOutputSize(uint32_t(backbuffer_desc_.Width), backbuffer_desc_.Height, width, height))
       return;
@@ -430,6 +438,12 @@ public:
 
     presentation_count_ += 1;
     current_buffer_ = (current_buffer_ + 1) % backbuffers_.size();
+    // Queries, failed Presents and waitWindowVisible must not advance the adaptive display clock.
+    if (adaptive_display_ && native_view_) {
+      bool hidden = window_occluded || hr != S_OK;
+      bool scaled = !hidden && metalfx_scaler_ && upscaled_;
+      MetalView_didPresent(native_view_.handle, hidden, scaled ? desc_.Width : 0, scaled ? desc_.Height : 0);
+    }
     if (window_occluded)
       waitWindowVisible(hWnd, native_view_, OccludedWaitMs());
     if (began) {

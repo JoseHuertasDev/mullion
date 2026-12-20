@@ -496,6 +496,8 @@ public:
 
   llvm::Value *
   DecodeSamplerBias(llvm::Value *Metadata) {
+    if (air.Has(SM50_SHADER_FLAG_NO_SAMPLER_LOD_BIAS))
+      return llvm::ConstantFP::get(air.getFloatTy(), 0.0f);
     auto Bias = ir.CreateFMul(
         ir.CreateSIToFP(ir.CreateTrunc(Metadata, ir.getInt16Ty()), air.getFloatTy()),
         llvm::ConstantFP::get(air.getFloatTy(), std::ldexp(1.0, -SM50_SAMPLER_METADATA_LOD_FRACTION_BITS))
@@ -717,7 +719,8 @@ public:
           ir.CreateIsNull(Texture.Planes)
       );
     }
-    Texture.Unbound = ir.CreateICmpNE(ir.CreateAnd(Descriptor.Metadata, SM50_TEXTURE_METADATA_UNBOUND), ir.getInt64(0));
+    if (!air.Has(SM50_SHADER_FLAG_NO_UNBOUND_TEXTURE))
+      Texture.Unbound = ir.CreateICmpNE(ir.CreateAnd(Descriptor.Metadata, SM50_TEXTURE_METADATA_UNBOUND), ir.getInt64(0));
     return {
         Texture,
         Descriptor.ResourceKindLogical,

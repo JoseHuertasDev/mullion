@@ -25,6 +25,7 @@
 #include "log/log.hpp"
 #include "log/trace.hpp"
 #include <bit>
+#include <cstddef>
 #include <set>
 
 namespace mullion {
@@ -92,7 +93,17 @@ struct UAVBufferGPUStorage {
   uint64_t padding;
 };
 
-using SRVBufferGPUStorage = UAVBufferGPUStorage;
+// The compatible raw view of a buffer SRV occupies the same two qwords as a typed SRV's padding.
+// Preserve the original pointer and size for direct heap indexing, command queue tracking and fallback.
+struct SRVBufferGPUStorage {
+  uint64_t pointer;
+  uint64_t metadata;
+  uint64_t raw_length;
+  uint64_t raw_pointer;
+};
+
+static_assert(sizeof(SRVBufferGPUStorage) == sizeof(SRVTexelBufferGPUStorage));
+static_assert(offsetof(SRVBufferGPUStorage, raw_length) == offsetof(SRVTexelBufferGPUStorage, padding));
 
 struct ShaderVisibleDescriptorGPUStorage {
   union {
@@ -160,6 +171,17 @@ class MTLD3D12DescriptorHeapImpl final : public MTLD3D12Pageable<MTLD3D12Descrip
   ShaderVisibleDescriptorGPUStorage *mapped_argument_buffer_ = nullptr;
   uint64_t argument_buffer_gpu_address_ = 0;
   std::atomic<uint32_t> view_emulations_{0};
+  const bool predecode_buffer_srvs_;
+
+  void
+  SetBufferSRV(ShaderVisibleDescriptorGPUStorage &storage, uint64_t address, uint32_t length) {
+    storage.SRVBuffer.pointer = address;
+    storage.SRVBuffer.metadata = length;
+    if (predecode_buffer_srvs_) {
+      storage.SRVBuffer.raw_length = length;
+      storage.SRVBuffer.raw_pointer = address;
+    }
+  }
 
   void
   MarkViewEmulation(uint32_t flags) {
@@ -171,7 +193,9 @@ class MTLD3D12DescriptorHeapImpl final : public MTLD3D12Pageable<MTLD3D12Descrip
   }
 
 public:
-  MTLD3D12DescriptorHeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12DescriptorHeap>(pDevice) {}
+  MTLD3D12DescriptorHeapImpl(MTLD3D12Device *pDevice) :
+      MTLD3D12Pageable<MTLD3D12DescriptorHeap>(pDevice),
+      predecode_buffer_srvs_(pDevice->GetShaderFlags() & SM50_SHADER_FLAG_PREDECODE_BUFFER_SRVS) {}
 
   HRESULT
   Initialize(const D3D12_DESCRIPTOR_HEAP_DESC *pDesc) {
@@ -415,13 +439,19 @@ public:
           flags |= SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER;
         if (flags)
           MarkViewEmulation(flags);
-        gpu_storage.UAVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
-        gpu_storage.UAVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | low;
-        gpu_storage.UAVTexelBuffer.padding[1] = Buffer->current()->gpuAddress() + Slice.byteOffset;
+        gpu_storage.SRVTexelBuffer.resource_id = buffer_view.gpu_resource_id;
+        gpu_storage.SRVTexelBuffer.metadata = ((uint64_t)Slice.elementCount << 32) | low;
+        // Match GetBufferDescriptor's 4 bytes per element for a typed view read as raw, including
+        // the high metadata bits. Actual typed reads still use the texture and its original metadata.
+        if (predecode_buffer_srvs_)
+          gpu_storage.SRVTexelBuffer.padding[0] = uint64_t(Slice.elementCount) * 4;
+        gpu_storage.SRVTexelBuffer.padding[1] = Buffer->current()->gpuAddress() + Slice.byteOffset;
       } else {
-        gpu_storage.UAVTexelBuffer.resource_id = 0;
-        gpu_storage.UAVTexelBuffer.metadata = 0;
-        gpu_storage.UAVTexelBuffer.padding[1] = 0;
+        gpu_storage.SRVTexelBuffer.resource_id = 0;
+        gpu_storage.SRVTexelBuffer.metadata = 0;
+        if (predecode_buffer_srvs_)
+          gpu_storage.SRVTexelBuffer.padding[0] = 0;
+        gpu_storage.SRVTexelBuffer.padding[1] = predecode_buffer_srvs_ ? device_->GetNullBuffer() : 0;
       }
     }
     return S_OK;
@@ -432,11 +462,8 @@ public:
     if (Index >= descriptors_.size())
       return FAIL(E_INVALIDARG);
     descriptors_[Index].type = ShaderVisibleDescriptorType::Null;
-    if (mapped_argument_buffer_) {
-      auto &gpu_storage = mapped_argument_buffer_[Index];
-      gpu_storage.SRVBuffer.pointer = VA;
-      gpu_storage.SRVBuffer.metadata = 0;
-    }
+    if (mapped_argument_buffer_)
+      SetBufferSRV(mapped_argument_buffer_[Index], VA, 0);
     return S_OK;
   }
 
@@ -447,16 +474,12 @@ public:
     cpu_storage.type = ShaderVisibleDescriptorType::SRVBuffer;
     cpu_storage.SRVBuffer.buffer = Buffer;
     cpu_storage.SRVBuffer.slice = Slice;
-    if (mapped_argument_buffer_) {
-      auto &gpu_storage = mapped_argument_buffer_[Index];
-      if (Buffer) {
-        gpu_storage.SRVBuffer.pointer = Buffer->current()->gpuAddress() + Slice.byteOffset;
-        gpu_storage.SRVBuffer.metadata = Slice.byteLength;
-      } else {
-        gpu_storage.SRVBuffer.pointer = device_->GetNullBuffer();
-        gpu_storage.SRVBuffer.metadata = 0;
-      }
-    }
+    if (mapped_argument_buffer_)
+      SetBufferSRV(
+          mapped_argument_buffer_[Index],
+          Buffer ? Buffer->current()->gpuAddress() + Slice.byteOffset : device_->GetNullBuffer(),
+          Buffer ? Slice.byteLength : 0
+      );
     return S_OK;
   }
 
@@ -473,9 +496,12 @@ public:
       gpu_storage.ZeroFilled = {{}};
       if (pDesc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
           (pDesc->Format == DXGI_FORMAT_UNKNOWN || pDesc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW))
-        gpu_storage.SRVBuffer.pointer = device_->GetNullBuffer();
-      else
+        SetBufferSRV(gpu_storage, device_->GetNullBuffer(), 0);
+      else {
         AddUnboundTexture(gpu_storage, TextureType(pDesc->ViewDimension), pDesc->Format, false);
+        if (predecode_buffer_srvs_ && pDesc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
+          gpu_storage.SRVTexture.padding[1] = device_->GetNullBuffer();
+      }
     }
     return S_OK;
   }
@@ -527,6 +553,7 @@ public:
     }
     gpu_storage.SRVTexture.resource_id = stand_in.id;
     gpu_storage.SRVTexture.metadata = SM50_TEXTURE_METADATA_UNBOUND;
+    MarkViewEmulation(SM50_SHADER_FLAG_NO_UNBOUND_TEXTURE);
   }
 
   virtual ShaderVisibleDescriptorCPUStorage const &
@@ -583,6 +610,9 @@ public:
             (pHeapTo->mapped_argument_buffer_[i].UAVTexelBuffer.metadata &
              (uint64_t(SM50_TEXEL_BUFFER_METADATA_RGB32) << 32)))
           copied_emu |= SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER;
+        if ((src_emu & SM50_SHADER_FLAG_NO_UNBOUND_TEXTURE) && type == ShaderVisibleDescriptorType::Null &&
+            (pHeapTo->mapped_argument_buffer_[i].SRVTexture.metadata & SM50_TEXTURE_METADATA_UNBOUND))
+          copied_emu |= SM50_SHADER_FLAG_NO_UNBOUND_TEXTURE;
         if ((src_emu & SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP) &&
             type == ShaderVisibleDescriptorType::SRVTexture) {
           uint64_t meta = pHeapTo->mapped_argument_buffer_[i].SRVTexture.metadata;

@@ -29,7 +29,6 @@
 #include "DXBCParser/BlobContainer.h"
 #include "DXBCParser/d3d12tokenizedprogramformat.hpp"
 #include "DXBCParser/DXBCUtils.h"
-#include "util_env.hpp"
 #include <bit>
 #include <span>
 #include <fstream>
@@ -182,6 +181,21 @@ PixelShaderVaryings(const D3D12_SHADER_BYTECODE &PS) {
       break;
     }
   return scalars;
+}
+
+// Replaying at another resolution would change screen coordinates seen by the pixel shader.
+static bool
+ReadsScreenPosition(const D3D12_SHADER_BYTECODE &ps) {
+  using namespace microsoft;
+  CSignatureParser parser;
+  if (FAILED(DXBCGetInputSignature(ps.pShaderBytecode, &parser)))
+    return true;
+  const D3D11_SIGNATURE_PARAMETER *params;
+  auto count = parser.GetParameters(&params);
+  for (uint32_t i = 0; i < count; i++)
+    if (params[i].SystemValue == D3D10_SB_NAME_POSITION && (params[i].AlwaysReads_Mask & 3))
+      return true;
+  return false;
 }
 
 // a target-independent rasterizer (D3D11.3 3.5.6.2): a forced sample count over one with render targets, of one sample,
@@ -1216,6 +1230,7 @@ public:
         continue;
       rt.pixel_format = color_formats_[i] = format_desc.PixelFormat;
       rtv_mask |= 1u << i;
+      declared_colors |= ref_ps.PixelShader.ValidRenderTargets & (1u << i);
 
       // an undeclared output leaves the target alone even with blending (D3D11.3 16.9.1)
       rt.write_mask = (ref_ps.PixelShader.ValidRenderTargets & (1u << i))
@@ -1771,8 +1786,10 @@ public:
     clip_data.RasterizationDisabled = unrasterized;
     clip_data.next = &common;
     auto root = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
-    buffers_only = !mesh_shader && !tessellation && !pDesc->GS.pShaderBytecode && !stream_output &&
-                   !ref_vs.NumArguments && !ref_ps.NumArguments && root && root->ResourceHeapQword == ~0u;
+    // Reflection keeps constant buffers separate from SRVs, UAVs and samplers. A directly indexed heap
+    // or a non-vertex stage before rasterization would invalidate the proof.
+    buffer_vertices = plain && !stream_output && !ref_vs.NumArguments && root && root->ResourceHeapQword == ~0u;
+    buffers_only = buffer_vertices && !ref_ps.NumArguments;
     ps_primitive_id = pDesc->PS.pShaderBytecode && ref_ps.PixelShader.PrimitiveID;
     uses_uav = (mesh_shader ? ref_ms.UAVSlotMask | (AS.pShaderBytecode ? ref_as.UAVSlotMask : 0) : ref_vs.UAVSlotMask) ||
                (tessellation && (ref_hs.UAVSlotMask || ref_ds.UAVSlotMask)) ||
@@ -1801,6 +1818,42 @@ public:
       slot_mask |= (1 << element.slot);
     data_ia_layout.slot_mask = slot_mask;
 
+    // Validate again after resolving the actual stages and the consumed layout. The PS and
+    // every emulated stage keep the original flags. CompileFunction hashes the common flags.
+    auto vertex_common = common;
+    if ((specialize_signature && specialize_signature->PixelConstantsSlot == RootConstants::SingleInstance) ||
+        (specialized_on && specialized_on->IsSingleInstance())) {
+      // "adjacency" is a capability common to every plain triangle PSO.
+      // TakeSpecialized tests the actual topology at each draw instead. An
+      // instance can enter through the layout or just through SV_InstanceID.
+      auto instance_id = [&] {
+        microsoft::CSignatureParser parser;
+        if (FAILED(microsoft::DXBCGetInputSignature(pDesc->VS.pShaderBytecode, &parser)))
+          return false;
+        const microsoft::D3D11_SIGNATURE_PARAMETER *parameters;
+        uint32_t count = parser.GetParameters(&parameters);
+        for (uint32_t i = 0; i < count; i++)
+          if (parameters[i].SystemValue == microsoft::D3D10_SB_NAME_INSTANCE_ID)
+            return true;
+        return false;
+      };
+      bool eligible = plain && !mesh && !view_count && !stream_output && !unrasterized && !conservative &&
+                      !uses_uav && !ref_vs.ShadingRateOutput &&
+                      (std::any_of(elements.begin(), elements.end(), [](const auto &e) {
+                         return e.step_function == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
+                       }) || instance_id());
+      if (!eligible) {
+        if (specialized_on)
+          return E_INVALIDARG;
+        specialize_signature = nullptr;
+      } else if (specialized_on && !specialized_on->MaterializesInstances()) {
+        auto mode = specialized_on->InstanceFromBase() ? SM50_SHADER_FLAG_INSTANCE_FROM_BASE
+                                                      : SM50_SHADER_FLAG_SINGLE_INSTANCE_ZERO;
+        vertex_common.flags = SM50_SHADER_FLAG(common.flags | mode);
+        clip_data.next = &vertex_common;
+      }
+    }
+
     WMT::Reference<WMT::Function> ps_func;
     WMTRenderPipelineInfo info;
     WMT::InitializeRenderPipelineInfo(info);
@@ -1811,6 +1864,29 @@ public:
     if (FAILED(hr = mesh ? InitializePSO(pDesc, mesh_info, dual_source_blending, blend)
                          : InitializePSO(pDesc, info, dual_source_blending, blend)))
       return hr;
+
+    if (native_ui_enabled && plain && !mesh && !stream_output && !view_count && !unrasterized && !uses_uav &&
+        !conservative && !adjacency && !shader_blend && !dual_source_blending && !ref_vs.ShadingRateOutput &&
+        pDesc->PS.pShaderBytecode && ref_ps.PixelShader.ValidRenderTargets == 1 && !ref_ps.PixelShader.DepthOutput &&
+        pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE &&
+        pDesc->RasterizerState.FillMode == D3D12_FILL_MODE_SOLID && !pDesc->RasterizerState.ForcedSampleCount &&
+        pDesc->DSVFormat == DXGI_FORMAT_UNKNOWN && pDesc->SampleDesc.Count == 1 && pDesc->NumRenderTargets == 1 &&
+        !pDesc->BlendState.AlphaToCoverageEnable) {
+      const auto &rt = pDesc->BlendState.RenderTarget[0];
+      if (!rt.LogicOpEnable && (rt.RenderTargetWriteMask & 7) == 7) {
+        if (!rt.BlendEnable)
+          presentation_draw = PresentationOpaque;
+        // A directly indexed heap might hide writes from the UAV range mask. Never replay those shaders.
+        else if (root && root->ResourceHeapQword == ~0u && rt.BlendOp == D3D12_BLEND_OP_ADD &&
+                 !ReadsScreenPosition(pDesc->PS)) {
+          if ((rt.SrcBlend == D3D12_BLEND_SRC_ALPHA || rt.SrcBlend == D3D12_BLEND_ONE) &&
+              rt.DestBlend == D3D12_BLEND_INV_SRC_ALPHA)
+            presentation_draw = PresentationAlpha;
+          else if (rt.SrcBlend == D3D12_BLEND_ONE && rt.DestBlend == D3D12_BLEND_ONE)
+            presentation_draw = PresentationAdditive;
+        }
+      }
+    }
 
     // the sample mask selects output samples, which rendering with UAVs alone has none of (D3D11.3 3.5.6.4)
     bool attached = pDesc->DSVFormat != DXGI_FORMAT_UNKNOWN ||
@@ -1829,6 +1905,16 @@ public:
     // before that, the guard drops or finishes it first
     WMT::Reference<WMT::Function> vs_func;
     data_ia_layout.next = &clip_data;
+    const bool prepass = specialized_on && specialized_on->MaterializesInstances();
+    // Restrict this to a plain, unpaired VS. Keep a single-instance or
+    // base-instance specialization in the cache key when both are enabled.
+    const bool reuse_rows = device_->ShaderVariantFlags() & SM50_SHADER_FLAG_REUSE_TEXEL_ROWS;
+    if (reuse_rows && plain && !prepass && !mesh && !stream_output && !view_count && !unrasterized &&
+        !conservative && !uses_uav && !ref_vs.UAVSlotMask && ref_vs.SRVSlotMaskLo &&
+        pDesc->PrimitiveTopologyType == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) {
+      vertex_common.flags = SM50_SHADER_FLAG(vertex_common.flags | SM50_SHADER_FLAG_REUSE_TEXEL_ROWS);
+      clip_data.next = &vertex_common;
+    }
     struct VertexConversion {
       std::shared_ptr<DeferredPipeline> job;
       ~VertexConversion() {
@@ -1836,7 +1922,8 @@ public:
           job->Cancel();
       }
     } vs_conversion;
-    if (!mesh_shader && !geometry_shader && !tessellation && pDesc->PS.pShaderBytecode && DeferredPipeline::Enabled()) {
+    if (!prepass && !mesh_shader && !geometry_shader && !tessellation && pDesc->PS.pShaderBytecode &&
+        DeferredPipeline::Enabled()) {
       vs_conversion.job = std::make_shared<DeferredPipeline>([&] {
         SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
         vs_func = function(shader_vs, pDesc->VS, root_signature(rootsig, &data_ia_layout), "vs_main");
@@ -1856,7 +1943,12 @@ public:
       data_ps.unorm_output_reg_mask = 0;
       data_ps.sample_mask = sample_mask;
       data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
-      data_ps.next = &common;
+      // Keep the feature in the shader cache key, limited to the pixel stage.
+      auto pixel_common = common;
+      constexpr uint32_t pixel_options = SM50_SHADER_FLAG_GUARD_SPARSE_MASK | SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS |
+                                         SM50_SHADER_FLAG_UNIFORM_CASES;
+      pixel_common.flags = SM50_SHADER_FLAG(pixel_common.flags | (device_->ShaderVariantFlags() & pixel_options));
+      data_ps.next = &pixel_common;
       data_ps.pipeline_statistics = false;
       data_ps.alpha_to_coverage = pDesc->BlendState.AlphaToCoverageEnable && !ref_ps.PixelShader.HasCoverageOutput &&
                                   !(mesh ? mesh_info.alpha_to_coverage_enabled : info.alpha_to_coverage_enabled);
@@ -1896,7 +1988,7 @@ public:
       SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
       SM50_SHADER_ROOT_CONSTANTS_DATA root_constants{};
       auto ps_arguments = root_signature(rootsig, &data_ps);
-      if (specialized_on) {
+      if (specialized_on && !specialized_on->IsSingleInstance()) {
         root_constants = {ps_arguments, SM50_SHADER_ROOT_CONSTANTS, specialized_on->parameter,
                           uint32_t(specialized_on->values.size()), specialized_on->values.data()};
         ps_arguments = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&root_constants;
@@ -1906,7 +1998,7 @@ public:
       pixel_shader_ =
           [this, code = device_->KeepShader(pDesc->PS),
            signature = Com<MTLD3D12RootSignature, false>(static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)),
-           data_ps, common,
+           data_ps, common = pixel_common,
            ps_name](bool statistics, bool late, bool coarse, uint32_t blends, bool depth, bool bare) mutable {
             D3D12_SHADER_BYTECODE bytecode{code->data(), code->size()};
             SM50Shader shader;
@@ -1924,7 +2016,7 @@ public:
             SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
             auto arguments = RootSignature(rootsig, signature.ptr(), &data);
             SM50_SHADER_ROOT_CONSTANTS_DATA root_constants{};
-            if (specialized_on) {
+            if (specialized_on && !specialized_on->IsSingleInstance()) {
               root_constants = {arguments, SM50_SHADER_ROOT_CONSTANTS, specialized_on->parameter,
                                 uint32_t(specialized_on->values.size()), specialized_on->values.data()};
               arguments = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&root_constants;
@@ -2116,7 +2208,41 @@ public:
         device_->Defer(deferred, archive_key);
       }
     } else if (!tessellation) {
-      if (vs_conversion.job) {
+      if (prepass) {
+        // This is already a background specialization job. Do not publish or
+        // retrieve a consumer independently of the kernel that produced it.
+        SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
+        SM50ShaderBitcode vertex, producer;
+        SM50_SHADER_INSTANCE_PAIR_DATA pair{root_signature(rootsig, &data_ia_layout), SM50_SHADER_INSTANCE_PAIR,
+                                            &producer};
+        sm50_shader_t initialized{};
+        SM50Error error;
+        if (!shader_vs.Get(pDesc->VS, initialized, &error) ||
+            SM50Compile(initialized, reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&pair),
+                        "vs_main", &vertex, &error) ||
+            !sm50_bitcode_t(producer) || !sm50_bitcode_t(vertex))
+          return E_INVALIDARG;
+        auto load = [&](sm50_bitcode_t code) {
+          SM50_COMPILED_BITCODE compiled{};
+          SM50GetCompiledBitcode(code, &compiled);
+          auto data = WMT::MakeDispatchData(compiled.Data, compiled.Size);
+          WMT::Reference<WMT::Error> load_error;
+          auto lib = device_->GetMTLDevice().newLibrary(data, load_error);
+          return lib ? lib.newFunction("vs_main") : WMT::Reference<WMT::Function>{};
+        };
+        auto kernel = load(producer);
+        vs_func = load(vertex);
+        if (!vs_func || !kernel)
+          return E_FAIL;
+        WMTComputePipelineInfo ci;
+        WMT::InitializeComputePipelineInfo(ci);
+        ci.compute_function = kernel;
+        ci.support_indirect_command_buffers = false;
+        WMT::Reference<WMT::Error> make_error;
+        instance_kernel = device_->GetMTLDevice().newComputePipelineState(ci, make_error);
+        if (!instance_kernel)
+          return E_FAIL;
+      } else if (vs_conversion.job) {
         vs_conversion.job->Wait();
       } else {
         SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
@@ -2547,6 +2673,41 @@ SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out) {
   return key.final();
 }
 
+bool
+MTLD3D12PipelineState::RootConstants::SplitInstancesEnabled() {
+  static const bool enabled = env::getEnvVar("MULLION_D3D12_SINGLE_INSTANCE") == "split";
+  return enabled;
+}
+
+bool
+MTLD3D12PipelineState::RootConstants::InstancePrepassEnabled() {
+  static const bool enabled = sizeof(void *) == 8 && env::getEnvVar("MULLION_D3D12_SINGLE_INSTANCE") == "prepass";
+  return enabled;
+}
+
+// The experiment uses the normal deferred-specialization machinery. Only keep streams
+// for substantial legacy VS programs. DXIL, view instancing and extra stages stay generic.
+static bool
+SingleInstanceCandidate(const PipelineStateStream &stream) {
+  using namespace microsoft;
+  static const bool enabled = MTLD3D12PipelineState::RootConstants::InstancePrepassEnabled() ||
+                              MTLD3D12PipelineState::RootConstants::SplitInstancesEnabled() ||
+                              env::getEnvVar("MULLION_D3D12_SINGLE_INSTANCE") == "1";
+  const auto &desc = stream.desc_graphics;
+  if (!enabled || !desc.VS.pShaderBytecode || desc.VS.BytecodeLength > UINT32_MAX ||
+      desc.GS.pShaderBytecode || desc.HS.pShaderBytecode || desc.DS.pShaderBytecode ||
+      stream.desc_as.pShaderBytecode || stream.desc_ms.pShaderBytecode || stream.views.ViewInstanceCount ||
+      desc.StreamOutput.NumEntries ||
+      desc.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
+    return false;
+  CDXBCParser parser;
+  if (FAILED(parser.ReadDXBC(desc.VS.pShaderBytecode, uint32_t(desc.VS.BytecodeLength))) ||
+      parser.FindNextMatchingBlob(DXBC_DXIL) != DXBC_BLOB_NOT_FOUND)
+    return false;
+  auto index = parser.FindNextMatchingBlob(DXBC_GenericShaderEx);
+  return index != DXBC_BLOB_NOT_FOUND && parser.GetBlobSize(index) >= 2048;
+}
+
 void
 Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
      const MTLD3D12RootSignature &signature) {
@@ -2558,8 +2719,9 @@ Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStre
   if (creating_specialized)
     pso.specialized_on = *creating_specialized;
   // a graphics pipeline whose pixel shader can read root constants may be specialized on them
-  if (!creating_specialized && !stream.desc_cs.CS.pShaderBytecode && stream.desc_graphics.PS.pShaderBytecode &&
-      signature.PixelConstantsSlot != ~0u)
+  if (!creating_specialized && !stream.desc_cs.CS.pShaderBytecode &&
+      (signature.PixelConstantsSlot != ~0u ? bool(stream.desc_graphics.PS.pShaderBytecode)
+                                          : SingleInstanceCandidate(stream)))
     pso.specialize_signature = const_cast<MTLD3D12RootSignature *>(&signature);
   if (!pso.left_out && !pso.specialize_signature)
     return;
@@ -2622,7 +2784,13 @@ HRESULT
 MTLD3D12PipelineState::Fuller(MTLD3D12Device *Device, ID3D12PipelineState *&result) {
   std::lock_guard<mullion::mutex> lock(shader_mutex);
   if (!fuller) {
+    // ResolveLateSamplers can replace the PSO after recording. A split command's Metal base
+    // would be lost if that replacement read instance_id - base_instance as in an ordinary VS.
+    auto previous = creating_specialized;
+    if (specialized_on && specialized_on->InstanceFromBase())
+      creating_specialized = &specialized_on;
     HRESULT hr = lean->Create(Device, __uuidof(ID3D12PipelineState), (void **)&fuller);
+    creating_specialized = previous;
     if (FAILED(hr)) {
       ERR("pipeline ", name, ": the variant that emulates its samplers failed");
       return hr;
@@ -2650,11 +2818,27 @@ MTLD3D12PipelineState::Specialized(MTLD3D12Device *Device, uint32_t Parameter, c
     specialize_streak.store(0, std::memory_order_relaxed);
     return nullptr;
   }
-  // 256 draws in a row, and 512 specializations in all
-  if (specialize_streak.fetch_add(1, std::memory_order_relaxed) + 1 < 256)
+  // Bound background work independently of the budget for pixel root constants.
+  bool single = Parameter == RootConstants::SingleInstance;
+  const bool prepass = single && Count == 1 && Values[0] == 2;
+  if (specialize_streak.fetch_add(1, std::memory_order_relaxed) + 1 < (prepass ? 12u : single ? 64u : 256u))
     return nullptr;
-  static std::atomic<int> budget = 512;
-  if (specialize_started.exchange(true) || budget.fetch_sub(1) <= 0)
+  static std::atomic<int> budget = 512, vertex_budget = 64;
+  if (specialize_started.exchange(true))
+    return nullptr;
+  if (prepass) {
+    if (Device->instance_pending.fetch_add(1, std::memory_order_relaxed) >= 8) {
+      Device->instance_pending.fetch_sub(1, std::memory_order_relaxed);
+      specialize_streak.store(0, std::memory_order_relaxed);
+      specialize_started.store(false, std::memory_order_release);
+      return nullptr;
+    }
+    if (Device->instance_slots.fetch_sub(1, std::memory_order_relaxed) <= 0) {
+      Device->instance_slots.fetch_add(1, std::memory_order_relaxed);
+      Device->instance_pending.fetch_sub(1, std::memory_order_relaxed);
+      return nullptr;
+    }
+  } else if ((single ? vertex_budget : budget).fetch_sub(1) <= 0)
     return nullptr;
   auto values = std::make_shared<RootConstants>();
   values->parameter = Parameter;
@@ -2665,17 +2849,33 @@ MTLD3D12PipelineState::Specialized(MTLD3D12Device *Device, uint32_t Parameter, c
     creating_specialized = &values;
     HRESULT hr = self->lean->Create(Device, __uuidof(ID3D12PipelineState), (void **)&made);
     creating_specialized = nullptr;
-    if (SUCCEEDED(hr) && made && static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr())->WaitForPrebuiltPipelines()) {
+    auto graphics = static_cast<MTLD3D12GraphicsPipelineState *>(made.ptr());
+    const bool ready = SUCCEEDED(hr) && graphics && !graphics->failed && graphics->WaitForPrebuiltPipelines();
+    if (values->MaterializesInstances()) {
+      if (!ready)
+        Device->instance_slots.fetch_add(1, std::memory_order_relaxed);
+      Device->instance_pending.fetch_sub(1, std::memory_order_relaxed);
+    }
+    if (ready) {
       self->specialized = std::move(made);
       self->specialized_values = values;
       self->specialize_ready.store(true, std::memory_order_release);
       static std::atomic<uint32_t> made_count{0};
+      if (values->IsSingleInstance()) {
+        static std::atomic<uint32_t> count{0};
+        if (auto n = ++count; n == 1 || n % 16 == 0)
+          WARN("specialization: ", n, values->MaterializesInstances() ? " batched instance pipelines ready"
+                                     : values->InstanceFromBase() ? " draw-uniform instance pipelines ready"
+                                                               : " single-instance vertex pipelines ready");
+        return;
+      }
       // the first, then every 64th: how many the A/B run made
       if (auto n = ++made_count; n == 1 || n % 64 == 0)
         WARN("specialization: ", n, " pipelines specialized on their root constants; the last ", self->name, ", on ",
              values->values.size());
-    } else {
-      WARN("pipeline ", self->name, ": the specialization on its root constants failed");
+    } else if (!values->MaterializesInstances()) {
+      WARN("pipeline ", self->name, ": ", values->IsSingleInstance() ? "single-instance" : "root constants",
+           " specialization failed");
     }
   };
   DeferredPipeline::Queue(std::make_shared<DeferredPipeline>(std::move(specialize)), DeferredPipeline::Priority::Background);

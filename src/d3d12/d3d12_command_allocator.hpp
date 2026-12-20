@@ -20,6 +20,7 @@
 
 #include "d3d12_pageable.hpp"
 #include <deque>
+#include <span>
 #include <type_traits>
 #include "airconv_ray.h"
 #include "mullion_command_clear.hpp"
@@ -189,7 +190,9 @@ struct B2BCopyRange {
 
 // D3D12-extended Render/Blit encoder payloads (trivial extra fields; allocated by AllocatePass).
 struct D3D12RenderEncoderData : RenderEncoderData {
+  uint8_t presentation_draws = 0;
   bool read_trackable = false;
+  bool buffer_vertices = true;
   bool timestamp_draws = false;
   bool shared_icb = false;
   bool aliasing_after = false;
@@ -202,6 +205,10 @@ struct D3D12BlitEncoderData : BlitEncoderData {
   bool pure_b2b = true;
   // The entire list only samples timestamps. The fill is private scratch, not a copy requested by the caller.
   bool timestamp_only = false;
+  // Timestamp lists that also order resources may join only after checking all named textures
+  // against the render pass. The recording arena retains the identities, never the resources.
+  bool timestamp_ordering = false;
+  std::span<const TextureAllocation *const> timestamp_textures{};
   bool aliasing_before = false;
   B2BCopyRange *b2b_copies = nullptr;
 };
@@ -640,9 +647,10 @@ public:
 
   template <typename cmd_struct>
   cmd_struct &
-  EncodeComputeCommand() {
-    assert(encoder_current->type == EncoderType::Compute);
-    auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
+  EncodeComputeCommand(ComputeEncoderData *target = nullptr) {
+    auto encoder = target ? target : static_cast<ComputeEncoderData *>(encoder_current);
+    assert(encoder->type == EncoderType::Compute);
+    assert(!target || target == encoder_current || target == encoder_last);
     if constexpr (std::is_same_v<cmd_struct, wmtcmd_compute_dispatch> ||
                   std::is_same_v<cmd_struct, wmtcmd_compute_dispatch_indirect> ||
                   std::is_same_v<cmd_struct, wmtcmd_compute_dispatch_part> ||
@@ -728,14 +736,17 @@ public:
   std::vector<WMT::Reference<WMT::Buffer>> depth_bounds_samples_;
   uint64_t depth_bounds_length_ = 0;
   WMT::Buffer
-  DepthBoundsSamples(uint64_t length) {
+  DepthBoundsSamples(uint64_t length, bool optional = false) {
     if (depth_bounds_samples_.empty() || depth_bounds_length_ < length) {
-      depth_bounds_length_ = length;
       WMTBufferInfo info;
       info.memory.set(nullptr);
       info.length = length;
       info.options = WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked;
-      depth_bounds_samples_.push_back(device_->GetMTLDevice().newBuffer(info));
+      auto buffer = device_->GetMTLDevice().newBuffer(info);
+      if (!buffer && optional)
+        return {};
+      depth_bounds_length_ = length;
+      depth_bounds_samples_.push_back(std::move(buffer));
       exhausted_ |= !depth_bounds_samples_.back();
     }
     return depth_bounds_samples_.back();

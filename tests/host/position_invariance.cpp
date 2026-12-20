@@ -339,6 +339,45 @@ check_mesh(llvm::Module &module) {
   return check("the geometry shader", kept, free);
 }
 
+static int
+check_instance_variant(sm50_shader_t vs, SM50_SHADER_COMMON_DATA common, llvm::LLVMContext &context) {
+  constexpr uint32_t float4 = 31; // MTLAttributeFormatFloat4
+  SM50_IA_INPUT_ELEMENT inputs[] = {{0, 0, 0, float4, 0, 1}, {1, 1, 0, float4, 1, 2}};
+  SM50_SHADER_IA_INPUT_LAYOUT_DATA layout{};
+  layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
+  layout.next = &common;
+  layout.slot_mask = 3;
+  layout.num_elements = 2;
+  layout.elements = inputs;
+  for (bool single : {false, true, false}) {
+    common.flags = single ? SM50_SHADER_FLAG_SINGLE_INSTANCE_ZERO : SM50_SHADER_FLAG{};
+    sm50_bitcode_t bitcode = nullptr;
+    sm50_error_t error = nullptr;
+    int result = SM50Compile(vs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&layout, "main", &bitcode, &error);
+    auto module = module_of(result, bitcode, error, context);
+    if (!module)
+      return 1;
+    auto node = module->getNamedMetadata("air.vertex")->getOperand(0);
+    auto fn = llvm::mdconst::dyn_extract_or_null<llvm::Function>(node->getOperand(0));
+    auto arguments = llvm::cast<llvm::MDNode>(node->getOperand(2).get());
+    unsigned checked = 0;
+    for (auto &operand : arguments->operands()) {
+      auto arg = llvm::cast<llvm::MDNode>(operand.get());
+      auto name = llvm::cast<llvm::MDString>(arg->getOperand(1).get())->getString();
+      if (name != "air.instance_id" && name != "air.base_instance" && name != "air.vertex_id")
+        continue;
+      auto index = llvm::mdconst::extract<llvm::ConstantInt>(arg->getOperand(0))->getZExtValue();
+      bool used = !fn->getArg(index)->use_empty();
+      if (used != (name == "air.vertex_id" || !single))
+        return printf("wrong: unexpected use of %s in single=%d\n", name.str().c_str(), single), 1;
+      checked++;
+    }
+    if (checked != 3 || check_vertex(*module))
+      return 1;
+  }
+  return 0;
+}
+
 int
 main() {
   unsigned wrong = 0;
@@ -355,6 +394,7 @@ main() {
       wrong += check_vertex(*module);
     else
       wrong++;
+    wrong += check_instance_variant(vs, common, context);
     SM50Destroy(vs);
   } else {
     wrong++;
