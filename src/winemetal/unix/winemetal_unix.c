@@ -28,6 +28,7 @@
 #include "display_cache.h"
 #include "render_pass.h"
 #include "cpu_copy.h"
+#include "sparse_streaming.h"
 
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
@@ -668,7 +669,9 @@ CREATES(_MTLDevice_newTexture)(void *obj) {
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
 
-  id<MTLTexture> ret = [device newTextureWithDescriptor:desc];
+  id<MTLTexture> ret = bw_sparse_try_new_texture(device, desc, info);
+  if (!ret)
+    ret = [device newTextureWithDescriptor:desc];
   params->ret = (obj_handle_t)ret;
   info->gpu_resource_id = [ret gpuResourceID]._impl;
   info->mach_port = 0;
@@ -1114,15 +1117,18 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
     case WMTBlitCommandCopyFromScratchToTexture:
     case WMTBlitCommandCopyFromBufferToTexture: {
       struct wmtcmd_blit_copy_from_buffer_to_texture *body = (struct wmtcmd_blit_copy_from_buffer_to_texture *)next;
+      MTLOrigin dst_origin = MTLOriginMake(body->origin.x, body->origin.y, body->origin.z);
+      MTLSize src_size = MTLSizeMake(body->size.width, body->size.height, body->size.depth);
+      bw_sparse_ensure_mapped_for_blit((id<MTLTexture>)body->dst, body->level, body->slice, dst_origin, src_size);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
           sourceBytesPerImage:body->bytes_per_image
-                   sourceSize:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
+                   sourceSize:src_size
                     toTexture:(id<MTLTexture>)body->dst
              destinationSlice:body->slice
              destinationLevel:body->level
-            destinationOrigin:MTLOriginMake(body->origin.x, body->origin.y, body->origin.z)
+            destinationOrigin:dst_origin
                       options:(MTLBlitOption)body->options];
       break;
     }
@@ -1143,15 +1149,20 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTBlitCommandCopyFromTextureToTexture: {
       struct wmtcmd_blit_copy_from_texture_to_texture *body = (struct wmtcmd_blit_copy_from_texture_to_texture *)next;
+      MTLOrigin dst_origin = MTLOriginMake(body->dst_origin.x, body->dst_origin.y, body->dst_origin.z);
+      MTLSize src_size = MTLSizeMake(body->src_size.width, body->src_size.height, body->src_size.depth);
+      bw_sparse_ensure_mapped_for_blit(
+          (id<MTLTexture>)body->dst, body->dst_level, body->dst_slice, dst_origin, src_size
+      );
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                    sourceSlice:body->src_slice
                    sourceLevel:body->src_level
                   sourceOrigin:MTLOriginMake(body->src_origin.x, body->src_origin.y, body->src_origin.z)
-                    sourceSize:MTLSizeMake(body->src_size.width, body->src_size.height, body->src_size.depth)
+                    sourceSize:src_size
                      toTexture:(id<MTLTexture>)body->dst
               destinationSlice:body->dst_slice
               destinationLevel:body->dst_level
-             destinationOrigin:MTLOriginMake(body->dst_origin.x, body->dst_origin.y, body->dst_origin.z)];
+             destinationOrigin:dst_origin];
       break;
     }
     case WMTBlitCommandGenerateMipmaps: {
@@ -1190,7 +1201,34 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTBlitCommandCopyTexture: {
       struct wmtcmd_blit_copy_texture *body = (struct wmtcmd_blit_copy_texture *)next;
+      bw_sparse_ensure_mapped_all_mips((id<MTLTexture>)body->dst);
       [encoder copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
+      break;
+    }
+    case WMTBlitCommandGetTextureAccessCounters: {
+      struct wmtcmd_blit_get_texture_access_counters *body = (struct wmtcmd_blit_get_texture_access_counters *)next;
+      MTLRegion region = MTLRegionMake3D(
+          (NSUInteger)body->region_origin.x, (NSUInteger)body->region_origin.y, (NSUInteger)body->region_origin.z,
+          (NSUInteger)body->region_size.width, (NSUInteger)body->region_size.height,
+          (NSUInteger)body->region_size.depth
+      );
+      bw_sparse_encode_get_access_counters(
+          encoder, (id<MTLTexture>)body->texture, region, body->mip_level, body->slice, body->reset_counters != 0,
+          (id<MTLBuffer>)body->counters_buffer, (NSUInteger)body->counters_buffer_offset
+      );
+      break;
+    }
+    case WMTBlitCommandResetTextureAccessCounters: {
+      struct wmtcmd_blit_reset_texture_access_counters *body =
+          (struct wmtcmd_blit_reset_texture_access_counters *)next;
+      MTLRegion region = MTLRegionMake3D(
+          (NSUInteger)body->region_origin.x, (NSUInteger)body->region_origin.y, (NSUInteger)body->region_origin.z,
+          (NSUInteger)body->region_size.width, (NSUInteger)body->region_size.height,
+          (NSUInteger)body->region_size.depth
+      );
+      bw_sparse_encode_reset_access_counters(
+          encoder, (id<MTLTexture>)body->texture, region, body->mip_level, body->slice
+      );
       break;
     }
     }
@@ -8094,15 +8132,18 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
         [state->owner->transient addObject:(id<MTLBuffer>)body->src];
       metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
       metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      MTLOrigin dst_origin = MTLOriginMake(body->origin.x, body->origin.y, body->origin.z);
+      MTLSize src_size = MTLSizeMake(body->size.width, body->size.height, body->size.depth);
+      bw_sparse_ensure_mapped_for_blit((id<MTLTexture>)body->dst, body->level, body->slice, dst_origin, src_size);
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
           sourceBytesPerImage:body->bytes_per_image
-                   sourceSize:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
+                   sourceSize:src_size
                     toTexture:(id<MTLTexture>)body->dst
              destinationSlice:body->slice
              destinationLevel:body->level
-            destinationOrigin:MTLOriginMake(body->origin.x, body->origin.y, body->origin.z)
+            destinationOrigin:dst_origin
                       options:(MTLBlitOption)body->options];
       break;
     }
@@ -8129,15 +8170,20 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
       struct wmtcmd_blit_copy_from_texture_to_texture *body = (struct wmtcmd_blit_copy_from_texture_to_texture *)next;
       metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
       metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      MTLOrigin dst_origin = MTLOriginMake(body->dst_origin.x, body->dst_origin.y, body->dst_origin.z);
+      MTLSize src_size = MTLSizeMake(body->src_size.width, body->src_size.height, body->src_size.depth);
+      bw_sparse_ensure_mapped_for_blit(
+          (id<MTLTexture>)body->dst, body->dst_level, body->dst_slice, dst_origin, src_size
+      );
       [encoder copyFromTexture:(id<MTLTexture>)body->src
                    sourceSlice:body->src_slice
                    sourceLevel:body->src_level
                   sourceOrigin:MTLOriginMake(body->src_origin.x, body->src_origin.y, body->src_origin.z)
-                    sourceSize:MTLSizeMake(body->src_size.width, body->src_size.height, body->src_size.depth)
+                    sourceSize:src_size
                      toTexture:(id<MTLTexture>)body->dst
               destinationSlice:body->dst_slice
               destinationLevel:body->dst_level
-             destinationOrigin:MTLOriginMake(body->dst_origin.x, body->dst_origin.y, body->dst_origin.z)];
+             destinationOrigin:dst_origin];
       break;
     }
     case WMTBlitCommandGenerateMipmaps: {
@@ -8173,7 +8219,23 @@ API_AVAILABLE(macos(26.0)) metal4_blit(MullionMetal4Encoder *state, const struct
       struct wmtcmd_blit_copy_texture *body = (struct wmtcmd_blit_copy_texture *)next;
       metal4_resident(state->owner, (id<MTLAllocation>)body->dst);
       metal4_resident(state->owner, (id<MTLAllocation>)body->src);
+      bw_sparse_ensure_mapped_all_mips((id<MTLTexture>)body->dst);
       [encoder copyFromTexture:(id<MTLTexture>)body->src toTexture:(id<MTLTexture>)body->dst];
+      break;
+    }
+    case WMTBlitCommandGetTextureAccessCounters: {
+      /* MTL4ComputeCommandEncoder has no hardware texture access counter query; zero-fill deterministically. */
+      struct wmtcmd_blit_get_texture_access_counters *body = (struct wmtcmd_blit_get_texture_access_counters *)next;
+      id<MTLBuffer> buf = (id<MTLBuffer>)body->counters_buffer;
+      uint64_t byte_len =
+          body->region_size.width * body->region_size.height * body->region_size.depth * sizeof(uint32_t);
+      if (buf && byte_len && body->counters_buffer_offset + byte_len <= buf.length) {
+        metal4_resident(state->owner, (id<MTLAllocation>)buf);
+        [encoder fillBuffer:buf range:NSMakeRange((NSUInteger)body->counters_buffer_offset, (NSUInteger)byte_len) value:0];
+      }
+      break;
+    }
+    case WMTBlitCommandResetTextureAccessCounters: {
       break;
     }
     }
@@ -8357,6 +8419,33 @@ void dxmt_memory_keeper(struct WMTMemoryKeeper *io);
 static NTSTATUS
 _WMTMemoryKeeper(void *obj) {
   dxmt_memory_keeper((struct WMTMemoryKeeper *)obj);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLDevice_sparseTextureCapabilities(void *obj) {
+  struct unixcall_sparse_texture_caps *params = obj;
+  params->ret = bw_sparse_query_device_caps((id<MTLDevice>)params->device);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLDevice_sparseTileSizeForFormat(void *obj) {
+  struct unixcall_sparse_tile_size_format *params = obj;
+  MTLSize size = [(id<MTLDevice>)params->device sparseTileSizeWithTextureType:(MTLTextureType)params->type
+                                                                   pixelFormat:to_metal_pixel_format(params->format)
+                                                                   sampleCount:params->sample_count];
+  params->ret = (struct WMTSize){size.width, size.height, size.depth};
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLResourceStateCommandEncoder_updateTextureMappings(void *obj) {
+  struct unixcall_resourcestate_update_mappings *params = obj;
+  bw_sparse_encode_update_mappings(
+      (id<MTLResourceStateCommandEncoder>)params->encoder, (id<MTLTexture>)params->texture,
+      (enum WMTSparseMappingMode)params->mode, (const struct WMTSparseTileRegion *)params->regions.ptr, params->count
+  );
   return STATUS_SUCCESS;
 }
 

@@ -912,6 +912,8 @@ enum WMTBlitCommandType : uint16_t {
   WMTBlitCommandResetCommandsInBuffer,
   WMTBlitCommandCopyTexture,
   WMTBlitCommandCopyFromBufferToScratch,
+  WMTBlitCommandGetTextureAccessCounters,
+  WMTBlitCommandResetTextureAccessCounters,
 };
 
 enum WMTBlitOption : uint16_t {
@@ -1041,6 +1043,31 @@ struct wmtcmd_blit_copy_texture {
   struct WMTMemoryPointer next;
   obj_handle_t src;
   obj_handle_t dst;
+};
+
+struct wmtcmd_blit_get_texture_access_counters {
+  enum WMTBlitCommandType type;
+  uint16_t reset_counters;
+  uint16_t reserved[2];
+  struct WMTMemoryPointer next;
+  obj_handle_t texture;
+  struct WMTOrigin region_origin; // in sparse tiles
+  struct WMTSize region_size;
+  uint32_t mip_level;
+  uint32_t slice;
+  obj_handle_t counters_buffer;
+  uint64_t counters_buffer_offset;
+};
+
+struct wmtcmd_blit_reset_texture_access_counters {
+  enum WMTBlitCommandType type;
+  uint16_t reserved[3];
+  struct WMTMemoryPointer next;
+  obj_handle_t texture;
+  struct WMTOrigin region_origin; // in sparse tiles
+  struct WMTSize region_size;
+  uint32_t mip_level;
+  uint32_t slice;
 };
 
 WINEMETAL_API void MTLBlitCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head);
@@ -2766,6 +2793,53 @@ WINEMETAL_API void MTL4CommandBuffer_encodeComputePass(
 
 // Holds anonymous process memory in RAM inside a budget (Alloy 3.0.1 d3d12.keepMemoryMB).
 WINEMETAL_API void WMTMemoryKeeper(struct WMTMemoryKeeper *io);
+
+/* Metal Sparse Textures (MTLHeapTypeSparse + MTLResourceStateCommandEncoder + access counters).
+ * Distinct from D3D12 placement-sparse mappings (MTL4CommandQueue_updateMappings). */
+enum WMTSparseFallbackReason : uint32_t {
+  WMTSparseFallbackNone = 0,
+  WMTSparseFallbackDisabledByEnv = 1,
+  WMTSparseFallbackUnsupportedGPU = 2,
+  WMTSparseFallbackUnsupportedHeap = 3,
+  WMTSparseFallbackUnsupportedEncoder = 4,
+  WMTSparseFallbackAccessCountersUnavailable = 5,
+  WMTSparseFallbackAllocationFailed = 6,
+  WMTSparseFallbackIncompatibleDescriptor = 7,
+};
+
+struct WMTSparseTextureCapabilities {
+  uint32_t supported;
+  uint32_t access_counters_supported;
+  enum WMTSparseFallbackReason fallback_reason;
+  uint32_t tile_size_bytes;
+  uint32_t recommended_heap_mb;
+  uint32_t min_auto_dimension;
+  uint32_t auto_streaming_enabled;
+  uint32_t reserved;
+};
+
+STATIC_ASSERT(sizeof(WMTSparseTextureCapabilities) == 32);
+
+struct WMTSparseTileRegion {
+  struct WMTOrigin origin; // in sparse tiles
+  struct WMTSize size;
+  uint64_t mip_level;
+  uint64_t slice;
+};
+
+STATIC_ASSERT(sizeof(WMTSparseTileRegion) == 64);
+
+WINEMETAL_API void
+MTLDevice_sparseTextureCapabilities(obj_handle_t device, struct WMTSparseTextureCapabilities *out);
+
+WINEMETAL_API struct WMTSize MTLDevice_sparseTileSizeForFormat(
+    obj_handle_t device, enum WMTTextureType type, enum WMTPixelFormat format, uint32_t sample_count
+);
+
+WINEMETAL_API void MTLResourceStateCommandEncoder_updateTextureMappings(
+    obj_handle_t encoder, obj_handle_t texture, enum WMTSparseMappingMode mode,
+    const struct WMTSparseTileRegion *regions, uint64_t count
+);
 
 #define WMT_DECLARE_GET(name, type, block, parameters, ...) WINEMETAL_API type name parameters;
 #define WMT_DECLARE_DO(name, block, parameters, ...) WINEMETAL_API void name parameters;

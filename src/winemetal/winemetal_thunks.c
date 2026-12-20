@@ -1753,3 +1753,34 @@ WINEMETAL_API void
 WMTMemoryKeeper(struct WMTMemoryKeeper *io) {
   UNIX_CALL(WMTUnix_WMTMemoryKeeper, io);
 }
+
+WINEMETAL_API void
+MTLDevice_sparseTextureCapabilities(obj_handle_t device, struct WMTSparseTextureCapabilities *out) {
+  struct unixcall_sparse_texture_caps params = {.device = device};
+  UNIX_CALL(WMTUnix_MTLDevice_sparseTextureCapabilities, &params);
+  if (out)
+    *out = params.ret;
+}
+
+WINEMETAL_API struct WMTSize
+MTLDevice_sparseTileSizeForFormat(
+    obj_handle_t device, enum WMTTextureType type, enum WMTPixelFormat format, uint32_t sample_count
+) {
+  struct unixcall_sparse_tile_size_format params = {device, type, format, sample_count, 0};
+  UNIX_CALL(WMTUnix_MTLDevice_sparseTileSizeForFormat, &params);
+  return params.ret;
+}
+
+WINEMETAL_API void
+MTLResourceStateCommandEncoder_updateTextureMappings(
+    obj_handle_t encoder, obj_handle_t texture, enum WMTSparseMappingMode mode,
+    const struct WMTSparseTileRegion *regions, uint64_t count
+) {
+  struct unixcall_resourcestate_update_mappings params;
+  params.encoder = encoder;
+  params.texture = texture;
+  params.mode = mode;
+  WMT_MEMPTR_SET(params.regions, regions);
+  params.count = count;
+  UNIX_CALL(WMTUnix_MTLResourceStateCommandEncoder_updateTextureMappings, &params);
+}

@@ -243,6 +243,11 @@ public:
     return {first_mip, bytes};
   }
 
+  bool
+  isSparse() const {
+    return MTLTexture_isSparse(handle);
+  }
+
   Reference<Texture>
   newTextureView(
       WMTPixelFormat format, WMTTextureType texture_type, uint16_t level_start, uint16_t level_count,
@@ -638,6 +643,61 @@ public:
     cmd.copy_length = length;
     MTLBlitCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
   }
+
+  void
+  getTextureAccessCounters(
+      Texture texture, WMTOrigin origin, WMTSize size, uint32_t mip_level, uint32_t slice, bool reset_counters,
+      Buffer counters_buffer, uint64_t counters_buffer_offset
+  ) {
+    struct wmtcmd_blit_get_texture_access_counters cmd;
+    cmd.type = WMTBlitCommandGetTextureAccessCounters;
+    cmd.reset_counters = reset_counters ? 1 : 0;
+    cmd.reserved[0] = 0;
+    cmd.reserved[1] = 0;
+    cmd.next.set(nullptr);
+    cmd.texture = texture.handle;
+    cmd.region_origin = origin;
+    cmd.region_size = size;
+    cmd.mip_level = mip_level;
+    cmd.slice = slice;
+    cmd.counters_buffer = counters_buffer.handle;
+    cmd.counters_buffer_offset = counters_buffer_offset;
+    MTLBlitCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
+  }
+
+  void
+  resetTextureAccessCounters(Texture texture, WMTOrigin origin, WMTSize size, uint32_t mip_level, uint32_t slice) {
+    struct wmtcmd_blit_reset_texture_access_counters cmd;
+    cmd.type = WMTBlitCommandResetTextureAccessCounters;
+    cmd.reserved[0] = 0;
+    cmd.reserved[1] = 0;
+    cmd.reserved[2] = 0;
+    cmd.next.set(nullptr);
+    cmd.texture = texture.handle;
+    cmd.region_origin = origin;
+    cmd.region_size = size;
+    cmd.mip_level = mip_level;
+    cmd.slice = slice;
+    MTLBlitCommandEncoder_encodeCommands(handle, (const wmtcmd_base *)&cmd);
+  }
+};
+
+class ResourceStateCommandEncoder : public CommandEncoder {
+public:
+  void
+  updateTextureMappings(
+      Texture texture, WMTSparseMappingMode mode, const WMTSparseTileRegion *regions, uint64_t count
+  ) {
+    MTLResourceStateCommandEncoder_updateTextureMappings(handle, texture.handle, mode, regions, count);
+  }
+
+  void
+  updateTextureMapping(
+      Texture texture, WMTSparseMappingMode mode, WMTOrigin origin, WMTSize size, uint64_t mip_level, uint64_t slice
+  ) {
+    struct WMTSparseTileRegion region = {origin, size, mip_level, slice};
+    MTLResourceStateCommandEncoder_updateTextureMappings(handle, texture.handle, mode, &region, 1);
+  }
 };
 
 class AccelerationStructureCommandEncoder : public CommandEncoder {
@@ -904,6 +964,11 @@ public:
   BlitCommandEncoder
   blitCommandEncoder() {
     return BlitCommandEncoder{MTLCommandBuffer_blitCommandEncoder(handle)};
+  }
+
+  ResourceStateCommandEncoder
+  resourceStateCommandEncoder() {
+    return ResourceStateCommandEncoder{MTLCommandBuffer_resourceStateCommandEncoder(handle)};
   }
 
   BlitCommandEncoder
@@ -1322,6 +1387,18 @@ public:
   WMTSize
   sparseTileSize(WMTTextureType type, WMTPixelFormat format, uint32_t sample_count, WMTSparsePageSize page_size) const {
     return MTLDevice_sparseTileSize(handle, type, format, sample_count, page_size);
+  }
+
+  WMTSparseTextureCapabilities
+  sparseTextureCapabilities() const {
+    WMTSparseTextureCapabilities caps{};
+    MTLDevice_sparseTextureCapabilities(handle, &caps);
+    return caps;
+  }
+
+  WMTSize
+  sparseTileSizeForFormat(WMTTextureType type, WMTPixelFormat format, uint32_t sample_count) const {
+    return MTLDevice_sparseTileSizeForFormat(handle, type, format, sample_count);
   }
 
   Reference<Buffer>

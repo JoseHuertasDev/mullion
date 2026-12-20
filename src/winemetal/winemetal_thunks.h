@@ -682,6 +682,32 @@ STATIC_ASSERT(sizeof(struct unixcall_metal4_commands) == 24);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_feedback) == 48);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_queue_feedback) == 24);
 
+struct unixcall_sparse_texture_caps {
+  obj_handle_t device;
+  struct WMTSparseTextureCapabilities ret;
+};
+
+struct unixcall_sparse_tile_size_format {
+  obj_handle_t device;
+  uint32_t type;
+  uint32_t format;
+  uint32_t sample_count;
+  uint32_t padding;
+  struct WMTSize ret;
+};
+
+struct unixcall_resourcestate_update_mappings {
+  obj_handle_t encoder;
+  obj_handle_t texture;
+  uint64_t mode;
+  struct WMTConstMemoryPointer regions;
+  uint64_t count;
+};
+
+STATIC_ASSERT(sizeof(struct unixcall_sparse_texture_caps) == 40);
+STATIC_ASSERT(sizeof(struct unixcall_sparse_tile_size_format) == 48);
+STATIC_ASSERT(sizeof(struct unixcall_resourcestate_update_mappings) == 40);
+
 #pragma pack(pop)
 
 #endif

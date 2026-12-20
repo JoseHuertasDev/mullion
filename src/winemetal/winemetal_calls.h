@@ -293,7 +293,14 @@
   X(WMTMemoryKeeper)                                                                                                   \
   G(MTLDevice_maxBufferLength, uint64_t, obj_uint64_ret, (obj_handle_t device), (device),                              \
       [(id<MTLDevice>)params->handle maxBufferLength])                                                                \
-  X(MetalView_didPresent)
+  X(MetalView_didPresent)                                                                                              \
+  X(MTLDevice_sparseTextureCapabilities)                                                                               \
+  X(MTLDevice_sparseTileSizeForFormat)                                                                                 \
+  G(MTLCommandBuffer_resourceStateCommandEncoder, obj_handle_t, obj_obj_ret, (obj_handle_t cmdbuf), (cmdbuf),          \
+      [(id<MTLCommandBuffer>)params->handle resourceStateCommandEncoder])                                              \
+  X(MTLResourceStateCommandEncoder_updateTextureMappings)                                                              \
+  G(MTLTexture_isSparse, bool, obj_uint64_ret, (obj_handle_t texture), (texture),                                      \
+      [(id<MTLTexture>)params->handle isSparse])
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,
