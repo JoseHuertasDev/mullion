@@ -74,6 +74,84 @@ test(Variant mode) {
   return true;
 }
 
+enum class TileCase { Empty, Escaping, Unbounded, BadCutoff, UntrustedId, NonzeroFallback, Packed, PackedNaN };
+
+static bool
+test_tile(TileCase mode) {
+  LLVMContext ctx;
+  Module m("tile", ctx);
+  IRBuilder<> b(ctx);
+  m.getOrInsertNamedMetadata("air.fragment");
+  auto f32 = b.getFloatTy();
+  auto i32 = b.getInt32Ty();
+  auto rgb = FixedVectorType::get(i32, 3);
+  auto fn = Function::Create(FunctionType::get(rgb, {f32, f32->getPointerTo(2)}, false),
+                             Function::ExternalLinkage, "tile", m);
+  b.SetInsertPoint(BasicBlock::Create(ctx, "entry", fn));
+  auto read = [&](StringRef name, Type *type, ArrayRef<Value *> args) {
+    SmallVector<Type *> types;
+    for (auto v : args)
+      types.push_back(v->getType());
+    auto callee = m.getOrInsertFunction(name, FunctionType::get(type, types, false));
+    cast<Function>(callee.getCallee())->setOnlyReadsMemory();
+    return b.CreateCall(callee, args);
+  };
+  auto rgba = StructType::get(ctx, {FixedVectorType::get(f32, 4), b.getInt8Ty()});
+  auto uint4 = StructType::get(ctx, {FixedVectorType::get(i32, 4), b.getInt8Ty()});
+  auto zero = ConstantFP::get(f32, 0.0);
+  auto one = ConstantFP::get(f32, 1.0);
+  auto z = b.getInt32(0);
+  auto blank = Constant::getNullValue(rgb);
+  Value *sum = blank;
+  for (unsigned j = 0; j < 2; ++j) {
+    Value *peak = nullptr;
+    for (unsigned k = 0; k < 6; ++k) {
+      auto tap = b.getInt32(j * 6 + k);
+      auto block = read("air.read_texture_2d_array.u.v4i32", uint4, {tap});
+      auto lane = b.CreateExtractElement(b.CreateExtractValue(block, 0), b.getInt32(1));
+      auto amount = read("air.convert.f.f32.u.i32", f32, {lane});
+      auto sample = read("air.sample_texture_2d_array.v4f32", rgba,
+                         {z, z, tap, z, b.getTrue(), z, b.getTrue(), zero, zero, z});
+      auto depth = b.CreateExtractElement(b.CreateExtractValue(sample, 0), z);
+      auto cmp = b.CreateFCmpOGT(depth, zero);
+      auto product = b.CreateFMul(b.CreateSelect(cmp, one, zero), amount);
+      Value *gate = b.CreateSelect(b.CreateFCmpOGT(fn->getArg(0), zero), one, zero);
+      if (mode == TileCase::Unbounded)
+        gate = fn->getArg(0);
+      if (mode == TileCase::Packed || mode == TileCase::PackedNaN) {
+        auto bit = b.getInt32(mode == TileCase::PackedNaN ? 0x7fc00000 : 0x3f800000);
+        auto bits = b.CreateSelect(cmp, ConstantVector::get({bit, bit}), ConstantVector::get({z, z}));
+        gate = b.CreateExtractElement(b.CreateBitCast(bits, FixedVectorType::get(f32, 2)), z);
+      }
+      auto value = b.CreateFMul(product, gate);
+      if (mode == TileCase::Escaping && j == 0 && k == 0)
+        sum = b.CreateInsertElement(sum, b.CreateBitCast(product, i32), z);
+      peak = peak ? read("air.fast_fmax.f32", f32, {peak, value}) : value;
+    }
+    Value *ref = b.CreateLoad(f32, b.CreateGEP(f32, fn->getArg(1), b.getInt32(j)));
+    if (mode == TileCase::UntrustedId)
+      ref = fn->getArg(0);
+    auto abs = read("air.fast_fabs.f32", f32, {b.CreateFSub(peak, ref)});
+    auto miss = b.CreateFCmpOGT(abs, mode == TileCase::BadCutoff ? one : zero);
+    auto insert = b.CreateInsertElement(PoisonValue::get(rgb), b.CreateSExt(miss, i32), z);
+    auto mask = b.CreateShuffleVector(b.CreateICmpEQ(insert, blank), ArrayRef<int>({0, 0, 0}));
+    auto tint = b.CreateVectorSplat(3, b.CreateBitCast(fn->getArg(0), i32));
+    auto output = b.CreateSelect(mask, tint, mode == TileCase::NonzeroFallback ? tint : blank);
+    sum = b.CreateAdd(output, sum);
+  }
+  b.CreateRet(sum);
+  if (mullion::sparse::guard(*fn) != 12 || verifyModule(m, &errs()))
+    return false;
+  unsigned scalar = 0, vector = 0;
+  for (auto &bb : *fn)
+    for (auto &phi : bb.phis()) {
+      scalar += phi.getType() == f32;
+      vector += phi.getType() == rgb;
+    }
+  bool accepted = mode == TileCase::Empty || mode == TileCase::Packed;
+  return accepted ? vector == 2 && !scalar : scalar == 12 && !vector;
+}
+
 enum class WeightCase { Disabled, Mask, TwoMasks, Unmasked, Nonbinary, PoisonBias, MinusZero, Color, NoNSZ, PartialColor, OtherUse, Derivative };
 
 static bool
@@ -180,6 +258,9 @@ test_conditions() {
     if (!matches({Condition::Nonpositive, x}, positive || exceptional) ||
         !matches({Condition::Zero, x}, bits != 0))
       return false;
+    uint32_t magnitude = bits & 0x7fffffffu;
+    if (!matches({Condition::Reference, x}, exceptional || magnitude < 0x3f800000u))
+      return false;
     for (unsigned lane = 0; lane < 3; ++lane) {
       Constant *coeff[3] = {one, one, one};
       coeff[lane] = x;
@@ -196,6 +277,12 @@ main() {
     std::fprintf(stderr, "Failed mask guard classification\n");
     return 1;
   }
+  for (auto mode : {TileCase::Empty, TileCase::Escaping, TileCase::Unbounded, TileCase::BadCutoff,
+                    TileCase::UntrustedId, TileCase::NonzeroFallback, TileCase::Packed, TileCase::PackedNaN})
+    if (!test_tile(mode)) {
+      std::fprintf(stderr, "Failed tile elimination case %d\n", int(mode));
+      return 1;
+    }
   for (auto mode : {WeightCase::Disabled, WeightCase::Mask, WeightCase::TwoMasks, WeightCase::Unmasked,
                     WeightCase::Nonbinary, WeightCase::PoisonBias, WeightCase::MinusZero,
                     WeightCase::Color, WeightCase::NoNSZ, WeightCase::PartialColor,

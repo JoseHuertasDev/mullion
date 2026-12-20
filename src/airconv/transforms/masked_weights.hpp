@@ -8,12 +8,18 @@ namespace mullion::sparse {
 inline bool binary_factor(llvm::Value *value);
 
 struct Condition {
-  enum Test { Zero, Nonpositive, Finite } test;
+  enum Test { Zero, Nonpositive, Finite, Reference } test;
   llvm::Value *value;
 
   llvm::Value *
   failed(llvm::IRBuilder<> &ir) const {
     using namespace llvm;
+    if (test == Reference) {
+      // Accept only finite reference magnitudes >= 1, from the current
+      // draw's constants. Excludes NaN, infinity and either signed zero.
+      auto bits = ir.CreateAnd(ir.CreateBitCast(value, ir.getInt32Ty()), ir.getInt32(0x7fffffff));
+      return ir.CreateOr(ir.CreateICmpULT(bits, ir.getInt32(0x3f800000)), ir.CreateICmpUGE(bits, ir.getInt32(0x7f800000)));
+    }
     if (test == Nonpositive) {
       // Positive encodings include +Inf and positive NaNs. The unsigned
       // upper range catches -Inf and negative NaNs. Test the bits so a

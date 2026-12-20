@@ -4,7 +4,9 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
-#include "masked_weights.hpp"
+#include "inactive_filters.hpp"
+#include "llvm/Support/raw_ostream.h"
+#include <atomic>
 
 namespace mullion::sparse {
 
@@ -114,6 +116,8 @@ guard(llvm::Function &f, bool masks_enabled = true, bool weights_enabled = false
   if (masks.size() < 4 && checks.empty())
     return 0;
 
+  const unsigned inactive_filters = inactive::extend(program, results, checks);
+
   // The continuation needs everything except the guarded results. Only
   // move instructions whose transitive users all lead to those results.
   SmallPtrSet<Instruction *, 32> needed, shared, prefix, branch;
@@ -195,8 +199,14 @@ guard(llvm::Function &f, bool masks_enabled = true, bool weights_enabled = false
       continue;
     auto phi = ir.CreatePHI(i->getType(), 2);
     i->replaceAllUsesWith(phi);
-    phi->addIncoming(ConstantFP::get(i->getType(), 0.0), &entry);
+    phi->addIncoming(Constant::getNullValue(i->getType()), &entry);
     phi->addIncoming(i, then);
+  }
+  if (inactive_filters) {
+    static std::atomic<unsigned> reports{0};
+    if (reports.fetch_add(1, std::memory_order_relaxed) < 8)
+      llvm::errs() << "mullion: inactive tile signature guards " << inactive_filters
+                   << " complete filters across " << masks.size() << " taps in " << f.getName() << "\n";
   }
   return count;
 }
