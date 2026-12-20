@@ -200,3 +200,5 @@ test('host_thunk32_args', find_program('python3', native : true),
 # the router's rules, every one of them, without a GPU or a Windows: the policy takes its input as an argument, so
 # precedence, the environment and the 32-bit rule are all reachable here
 test('host_router', executable('host_router', 'router.cpp', override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# OLLA lifetime-bounded transient resource planner (mullion_olla.hpp)
+test('host_olla', executable('host_olla', 'olla.cpp', override_options : ['cpp_std=c++20'], native : true), suite : 'host')

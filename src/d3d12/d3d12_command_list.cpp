@@ -31,6 +31,7 @@
 #include <cmath>
 #include "util_env.hpp"
 #include "d3d12_interfaces.hpp"
+#include "mullion_olla.hpp"
 #include "mullion_scaler.hpp"
 #include "config/config.hpp"
 
@@ -7814,6 +7815,242 @@ public:
     WMT::Reference<WMT::Texture> motion, depth;
     // persistent private staging textures sized to canonical scaler input bounds under DRS / padded render targets
     WMT::Reference<WMT::Texture> staging_color, staging_depth, staging_motion, staging_reactive;
+    // OLLA lifetime-planned transient placement pool backing the active upscale temporary textures
+    struct OllaTransientPool {
+      static constexpr size_t kSlotCount = size_t(olla::UpscaleSlot::Count);
+
+      struct ResidentHeap {
+        Com<MTLD3D12Device> device;
+        WMT::Reference<WMT::Heap> heap;
+        uint64_t capacity = 0;
+        ~ResidentHeap() {
+          if (device && heap)
+            device->UnregisterResidency(heap);
+        }
+      };
+
+      struct SlotRequest {
+        bool active = false;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        WMTPixelFormat format = WMTPixelFormatInvalid;
+        WMTTextureUsage usage = WMTTextureUsageShaderRead;
+        bool partial_subrect = false;
+
+        bool
+        SameDescriptor(const SlotRequest &other) const {
+          return active == other.active && width == other.width && height == other.height && format == other.format &&
+                 usage == other.usage;
+        }
+      };
+
+      std::shared_ptr<ResidentHeap> heap;
+      std::array<SlotRequest, kSlotCount> active_reqs{};
+      std::array<uint64_t, kSlotCount> placed_offsets{};
+      std::array<uint64_t, kSlotCount> placed_sizes{};
+      std::array<WMT::Reference<WMT::Texture>, kSlotCount> textures{};
+      bool using_heap = false;
+
+      static bool
+      Enabled() {
+        static const bool enabled = env::getEnvVar("MULLION_OLLA_UPSCALE") != "0";
+        return enabled;
+      }
+
+      static WMTTextureUsage
+      NormalizeUsage(WMTPixelFormat fmt, WMTTextureUsage usage) {
+        if (fmt == WMTPixelFormatRGBA16Float || fmt == WMTPixelFormatRG11B10Float || fmt == WMTPixelFormatRGBA32Float)
+          usage = WMTTextureUsage(usage | WMTTextureUsageShaderWrite);
+        return usage;
+      }
+
+      static WMTTextureInfo
+      MakeTextureInfo(const SlotRequest &req, bool placed) {
+        WMTTextureInfo info{};
+        info.type = WMTTextureType2D;
+        info.pixel_format = req.format;
+        info.width = req.width;
+        info.height = req.height;
+        info.depth = 1;
+        info.array_length = 1;
+        info.mipmap_level_count = 1;
+        info.sample_count = 1;
+        info.usage = NormalizeUsage(req.format, req.usage);
+        info.options = placed ? WMTResourceOptions(WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked)
+                              : WMTResourceStorageModePrivate;
+        return info;
+      }
+
+      WMT::Reference<WMT::Texture>
+      texture(olla::UpscaleSlot slot) const {
+        return textures[size_t(slot)];
+      }
+
+      std::shared_ptr<void>
+      activeHeap() const {
+        return using_heap ? std::static_pointer_cast<void>(heap) : std::shared_ptr<void>{};
+      }
+
+      bool
+      AllocateStandalone(MTLD3D12Device *device, const std::array<SlotRequest, kSlotCount> &reqs) {
+        std::array<WMT::Reference<WMT::Texture>, kSlotCount> next_textures{};
+        for (size_t i = 0; i < kSlotCount; ++i) {
+          if (!reqs[i].active)
+            continue;
+          if (!using_heap && active_reqs[i].SameDescriptor(reqs[i]) && textures[i]) {
+            next_textures[i] = textures[i];
+            continue;
+          }
+          WMTTextureInfo info = MakeTextureInfo(reqs[i], false);
+          next_textures[i] = device->GetMTLDevice().newTexture(info);
+          if (!next_textures[i])
+            return false;
+        }
+        heap.reset();
+        using_heap = false;
+        active_reqs = reqs;
+        placed_offsets.fill(0);
+        placed_sizes.fill(0);
+        textures = std::move(next_textures);
+        return true;
+      }
+
+      bool
+      Prepare(MTLD3D12Device *device, std::array<SlotRequest, kSlotCount> reqs) {
+        bool any_active = false;
+        size_t active_count = 0;
+        for (size_t i = 0; i < kSlotCount; ++i) {
+          if (reqs[i].active) {
+            reqs[i].usage = NormalizeUsage(reqs[i].format, reqs[i].usage);
+            any_active = true;
+            ++active_count;
+          }
+        }
+
+        // Fast path: identical active set already materialized.
+        bool same = true;
+        for (size_t i = 0; i < kSlotCount; ++i) {
+          if (!active_reqs[i].SameDescriptor(reqs[i]) || (reqs[i].active && !textures[i])) {
+            same = false;
+            break;
+          }
+        }
+        if (same)
+          return true;
+
+        if (!any_active) {
+          active_reqs = {};
+          placed_offsets.fill(0);
+          placed_sizes.fill(0);
+          for (auto &tex : textures)
+            tex = {};
+          return true;
+        }
+
+        if (!Enabled())
+          return AllocateStandalone(device, reqs);
+
+        std::array<olla::SlotFootprint, kSlotCount> footprints{};
+        std::array<WMTTextureInfo, kSlotCount> infos{};
+        for (size_t i = 0; i < kSlotCount; ++i) {
+          if (!reqs[i].active)
+            continue;
+          infos[i] = MakeTextureInfo(reqs[i], true);
+          WMTSizeAndAlign sa = device->GetMTLDevice().heapTextureSizeAndAlign(infos[i]);
+          if (sa.size == 0 || sa.align == 0)
+            return AllocateStandalone(device, reqs);
+          footprints[i] = {sa.size, sa.align};
+        }
+
+        auto plan = olla::PlanUpscaleTransients(footprints);
+        if (!plan.valid || plan.peak_bytes == 0)
+          return AllocateStandalone(device, reqs);
+
+        const uint64_t required_heap_size = align(plan.peak_bytes, uint64_t(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT));
+        if (required_heap_size < plan.peak_bytes)
+          return AllocateStandalone(device, reqs);
+
+        // Guard Apple Silicon depth/stencil lossless compression when a newly placed depth/stencil
+        // texture with partial DRS subrect blits would alias a byte range previously used by another format.
+        bool unsafe_depth_alias = false;
+        if (using_heap && heap) {
+          for (size_t i = 0; i < kSlotCount; ++i) {
+            if (!reqs[i].active || !reqs[i].partial_subrect || !DepthStencilPlanarFlags(reqs[i].format))
+              continue;
+            if (active_reqs[i].SameDescriptor(reqs[i]) && placed_offsets[i] == plan.offsets[i] && textures[i])
+              continue;
+            const uint64_t new_start = plan.offsets[i];
+            const uint64_t new_end = new_start + footprints[i].size;
+            for (size_t j = 0; j < kSlotCount; ++j) {
+              if (!active_reqs[j].active || placed_sizes[j] == 0)
+                continue;
+              const uint64_t old_start = placed_offsets[j];
+              const uint64_t old_end = old_start + placed_sizes[j];
+              if (new_start < old_end && old_start < new_end &&
+                  (!active_reqs[j].SameDescriptor(reqs[i]) || old_start != new_start)) {
+                unsafe_depth_alias = true;
+                break;
+              }
+            }
+            if (unsafe_depth_alias)
+              break;
+          }
+        }
+
+        const bool can_reuse_heap = using_heap && heap && heap->heap && !unsafe_depth_alias &&
+                                    heap->capacity >= required_heap_size &&
+                                    required_heap_size <= (std::numeric_limits<uint64_t>::max() / 2) &&
+                                    heap->capacity <= required_heap_size * 2;
+
+        std::shared_ptr<ResidentHeap> target_heap = can_reuse_heap ? heap : nullptr;
+        if (!target_heap) {
+          WMTHeapInfo heap_info{};
+          heap_info.size = required_heap_size;
+          heap_info.options =
+              WMTResourceOptions(WMTResourceStorageModePrivate | WMTResourceHazardTrackingModeUntracked);
+          heap_info.type = WMTHeapTypePlacement;
+          heap_info.sparse_page_size = device->GetSparsePageSize();
+          auto mtl_heap = device->GetMTLDevice().newHeap(heap_info);
+          if (!mtl_heap)
+            return AllocateStandalone(device, reqs);
+          target_heap = std::make_shared<ResidentHeap>();
+          target_heap->device = device;
+          target_heap->heap = std::move(mtl_heap);
+          target_heap->capacity = required_heap_size;
+          device->RegisterResidency(target_heap->heap);
+        }
+
+        std::array<WMT::Reference<WMT::Texture>, kSlotCount> next_textures{};
+        for (size_t i = 0; i < kSlotCount; ++i) {
+          if (!reqs[i].active)
+            continue;
+          if (can_reuse_heap && active_reqs[i].SameDescriptor(reqs[i]) && placed_offsets[i] == plan.offsets[i] &&
+              textures[i]) {
+            next_textures[i] = textures[i];
+            continue;
+          }
+          WMTTextureInfo info = infos[i];
+          next_textures[i] = target_heap->heap.newTexture(info, plan.offsets[i]);
+          if (!next_textures[i])
+            return AllocateStandalone(device, reqs);
+        }
+
+        heap = std::move(target_heap);
+        using_heap = true;
+        active_reqs = reqs;
+        for (size_t i = 0; i < kSlotCount; ++i) {
+          placed_offsets[i] = reqs[i].active ? plan.offsets[i] : 0;
+          placed_sizes[i] = reqs[i].active ? footprints[i].size : 0;
+        }
+        textures = std::move(next_textures);
+
+        Logger::debug(str::format(
+            "OLLA: upscale transient heap ", heap->capacity, " bytes (", active_count, " active slots, peak ",
+            plan.peak_bytes, " bytes, ", can_reuse_heap ? "reused" : "allocated", ")"
+        ));
+        return true;
+      }
+    } olla_pool;
     // what MetalFX's temporal scaler takes on the device, asked when the cache is made
     WMTFXTemporalScalerSupport support{};
     Rc<FrameInterpolator> interpolator;
@@ -8040,6 +8277,24 @@ public:
       return false;
     WMT::Texture color_tex = UpscaleView(color);
     WMT::Reference<WMT::Texture> staged_color;
+    {
+      std::array<UpscalerCache::OllaTransientPool::SlotRequest, size_t(olla::UpscaleSlot::Count)> reqs{};
+      if (clamp_spatial) {
+        const uint32_t copy_w = std::min(color->width(), in_w);
+        const uint32_t copy_h = std::min(color->height(), in_h);
+        reqs[size_t(olla::UpscaleSlot::SpatialColor)] = {
+            true, in_w, in_h, color_tex.pixelFormat(), WMTTextureUsageShaderRead, copy_w < in_w || copy_h < in_h,
+        };
+      }
+      if (!cache->olla_pool.Prepare(device_, reqs))
+        return false;
+      cache->depth = {};
+      cache->motion = {};
+      cache->staging_depth = {};
+      cache->staging_motion = {};
+      cache->staging_reactive = {};
+      cache->staging_color = cache->olla_pool.texture(olla::UpscaleSlot::SpatialColor);
+    }
     if (clamp_spatial) {
       if (!StageUpscaleInput(color, color_tex, cache->staging_color, in_w, in_h, color_tex.pixelFormat(), 0, 0,
                              std::min(color->width(), in_w), std::min(color->height(), in_h)))
@@ -8050,6 +8305,7 @@ public:
     auto pass = RecordUpscale();
     pass->spatial = cache->spatial;
     pass->staged_color = std::move(staged_color);
+    pass->transient_heap = cache->olla_pool.activeHeap();
     pass->color = color_tex;
     pass->output = UpscaleView(output);
     return true;
@@ -8267,44 +8523,6 @@ public:
             info.output_width, "x", info.output_height);
         return E_FAIL;
       }
-      cache->depth = {};
-      if (resize_depth) {
-        WMTTextureInfo depth_info{};
-        depth_info.type = WMTTextureType2D;
-        depth_info.pixel_format = WMTPixelFormatR32Float;
-        depth_info.width = scaler_in_w;
-        depth_info.height = scaler_in_h;
-        depth_info.depth = depth_info.array_length = depth_info.mipmap_level_count = depth_info.sample_count = 1;
-        depth_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
-        depth_info.options = WMTResourceStorageModePrivate;
-        cache->depth = device_->GetMTLDevice().newTexture(depth_info);
-        if (!cache->depth) {
-          cache->temporal = nullptr;
-          ERR("TemporalUpscale: no texture for depth at ", scaler_in_w, "x", scaler_in_h);
-          return E_OUTOFMEMORY;
-        }
-      }
-      cache->motion = {};
-      if (motion_pass) {
-        WMTTextureInfo motion_info{};
-        motion_info.type = WMTTextureType2D;
-        motion_info.pixel_format = WMTPixelFormatRG32Float;
-        motion_info.width = pass_width;
-        motion_info.height = pass_height;
-        motion_info.depth = 1;
-        motion_info.array_length = 1;
-        motion_info.mipmap_level_count = 1;
-        motion_info.sample_count = 1;
-        motion_info.usage = WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite;
-        motion_info.options = WMTResourceStorageModePrivate;
-        cache->motion = device_->GetMTLDevice().newTexture(motion_info);
-        if (!cache->motion) {
-          cache->temporal = nullptr;
-          cache->depth = {};
-          ERR("TemporalUpscale: no texture for motion vectors at ", pass_width, "x", pass_height);
-          return E_FAIL;
-        }
-      }
       cache->key = key;
       Logger::info(str::format(
           "MetalFX: temporal upscaling ", info.input_width, "x", info.input_height, " to ", info.output_width, "x",
@@ -8331,13 +8549,6 @@ public:
             pDesc->MotionVectorScaleX, ",", pDesc->MotionVectorScaleY, ", depth reversed ", pDesc->DepthReversed,
             ", motion at output resolution ", pDesc->MotionVectorInDisplayRes
         ));
-    }
-    // bring mismatched depth and motion inputs to the input resolution before MetalFX runs
-    if (resize_depth)
-      ConvertUpscaleInput(depth, UpscaleView(depth, depth_format), cache->depth, device_->resize_upscale_depth);
-    if (motion_pass) {
-      const float scale[2] = {pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY};
-      ConvertUpscaleInput(motion, UpscaleView(motion, motion_format), cache->motion, device_->downscale_motion, scale);
     }
 
     uint32_t color_x = ContentOffset(pDesc->ColorOffsetX, content_width, color->width());
@@ -8366,18 +8577,93 @@ public:
     uint32_t ry = reactive ? ContentOffset(pDesc->ReactiveMaskOffsetY, content_height, reactive->height()) : 0;
 
     WMT::Texture color_tex = UpscaleView(color);
+    const WMTPixelFormat color_fmt = color_tex.pixelFormat();
+    const bool float_color = color_fmt == WMTPixelFormatRGBA16Float || color_fmt == WMTPixelFormatRG11B10Float ||
+                             color_fmt == WMTPixelFormatRGBA32Float;
+    const bool need_color_sanitize = float_color && device_->sanitize_upscale_color;
+    const bool need_color_stage =
+        !need_color_sanitize && use_drs_staging &&
+        (color->width() != scaler_in_w || color->height() != scaler_in_h || color_x != 0 || color_y != 0);
+    const bool need_depth_stage =
+        use_drs_staging && !resize_depth &&
+        (depth->width() != scaler_in_w || depth->height() != scaler_in_h || depth_x != 0 || depth_y != 0);
+    const bool need_motion_stage =
+        !motion_pass &&
+        ((use_drs_staging && (motion->width() != motion_target_w || motion->height() != motion_target_h ||
+                              motion_x != 0 || motion_y != 0)) ||
+         (native_motion && (motion->width() > output->width() || motion->height() > output->height())));
+    const bool need_reactive_stage =
+        use_drs_staging && reactive &&
+        (reactive->width() != scaler_in_w || reactive->height() != scaler_in_h || rx != 0 || ry != 0);
+
+    // Plan and materialize all active transient upscale textures via OLLA in one placement heap.
+    {
+      std::array<UpscalerCache::OllaTransientPool::SlotRequest, size_t(olla::UpscaleSlot::Count)> reqs{};
+      if (need_color_sanitize || need_color_stage) {
+        reqs[size_t(olla::UpscaleSlot::TemporalColor)] = {
+            true,
+            scaler_in_w,
+            scaler_in_h,
+            color_fmt,
+            need_color_sanitize ? WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite)
+                                : WMTTextureUsageShaderRead,
+            content_width < scaler_in_w || content_height < scaler_in_h,
+        };
+      }
+      if (resize_depth) {
+        reqs[size_t(olla::UpscaleSlot::DepthConvert)] = {
+            true, scaler_in_w, scaler_in_h, WMTPixelFormatR32Float,
+            WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite), false,
+        };
+      } else if (need_depth_stage) {
+        reqs[size_t(olla::UpscaleSlot::DepthStage)] = {
+            true, scaler_in_w, scaler_in_h, depth_format, WMTTextureUsageShaderRead,
+            content_width < scaler_in_w || content_height < scaler_in_h,
+        };
+      }
+      if (motion_pass) {
+        reqs[size_t(olla::UpscaleSlot::MotionConvert)] = {
+            true, pass_width, pass_height, WMTPixelFormatRG32Float,
+            WMTTextureUsage(WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite), false,
+        };
+      } else if (need_motion_stage) {
+        reqs[size_t(olla::UpscaleSlot::MotionStage)] = {
+            true, motion_target_w, motion_target_h, motion_format, WMTTextureUsageShaderRead,
+            copy_mw < motion_target_w || copy_mh < motion_target_h,
+        };
+      }
+      if (need_reactive_stage) {
+        reqs[size_t(olla::UpscaleSlot::ReactiveStage)] = {
+            true, scaler_in_w, scaler_in_h, reactive_format, WMTTextureUsageShaderRead,
+            content_width < scaler_in_w || content_height < scaler_in_h,
+        };
+      }
+      if (!cache->olla_pool.Prepare(device_, reqs)) {
+        ERR("TemporalUpscale: failed to allocate OLLA transient textures");
+        return E_OUTOFMEMORY;
+      }
+      cache->depth = cache->olla_pool.texture(olla::UpscaleSlot::DepthConvert);
+      cache->motion = cache->olla_pool.texture(olla::UpscaleSlot::MotionConvert);
+      cache->staging_color = cache->olla_pool.texture(olla::UpscaleSlot::TemporalColor);
+      cache->staging_depth = cache->olla_pool.texture(olla::UpscaleSlot::DepthStage);
+      cache->staging_motion = cache->olla_pool.texture(olla::UpscaleSlot::MotionStage);
+      cache->staging_reactive = cache->olla_pool.texture(olla::UpscaleSlot::ReactiveStage);
+    }
+
+    // bring mismatched depth and motion inputs to the input resolution before MetalFX runs
+    if (resize_depth)
+      ConvertUpscaleInput(depth, UpscaleView(depth, depth_format), cache->depth, device_->resize_upscale_depth);
+    if (motion_pass) {
+      const float scale[2] = {pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY};
+      ConvertUpscaleInput(motion, UpscaleView(motion, motion_format), cache->motion, device_->downscale_motion, scale);
+    }
+
     WMT::Texture depth_tex = resize_depth ? WMT::Texture(cache->depth) : UpscaleView(depth, depth_format);
     WMT::Texture motion_tex = motion_pass ? WMT::Texture(cache->motion) : UpscaleView(motion, motion_format);
     WMT::Texture reactive_tex = UpscaleView(reactive, reactive_format);
     WMT::Reference<WMT::Texture> staged_color, staged_depth, staged_motion, staged_reactive;
 
-    const WMTPixelFormat color_fmt = color_tex.pixelFormat();
-    const bool float_color = color_fmt == WMTPixelFormatRGBA16Float || color_fmt == WMTPixelFormatRG11B10Float ||
-                             color_fmt == WMTPixelFormatRGBA32Float;
-    const bool need_color_stage =
-        use_drs_staging &&
-        (color->width() != scaler_in_w || color->height() != scaler_in_h || color_x != 0 || color_y != 0);
-    if (float_color &&
+    if (need_color_sanitize &&
         SanitizeUpscaleColor(color, color_tex, cache->staging_color, scaler_in_w, scaler_in_h, color_fmt, color_x,
                              color_y, content_width, content_height)) {
       staged_color = cache->staging_color;
@@ -8393,8 +8679,7 @@ public:
     }
 
     if (use_drs_staging || native_motion) {
-      if (use_drs_staging && !resize_depth &&
-          (depth->width() != scaler_in_w || depth->height() != scaler_in_h || depth_x != 0 || depth_y != 0)) {
+      if (need_depth_stage) {
         if (!StageUpscaleInput(depth, depth_tex, cache->staging_depth, scaler_in_w, scaler_in_h, depth_format, depth_x,
                                depth_y, content_width, content_height))
           return E_OUTOFMEMORY;
@@ -8402,10 +8687,7 @@ public:
         depth_tex = staged_depth;
         depth_x = depth_y = 0;
       }
-      if (!motion_pass &&
-          ((use_drs_staging && (motion->width() != motion_target_w || motion->height() != motion_target_h ||
-                                motion_x != 0 || motion_y != 0)) ||
-           (native_motion && (motion->width() > output->width() || motion->height() > output->height())))) {
+      if (need_motion_stage) {
         if (!StageUpscaleInput(motion, motion_tex, cache->staging_motion, motion_target_w, motion_target_h,
                                motion_format, motion_x, motion_y, copy_mw, copy_mh))
           return E_OUTOFMEMORY;
@@ -8413,8 +8695,7 @@ public:
         motion_tex = staged_motion;
         motion_x = motion_y = 0;
       }
-      if (use_drs_staging && reactive &&
-          (reactive->width() != scaler_in_w || reactive->height() != scaler_in_h || rx != 0 || ry != 0)) {
+      if (need_reactive_stage) {
         if (!StageUpscaleInput(reactive, reactive_tex, cache->staging_reactive, scaler_in_w, scaler_in_h,
                                reactive_format, rx, ry, content_width, content_height))
           return E_OUTOFMEMORY;
@@ -8433,6 +8714,7 @@ public:
     pass->staged_depth = std::move(staged_depth);
     pass->staged_motion = std::move(staged_motion);
     pass->staged_reactive = std::move(staged_reactive);
+    pass->transient_heap = cache->olla_pool.activeHeap();
     pass->temporal = cache->temporal;
     pass->color = color_tex;
     pass->output = UpscaleView(output);

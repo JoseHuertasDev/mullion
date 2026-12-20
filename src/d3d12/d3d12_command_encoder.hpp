@@ -23,6 +23,7 @@
 #include "mullion_command_constants.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include "mullion_context.hpp"
 
 namespace mullion {
@@ -79,6 +80,8 @@ struct UpscaleEncoderData : EncoderData {
   WMT::Texture color, output, depth, motion, exposure, reactive;
   WMT::Reference<WMT::Texture> converted_depth, converted_motion;
   WMT::Reference<WMT::Texture> staged_color, staged_depth, staged_motion, staged_reactive;
+  // keeps an OLLA placement heap registered in residency until GPU execution completes
+  std::shared_ptr<void> transient_heap;
   WMTFXTemporalScalerProps props;
   WMTFXDenoisedScaleArgs denoise;
   WMTFXFrameInterpolateArgs interpolate;
