@@ -207,3 +207,6 @@ test('host_router', executable('host_router', 'router.cpp', override_options : [
 test('host_olla', executable('host_olla', 'olla.cpp', override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # S3-FIFO bounded cache policy: small/main/ghost queues, byte budgets, in-use pinning and concurrent read hits
 test('host_s3fifo', executable('host_s3fifo', 's3fifo.cpp', override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+# virtual-texture tile page table: partial residency, differential UpdateTileMappings and CopyTileMappings
+test('host_tile_table', executable('host_tile_table', 'tile_table.cpp', override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')

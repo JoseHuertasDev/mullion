@@ -23,6 +23,7 @@
 #include "d3d12_descriptor_heap.hpp"
 #include "d3d12_device_interfaces.hpp"
 #include "d3d12_recording_arena.hpp"
+#include "d3d12_tile_table.hpp"
 #include "dxgi1_2.h"
 #include "dxgi_interfaces.h"
 #include "airconv_public.h"
@@ -236,8 +237,8 @@ public:
   virtual void ReleasePrivate() = 0;
   Rc<Texture> texture;
   Rc<Buffer> buffer;
-  // which of a reserved texture's tiles are mapped, as D3D12 numbers them (MTLD3D12CommandQueue::Settle)
-  std::vector<bool> mapped_tiles;
+  // virtual-texture page table tracking per-tile physical (heap_id, heap_tile) mappings and partial residency
+  TilePageTable tile_table;
   // a reserved texture whose Metal texture is not sparse, as Metal would keep nothing in some mips of the sparse one's
   // tail (MTLD3D12Device::SparseTailHolds): it holds all of its memory, and mapping its tiles changes nothing in Metal
   bool dense_tiles = false;
@@ -376,12 +377,21 @@ public:
   std::shared_ptr<void> memory;
   // a width whose Metal allocation fits in the same D3D placement units, at any valid offset
   std::atomic<UINT64> fitting_buffer_width{0};
+  // unique monotonic id for virtual-texture tile page tables (0 is reserved for NULL/unmapped)
+  uint64_t tile_heap_id = NextTileHeapId();
   // a heap of textures alone that the CPU never reaches is private, as its textures then are (Metal places only
   // resources of the heap's storage mode)
   bool private_storage = false;
 
   virtual void
   SetResidencyState(bool resident) {}
+
+private:
+  static uint64_t
+  NextTileHeapId() {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+  }
 };
 
 struct Reached {
@@ -1373,6 +1383,9 @@ public:
   // reached through a reserved buffer, and an aliasing barrier orders nothing a reserved buffer adds. it is never
   // false again, so false where a queue encodes a list means no mapping, on that queue or one it waited for, came first
   virtual bool SparseTilesMapped() = 0;
+  // marks that a reserved buffer tile is mapped immediately on queue submission so concurrent command list recording
+  // observes SparseTilesMapped() even while batched tile updates are queued on the held thread
+  virtual void MarkSparseTilesMapped() = 0;
   // a buffer placed in a heap of the application's memory (OpenExistingHeapFromAddress, a file mapping, a write watch
   // heap) is a Metal buffer of its own over those bytes, at a GPU address of its own: once two are alive, work may
   // reach one memory through two addresses, which an aliasing barrier orders as it does a reserved buffer's

@@ -180,7 +180,7 @@ public:
     if (!pResource || !Owns(pResource))
       return E_INVALIDARG;
     auto resource = static_cast<MTLD3D12Resource *>(pResource);
-    if (resource->feedback || !resource->mapped_tiles.empty())
+    if (resource->feedback || !resource->tile_table.empty())
       return E_INVALIDARG;
     if (resource->texture && resource->texture->current()) {
       auto allocation = resource->texture->current();
@@ -3333,6 +3333,11 @@ public:
   bool
   SparseTilesMapped() override {
     return sparse_tiles_mapped_.load(std::memory_order_acquire);
+  }
+
+  void
+  MarkSparseTilesMapped() override {
+    sparse_tiles_mapped_.store(true, std::memory_order_release);
   }
 
   void

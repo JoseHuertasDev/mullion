@@ -756,8 +756,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     std::vector<EncoderData *> recorded;
     std::vector<Com<MTLD3D12CommandAllocator>> allocators;
   };
+  struct TileMap {
+    std::vector<std::function<void(WMT::MTL4CommandQueue)>> updates;
+  };
   using Releases = std::vector<std::shared_ptr<void>>;
-  using HeldItem = std::variant<std::function<void()>, Execute, Releases>;
+  using HeldItem = std::variant<std::function<void()>, Execute, Releases, TileMap>;
   mullion::mutex held_mutex_;
   mullion::condition_variable held_changed_;
   std::deque<HeldItem> held_;
@@ -2218,6 +2221,16 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
           }
           held_.erase(held_.begin() + 1);
         }
+      } else if (auto *maps = std::get_if<TileMap>(&item)) {
+        // coalesce consecutive tile mapping updates into one Metal 4 synchronization window while preserving FIFO order
+        while (held_.size() > 1 && std::holds_alternative<TileMap>(held_[1])) {
+          auto &next = std::get<TileMap>(held_[1]);
+          maps->updates.insert(
+              maps->updates.end(), std::make_move_iterator(next.updates.begin()),
+              std::make_move_iterator(next.updates.end())
+          );
+          held_.erase(held_.begin() + 1);
+        }
       }
       lock.unlock();
       Trace("held work starts");
@@ -2228,6 +2241,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
           Commit(work.recorded, std::move(work.allocators), boundaries);
           if (profile_)
             diag::Write(diag::Line("span", "execute", work.recorded.size(), GetCurrentThreadId(), began, diag::Now() - began));
+        } else if constexpr (std::is_same_v<T, TileMap>) {
+          CommitTileMaps(work.updates);
         } else if constexpr (std::is_same_v<T, Releases>) {
           // destruction can reenter this queue, even when the work has already completed
           std::function<void()> keeps = [kept = std::move(work)] {};
@@ -2362,44 +2377,52 @@ private:
   Rc<Fence> mapped_;
   uint64_t mapping_value_ = 0;
 
-  // mapping work, in order with the queue's other work: held with it, so the caller goes on to what a held wait
-  // waits for. `update` owns what it names
+  // commit one or more consecutive tile-mapping updates inside a single Metal 4 synchronization window
+  void
+  CommitTileMaps(std::span<std::function<void(WMT::MTL4CommandQueue)>> updates) {
+    if (updates.empty())
+      return;
+    auto scope = StartCommitting();
+    if (!mapping_queue_) {
+      mapping_queue_ = device_->GetMTLDevice().newMTL4CommandQueue();
+      mapped_ = new Fence(device_->GetMTLDevice());
+    }
+    Trace("tile mappings: waits for the work before");
+    if (!scope.Settle())
+      return;
+    // nothing more reaches the GPU of a removed device (Gate::Run)
+    if (FAILED(device_->RemovedReason()))
+      return;
+    // the heaps it maps from must be resident by now, as for a command buffer
+    device_->CommitResidency();
+    TRACE_IN(Resource, "queue ", this, ": tile mapping ", mapping_value_ + 1, " made (", updates.size(),
+             " batched); queues: ", QueuesInFlight());
+    for (auto &update : updates)
+      update(mapping_queue_);
+    mapping_queue_.signalEvent(mapped_->sharedEvent(), ++mapping_value_);
+    Trace("tile mappings: waits for mapping ", mapping_value_);
+    mapped_->wait(mapping_value_);
+    // a GPU wait orders mapping memory across queues (Metal, Resource synchronization: events)
+    scope.Start();
+    if constexpr (Metal4)
+      if (!scope.inflight->cmdbuf)
+        return;
+    // a process that may be captured has only the CPU wait above: Metal's capture never sees the mapping queue's
+    // signal, so a captured command buffer waiting for it is never scheduled, and every queue stops behind it
+    static const bool capturable = env::getEnvVar("MTL_CAPTURE_ENABLED") == "1";
+    if (!capturable)
+      scope.inflight->cmdbuf.encodeWaitForEvent(mapped_->sharedEvent(), mapping_value_);
+    Trace("tile mappings: done");
+  }
+
+  // mapping work, in order with the queue's other work: held as a TileMap so consecutive UpdateTileMappings /
+  // CopyTileMappings calls coalesce into a single CommitTileMaps window. `update` owns what it names
   template <typename Update>
   void
   Map(Update &&update) {
-    auto work = [this, update = std::forward<Update>(update)] {
-      auto scope = StartCommitting();
-      if (!mapping_queue_) {
-        mapping_queue_ = device_->GetMTLDevice().newMTL4CommandQueue();
-        mapped_ = new Fence(device_->GetMTLDevice());
-      }
-      Trace("tile mappings: waits for the work before");
-      if (!scope.Settle())
-        return;
-      // nothing more reaches the GPU of a removed device (Gate::Run)
-      if (FAILED(device_->RemovedReason()))
-        return;
-      // the heaps it maps from must be resident by now, as for a command buffer
-      device_->CommitResidency();
-      TRACE_IN(Resource, "queue ", this, ": tile mapping ", mapping_value_ + 1, " made; queues: ", QueuesInFlight());
-      update(mapping_queue_);
-      mapping_queue_.signalEvent(mapped_->sharedEvent(), ++mapping_value_);
-      Trace("tile mappings: waits for mapping ", mapping_value_);
-      mapped_->wait(mapping_value_);
-      // a GPU wait orders mapping memory across queues (Metal, Resource synchronization: events)
-      scope.Start();
-      if constexpr (Metal4)
-        if (!scope.inflight->cmdbuf)
-          return;
-      // a process that may be captured has only the CPU wait above: Metal's capture never sees the mapping queue's
-      // signal, so a captured command buffer waiting for it is never scheduled, and every queue stops behind it
-      static const bool capturable = env::getEnvVar("MTL_CAPTURE_ENABLED") == "1";
-      if (!capturable)
-        scope.inflight->cmdbuf.encodeWaitForEvent(mapped_->sharedEvent(), mapping_value_);
-      Trace("tile mappings: done");
-    };
-    if (!Hold(work))
-      work();
+    TileMap batch;
+    batch.updates.emplace_back(std::forward<Update>(update));
+    Hold(std::move(batch), true);
   }
 
   // Metal lets go of the memory a resource's unmapped tiles had when the resource next has a tile mapped: until then
@@ -2415,10 +2438,9 @@ private:
         queue.updateMappings(buffer->buffer(), false, device_->SpareTile(), std::vector<WMTSparseBufferMapping>{
             {WMTSparseMappingModeMap, buffer->sparse_tile_count, 1, 0}});
       };
-    auto &mapped = resource->mapped_tiles;
-    auto bound = std::find(mapped.begin(), mapped.end(), true);
-    auto at = tiling.place(bound == mapped.end() ? 0 : bound - mapped.begin());
-    if (bound != mapped.end())
+    auto bound = resource->tile_table.first_mapped_tile();
+    auto at = tiling.place(bound.value_or(0));
+    if (bound.has_value())
       return [res = Com(resource), at](WMT::MTL4CommandQueue queue) {
         auto texture = res->texture->current()->texture();
         queue.copyMappings(texture, texture, true, std::vector<WMTSparseTextureMappingCopy>{
@@ -3211,66 +3233,93 @@ public:
         TRACE_IN(Resource, "  range ", range, ": flags ", range_flags ? uint32_t(range_flags[range]) : 0u, ", heap tile ",
                  heap_range_offsets ? heap_range_offsets[range] : 0u, ", tiles ",
                  range_tile_counts ? range_tile_counts[range] : 0u);
-    // D3D12's regions and heap ranges, walked tile by tile together, become Metal operations over runs of tiles along
-    // x with consecutive heap tiles. Metal applies them in order, so a tile named twice keeps the last mapping
+    // D3D12's regions and heap ranges are staged in exact order into the resource's virtual-texture page table
+    // (last writer wins on overlaps), diffed against current partial residency, and emitted as coalesced Metal runs.
     Tiling tiling(resource);
+    if (!tiling.total)
+      return;
+    auto *res = static_cast<MTLD3D12Resource *>(resource);
+    auto *mtl_heap = static_cast<MTLD3D12Heap *>(heap);
+    const uint64_t heap_id = mtl_heap ? mtl_heap->tile_heap_id : 0;
     D3D12_TILED_RESOURCE_COORDINATE coordinate{};
     D3D12_TILE_REGION_SIZE size{region_start_coordinates ? 1 : tiling.total};
     D3D12_TILE_RANGE_FLAGS range_flag = D3D12_TILE_RANGE_FLAG_NONE;
     UINT range_size = ~0u, range_offset = 0;
-    std::vector<WMTSparseTextureMapping> operations;
-    auto &mapped = static_cast<MTLD3D12Resource *>(resource)->mapped_tiles;
-    mapped.resize(tiling.texture ? tiling.total : 0);
+    auto session = res->tile_table.begin_update(tiling.total);
     for (UINT region = 0, region_tile = 0, range = 0, range_tile = 0; region < region_count && range < range_count;) {
       if (!range_tile) {
         range_flag = range_flags ? range_flags[range] : D3D12_TILE_RANGE_FLAG_NONE;
         // no counts: one range covers the regions, and several are a tile each
         range_size = range_tile_counts ? range_tile_counts[range] : range_count == 1 ? ~0u : 1;
         range_offset = heap_range_offsets ? heap_range_offsets[range] : 0;
+        if (!range_size) {
+          range++;
+          continue;
+        }
       }
       if (!region_tile) {
         coordinate = region_start_coordinates ? region_start_coordinates[region] : coordinate;
         size = region_sizes ? region_sizes[region] : size;
+        if (!size.NumTiles) {
+          region++;
+          continue;
+        }
       }
-      if (range_flag != D3D12_TILE_RANGE_FLAG_SKIP) {
+      if (!(range_flag & D3D12_TILE_RANGE_FLAG_SKIP)) {
         auto tile = tiling.index(coordinate, size, region_tile);
-        auto op = tiling.place(tile);
-        op.mode = range_flag == D3D12_TILE_RANGE_FLAG_NULL ? WMTSparseMappingModeUnmap : WMTSparseMappingModeMap;
-        if (tiling.texture)
-          mapped[tile] = op.mode == WMTSparseMappingModeMap;
-        op.heap_tile = range_flag == D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE ? range_offset : range_offset + range_tile;
-        auto *last = operations.empty() ? nullptr : &operations.back();
-        if (last && last->mode == op.mode && last->level == op.level && last->slice == op.slice &&
-            last->origin.y == op.origin.y && last->origin.z == op.origin.z &&
-            last->origin.x + last->size.width == op.origin.x &&
-            (op.mode == WMTSparseMappingModeUnmap || last->heap_tile + last->size.width == op.heap_tile))
-          last->size.width++;
-        else
-          operations.push_back(op);
+        const bool unmap = (range_flag & D3D12_TILE_RANGE_FLAG_NULL) || !heap_id;
+        const UINT heap_tile = (range_flag & D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE) ? range_offset : range_offset + range_tile;
+        session.set(tile, unmap ? 0 : heap_id, unmap ? 0 : heap_tile);
       }
       if (++range_tile == range_size)
         range++, range_tile = 0;
       if (++region_tile == size.NumTiles)
         region++, region_tile = 0;
     }
+    auto diff = session.finish([&](uint32_t tile) -> TilePlacement {
+      auto p = tiling.place(tile);
+      return {uint32_t(p.origin.x), uint32_t(p.origin.y), uint32_t(p.origin.z), uint32_t(p.level), uint32_t(p.slice)};
+    });
+    if (trace::On(trace::Resource) && diff.tiles_elided)
+      TRACE_IN(Resource, "queue ", this, ": UpdateTileMappings diff ", diff.tiles_changed, "/", diff.tiles_examined,
+               " tiles (", diff.ops.size(), " ops, resident ", res->tile_table.resident_tiles(), "/",
+               res->tile_table.total_tiles(), ")");
     // a texture with all its memory has nothing to map in Metal (MTLD3D12Resource::dense_tiles)
-    if (operations.empty() || static_cast<MTLD3D12Resource *>(resource)->dense_tiles)
+    if (diff.ops.empty() || res->dense_tiles)
       return;
+    if (!tiling.texture && diff.any_mapped)
+      device_->MarkSparseTilesMapped();
     std::function<void(WMT::MTL4CommandQueue)> settle = [](auto) {};
-    if (operations.back().mode == WMTSparseMappingModeUnmap)
-      settle = Settle(tiling, static_cast<MTLD3D12Resource *>(resource));
-    Map([this, texture = tiling.texture, res = Com(static_cast<MTLD3D12Resource *>(resource)), settle = std::move(settle),
-         heap = Com(static_cast<MTLD3D12Heap *>(heap)), operations = std::move(operations)](WMT::MTL4CommandQueue queue) {
-      WMT::Object heap_handle = heap != nullptr ? heap->heap : WMT::Heap{};
-      if (texture) {
+    if (diff.needs_settle)
+      settle = Settle(tiling, res);
+    if (tiling.texture) {
+      std::vector<WMTSparseTextureMapping> operations;
+      operations.reserve(diff.ops.size());
+      for (const auto &op : diff.ops)
+        operations.push_back({
+            op.map ? WMTSparseMappingModeMap : WMTSparseMappingModeUnmap,
+            {op.x, op.y, op.z},
+            {op.width, 1, 1},
+            op.level,
+            op.slice,
+            op.heap_tile,
+        });
+      Map([res = Com(res), settle = std::move(settle), heap = Com(mtl_heap),
+           operations = std::move(operations)](WMT::MTL4CommandQueue queue) {
+        WMT::Object heap_handle = heap != nullptr ? heap->heap : WMT::Heap{};
         queue.updateMappings(res->texture->current()->texture(), true, heap_handle, operations);
         settle(queue);
-        return;
-      }
-      // a buffer's tiles are its x
-      std::vector<WMTSparseBufferMapping> ranges;
-      for (auto &op : operations)
-        ranges.push_back({op.mode, op.origin.x, op.size.width, op.heap_tile});
+      });
+      return;
+    }
+    // a buffer's tiles are its x
+    std::vector<WMTSparseBufferMapping> ranges;
+    ranges.reserve(diff.ops.size());
+    for (const auto &op : diff.ops)
+      ranges.push_back({op.map ? WMTSparseMappingModeMap : WMTSparseMappingModeUnmap, op.x, op.width, op.heap_tile});
+    Map([this, res = Com(res), settle = std::move(settle), heap = Com(mtl_heap),
+         ranges = std::move(ranges)](WMT::MTL4CommandQueue queue) {
+      WMT::Object heap_handle = heap != nullptr ? heap->heap : WMT::Heap{};
       queue.updateMappings(res->buffer->current()->buffer(), false, heap_handle, ranges);
       settle(queue);
       device_->UpdateSparseBufferMappings(res->buffer->current(), ranges);
@@ -3284,48 +3333,67 @@ public:
   ) {
     TRACE_IN(Resource, "queue ", this, ": CopyTileMappings from ", src_resource, " to ", dst_resource, ", ",
              region_size ? region_size->NumTiles : 0u, " tiles, flags ", uint32_t(flags));
+    if (!region_size || !region_size->NumTiles)
+      return;
     Tiling source(src_resource), destination(dst_resource);
     if (source.texture != destination.texture) {
       ERR("CopyTileMappings: Metal copies mappings between buffers or between textures only");
       return;
     }
-    std::vector<WMTSparseTextureMappingCopy> operations;
-    auto src = static_cast<MTLD3D12Resource *>(src_resource), dst = static_cast<MTLD3D12Resource *>(dst_resource);
-    src->mapped_tiles.resize(source.texture ? source.total : 0);
-    dst->mapped_tiles.resize(source.texture ? destination.total : 0);
-    const auto mapped = src->mapped_tiles;
-    bool unmaps = false;
-    for (UINT n = 0; n < region_size->NumTiles; n++) {
-      auto from_tile = source.index(*src_region_start_coordinate, *region_size, n);
-      auto to_tile = destination.index(*dst_region_start_coordinate, *region_size, n);
-      auto from = source.place(from_tile), to = destination.place(to_tile);
-      operations.push_back({from.origin, from.size, from.level, from.slice, to.origin, to.level, to.slice});
-      if (source.texture)
-        unmaps |= !(dst->mapped_tiles[to_tile] = mapped[from_tile]);
-    }
-    // regions of one resource may overlap, with the result of a copy through a temporary one. Metal copies the tiles
-    // in order, so a copy to later tiles goes from its last tile back, as memmove does
-    if (src_resource == dst_resource && region_size->NumTiles &&
-        destination.index(*dst_region_start_coordinate, *region_size, 0) >
-            source.index(*src_region_start_coordinate, *region_size, 0))
-      std::reverse(operations.begin(), operations.end());
-    // nor between textures of which either has all its memory: such a texture keeps its own
-    if (src->dense_tiles || dst->dense_tiles)
+    if (!source.total || !destination.total)
       return;
-    // a copy of a tile that is not mapped unmaps; which of a buffer's are is not kept here
+    auto src = static_cast<MTLD3D12Resource *>(src_resource), dst = static_cast<MTLD3D12Resource *>(dst_resource);
+    auto diff = TilePageTable::plan_copy(
+        src->tile_table, source.total, dst->tile_table, destination.total, region_size->NumTiles,
+        [&](uint32_t n) { return source.index(*src_region_start_coordinate, *region_size, n); },
+        [&](uint32_t n) { return destination.index(*dst_region_start_coordinate, *region_size, n); },
+        [&](uint32_t tile) -> TilePlacement {
+          auto p = source.place(tile);
+          return {uint32_t(p.origin.x), uint32_t(p.origin.y), uint32_t(p.origin.z), uint32_t(p.level), uint32_t(p.slice)};
+        },
+        [&](uint32_t tile) -> TilePlacement {
+          auto p = destination.place(tile);
+          return {uint32_t(p.origin.x), uint32_t(p.origin.y), uint32_t(p.origin.z), uint32_t(p.level), uint32_t(p.slice)};
+        }
+    );
+    if (trace::On(trace::Resource) && diff.tiles_elided)
+      TRACE_IN(Resource, "queue ", this, ": CopyTileMappings diff ", diff.tiles_changed, "/", diff.tiles_examined,
+               " tiles (", diff.ops.size(), " ops, dst resident ", dst->tile_table.resident_tiles(), "/",
+               dst->tile_table.total_tiles(), ")");
+    // nor between textures of which either has all its memory: such a texture keeps its own
+    if (diff.ops.empty() || src->dense_tiles || dst->dense_tiles)
+      return;
+    if (!source.texture && dst->tile_table.resident_tiles())
+      device_->MarkSparseTilesMapped();
     std::function<void(WMT::MTL4CommandQueue)> settle = [](auto) {};
-    if (unmaps || !source.texture)
+    if (diff.any_unmapped)
       settle = Settle(destination, dst);
-    Map([this, texture = source.texture, src = Com(src), dst = Com(dst), settle = std::move(settle),
-         operations = std::move(operations)](WMT::MTL4CommandQueue queue) {
-      if (texture) {
+    if (source.texture) {
+      std::vector<WMTSparseTextureMappingCopy> operations;
+      operations.reserve(diff.ops.size());
+      for (const auto &op : diff.ops)
+        operations.push_back({
+            {op.src_x, op.src_y, op.src_z},
+            {op.width, 1, 1},
+            op.src_level,
+            op.src_slice,
+            {op.dst_x, op.dst_y, op.dst_z},
+            op.dst_level,
+            op.dst_slice,
+        });
+      Map([src = Com(src), dst = Com(dst), settle = std::move(settle),
+           operations = std::move(operations)](WMT::MTL4CommandQueue queue) {
         queue.copyMappings(src->texture->current()->texture(), dst->texture->current()->texture(), true, operations);
         settle(queue);
-        return;
-      }
-      std::vector<WMTSparseBufferMappingCopy> ranges;
-      for (auto &op : operations)
-        ranges.push_back({op.origin.x, 1, op.destination_origin.x});
+      });
+      return;
+    }
+    std::vector<WMTSparseBufferMappingCopy> ranges;
+    ranges.reserve(diff.ops.size());
+    for (const auto &op : diff.ops)
+      ranges.push_back({op.src_x, op.width, op.dst_x});
+    Map([this, src = Com(src), dst = Com(dst), settle = std::move(settle),
+         ranges = std::move(ranges)](WMT::MTL4CommandQueue queue) {
       queue.copyMappings(src->buffer->current()->buffer(), dst->buffer->current()->buffer(), false, ranges);
       settle(queue);
       device_->CopySparseBufferMappings(src->buffer->current(), dst->buffer->current(), ranges);
