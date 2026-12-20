@@ -18,7 +18,7 @@ main() {
     for (int i = 0; i < 120; ++i) {
       now += dt;
       double due = bw_pacing_next(&p, now);
-      if (due < now || due > now + fmin(dt, 0.024) + 1e-9 || due <= last)
+      if (due < now || due > now + fmin(dt, 0.022) + 1e-9 || due <= last)
         return 3;
       if (dt == 0.008 && due != now)
         return 7;
@@ -35,7 +35,7 @@ main() {
     double dt = i % 12 == 10 ? 0.042 : i % 12 == 11 ? 0.054 : 0.027;
     now += dt;
     double due = bw_pacing_next(&p, now);
-    if (due < now || due > now + 0.024 + 1e-9 || due <= last)
+    if (due < now || due > now + 0.022 + 1e-9 || due <= last)
       return 5;
     if (i >= 24)
       worst = fmax(worst, due - last);
@@ -56,7 +56,7 @@ main() {
     now += (i < 80 ? 0.050 : 0.008);
     double previous = p.due;
     double due = bw_pacing_next(&p, now);
-    if (due <= previous || due < now || due > now + 0.024 + 1e-9 || (i > 160 && due != now))
+    if (due <= previous || due < now || due > now + 0.022 + 1e-9 || (i > 160 && due != now))
       return 9;
   }
   printf("passed: bounded presentation and recovery, worst interval %.2f ms\n", worst * 1000);
