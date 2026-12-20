@@ -2633,9 +2633,12 @@ AIRCONV_API int SM50Compile(
     if ((common->flags & SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS) && common->simd_width == 32) {
       // A failed proof or an unverified rewrite leaves the original module intact.
       auto guarded = llvm::CloneModule(*c.module);
-      if (mullion::spheres::prune(*guarded)) {
+      auto group = ((mullion::dxbc::SM50ShaderInternal *)pShader)->threadgroup_size;
+      bool clustered = false;
+      if (mullion::spheres::prune(*guarded, 2, group, &clustered)) {
         c.module = std::move(guarded);
-        llvm::errs() << "mullion: SIMD sphere bounds in " << FunctionName << "\n";
+        llvm::errs() << (clustered ? "mullion: occupied XYZ cluster in " : "mullion: SIMD sphere bounds in ")
+                     << FunctionName << "\n";
       }
     }
     if (auto *pixel = c.module->getFunction(FunctionName);

@@ -37,7 +37,34 @@ inline bool uniform(Value *v, PHINode *index, SmallPtrSetImpl<Value *> &seen) {
   return true;
 }
 
-inline bool prune(Module &m, unsigned axes = 2) {
+// A group with a single Z slice supplies its own depth bin. Only trust the
+// declared shape for a direct grid position, never for a transformed index,
+// e.g. an indirect dispatch offset or an arbitrary coordinate from a buffer.
+inline bool gridPosition(Module &m, Function *f, Value *v) {
+  auto arg = dyn_cast<Argument>(v);
+  auto kernel = m.getNamedMetadata("air.kernel");
+  if (!arg || arg->getParent() != f || !kernel || kernel->getNumOperands() != 1)
+    return false;
+  auto entry = kernel->getOperand(0);
+  if (entry->getNumOperands() < 3)
+    return false;
+  auto fn = dyn_cast_or_null<ValueAsMetadata>(entry->getOperand(0));
+  auto inputs = dyn_cast_or_null<MDNode>(entry->getOperand(2));
+  if (!fn || fn->getValue() != f || !inputs)
+    return false;
+  for (auto &op : inputs->operands()) {
+    auto node = dyn_cast_or_null<MDNode>(op.get());
+    if (!node || node->getNumOperands() < 2)
+      continue;
+    auto id = mdconst::dyn_extract_or_null<ConstantInt>(node->getOperand(0));
+    auto kind = dyn_cast_or_null<MDString>(node->getOperand(1));
+    if (id && id->equalsInt(arg->getArgNo()) && kind && kind->getString() == "air.thread_position_in_grid")
+      return true;
+  }
+  return false;
+}
+
+inline bool prune(Module &m, unsigned axes = 2, const uint32_t *groupSize = nullptr, bool *clustered = nullptr) {
   auto f = m.getFunction("cs_main");
   if (!f || f->empty() || f->arg_empty() || f->size() > 256 || !axes || axes > 3)
     return false;
@@ -185,11 +212,6 @@ inline bool prune(Module &m, unsigned axes = 2) {
   DenseMap<Value *, Value *> map;
   map[i] = b.CreateSelect(valid, lane, b.getInt32(0));
   auto mapped = [&](Value *v) { auto copy = map.lookup(v); return copy ? copy : v; };
-  for (auto &bb : *f)
-    if (dt.dominates(body, &bb))
-      for (auto &inst : bb)
-        if (named(&inst, "air.write_texture_3d.v4f32"))
-          return false;
   for (auto &ins : *body) {
     if (ins.isTerminator() || &ins == fma || named(&ins, "air.dot.v3f32") || isa<FCmpInst>(ins))
       continue;
@@ -205,14 +227,32 @@ inline bool prune(Module &m, unsigned axes = 2) {
   // uint3 converted to float plus 0.5 is strictly positive. Its bitwise
   // extrema are the floating point extrema. Membership never depends on
   // Apple's lane-to-coordinate mapping or inactive lanes at a grid edge.
+  auto conversion = cast<CallInst>(coords->getOperand(0));
+  auto tid = conversion->getArgOperand(0);
+  bool cluster = axes == 2 && groupSize && groupSize[2] == 1 && groupSize[0] &&
+                 groupSize[0] <= 32 && !(groupSize[0] & (groupSize[0] - 1)) && gridPosition(m, f, tid);
   Value *lo = pos, *hi = pos;
+  if (cluster) {
+    // The occupied cluster spans this group's X interval, just the active
+    // rows in Y and exactly one depth in Z. Grid X starts at a multiple of
+    // the group's power-of-two width. Bound it before converting to float.
+    auto x = b.CreateExtractElement(tid, b.getInt32(0));
+    auto mask = b.getInt32(groupSize[0] - 1);
+    auto endpoint = [&](Value *xEnd) {
+      auto corner = b.CreateInsertElement(tid, xEnd, b.getInt32(0));
+      auto point = b.CreateCall(conversion->getCalledFunction(), {corner});
+      return b.CreateFAdd(point, offset);
+    };
+    lo = endpoint(b.CreateAnd(x, b.CreateNot(mask)));
+    hi = endpoint(b.CreateOr(x, mask));
+  }
   Value *safe = b.CreateAnd(valid, b.CreateICmpULT(absBits(mapped(radius)), b.getInt32(0x49800000)));
   for (unsigned k = 0; k != 3; k++) {
     auto small = [&](Value *v) {
       return b.CreateICmpULT(absBits(b.CreateExtractElement(v, k)), b.getInt32(0x49800000));
     };
     safe = b.CreateAnd(safe, b.CreateAnd(small(scale), small(mapped(neg))));
-    if (k + axes < 3)
+    if (cluster ? k != 1 : k + axes < 3)
       continue;
     auto packed = bits(b.CreateExtractElement(pos, k));
     lo = b.CreateInsertElement(lo, b.CreateBitCast(simd("air.simd_min.u.i32", packed), f32), k);
@@ -220,18 +260,33 @@ inline bool prune(Module &m, unsigned axes = 2) {
   }
   auto d0 = b.CreateCall(fma->getCalledFunction(), {lo, scale, mapped(neg)});
   auto d1 = b.CreateCall(fma->getCalledFunction(), {hi, scale, mapped(neg)});
-  // On each axis a common scale and center make the FMA monotone. Both
-  // interval ends must lie on the same side, strictly beyond an expanded
-  // radius. Finite bounded operands prevent an invalid or overflowing dot.
+  // On each axis a common scale and center make the FMA monotone.
+  // Retain the expanded radius and absolute floor of the slab test.
+  // Bounded finite operands prevent an invalid or overflowing dot.
   auto limit = b.CreateFAdd(b.CreateFMul(b.CreateBitCast(absBits(mapped(radius)), f32), ConstantFP::get(f32, 1.125)),
                            ConstantFP::get(f32, 1.0e-7));
   Value *outside = b.getFalse();
-  for (unsigned k = 3 - axes; k < 3; k++) {
+  Value *nearest = Constant::getNullValue(pos->getType());
+  for (unsigned k = cluster ? 0 : 3 - axes; k < 3; k++) {
     auto a = b.CreateExtractElement(d0, k);
     auto z = b.CreateExtractElement(d1, k);
     auto sign = b.CreateICmpSGE(b.CreateXor(bits(a), bits(z)), b.getInt32(0));
-    auto far = [&](Value *v) { return b.CreateICmpUGT(absBits(v), bits(limit)); };
-    outside = b.CreateOr(outside, b.CreateAnd(sign, b.CreateAnd(far(a), far(z))));
+    if (cluster) {
+      // Minimum point-to-box distance. Opposite signs place the center
+      // inside the interval. Otherwise use its nearer endpoint, including
+      // when the scale is negative. Keep all spheres touching the box.
+      auto left = absBits(a), right = absBits(z);
+      auto nearBits = b.CreateSelect(b.CreateICmpULT(left, right), left, right);
+      auto distance = b.CreateBitCast(b.CreateSelect(sign, nearBits, b.getInt32(0)), f32);
+      nearest = b.CreateInsertElement(nearest, distance, k);
+    } else {
+      auto far = [&](Value *v) { return b.CreateICmpUGT(absBits(v), bits(limit)); };
+      outside = b.CreateOr(outside, b.CreateAnd(sign, b.CreateAnd(far(a), far(z))));
+    }
+  }
+  if (cluster) {
+    auto distance2 = b.CreateCall(m.getFunction("air.dot.v3f32"), {nearest, nearest});
+    outside = b.CreateFCmpOGT(distance2, b.CreateFMul(limit, limit));
   }
   auto bit = b.CreateShl(b.getInt32(1), b.CreateAnd(lane, b.getInt32(31)));
   auto skipMask = simd("air.simd_or.u.i32", b.CreateSelect(b.CreateAnd(safe, outside), bit, b.getInt32(0)));
@@ -254,6 +309,10 @@ inline bool prune(Module &m, unsigned axes = 2) {
   auto pick = b.CreateSelect(b.CreateICmpULT(i, b.getInt32(32)), next, i);
   for (auto u : users)
     u->set(pick);
-  return !verifyModule(m, &errs());
+  if (verifyModule(m, &errs()))
+    return false;
+  if (clustered)
+    *clustered = cluster;
+  return true;
 }
 } // namespace mullion::spheres
