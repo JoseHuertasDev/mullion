@@ -161,24 +161,28 @@ main(int argc, char **argv) {
   if (!enable || !totals)
     return printf("failed: missing WineMetal diagnostics\n"), 1;
   enable();
-  // the Metal pipelines made since the last count
-  auto made = [&] {
-    static WMTDiagCall calls[WMTUnixCallCount];
-    totals(calls, WMTUnixCallCount);
-    uint64_t count = 0;
-    for (auto &[number, ticks, name] : calls)
-      if (name && !strcmp(name, "MTLDevice_newRenderPipelineState"))
-        count += number;
-    return count;
-  };
-  made();
+  static WMTDiagCall calls[WMTUnixCallCount];
+  totals(calls, WMTUnixCallCount);
   auto held = pipeline();
   // An archive hit stays lazy until the first draw. Count the whole sequence, including any compile queued
   // by the pipeline creation and any variant requested when the sampler becomes visible.
   sampler();
   expect(draw(held.Get()) == 7, "the second device's draw");
-  auto count = made();
-  printf("Metal pipeline creations: %llu\n", (unsigned long long)count);
-  expect(count == 1, "%llu Metal pipelines made for it, want the archive's one", (unsigned long long)count);
+  totals(calls, WMTUnixCallCount);
+  unsigned long long attempts = 0, functions = 0;
+  for (auto &[number, ticks, name] : calls) {
+    if (name && !strcmp(name, "MTLDevice_newRenderPipelineState"))
+      attempts += number;
+    if (name && !strcmp(name, "MTLLibrary_newFunction"))
+      functions += number;
+  }
+  printf("Metal pipeline calls: %llu, shader functions: %llu\n", attempts, functions);
+  // Shader instrumentation can reject a cached binary. Archived then retries the same descriptor without
+  // the archive. In either case, only the original vertex and pixel functions may have been requested.
+  char validation[2];
+  bool instrumented = GetEnvironmentVariableA("MTL_SHADER_VALIDATION", validation, sizeof(validation)) == 1 &&
+                      validation[0] == '1';
+  expect(functions == 2, "%llu functions, want one vertex and one pixel function", functions);
+  expect(attempts == 1 || (attempts == 2 && instrumented), "%llu render pipeline calls for the archived draw", attempts);
   return verdict();
 }
