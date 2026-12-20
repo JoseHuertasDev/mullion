@@ -1,7 +1,5 @@
 #pragma once
 
-#include <atomic>
-
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/VectorUtils.h"
@@ -136,7 +134,7 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
   // Mesa's AGX preamble separates the cost of materializing a result
   // from the cost of rebuilding it. Treat scalar permutations as moves.
   DenseMap<Value *, std::pair<unsigned, unsigned>> slots;
-  unsigned used = 0, saved = 0, guarded = 0;
+  unsigned used = 0;
   for (auto &i : instructions(fn)) {
     if (!per.count(&i) || !any_of(i.users(), [&](auto *u) { return varying.count(u); }))
       continue;
@@ -179,7 +177,6 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
         if (all_of(lanes, [&](Value *v) { return slots.count(v); })) {
           for (auto v : lanes)
             field.reuse.push_back(slots.lookup(v));
-          saved += size;
           size = 0;
         } else {
           for (unsigned k = 0; k < size; ++k)
@@ -249,7 +246,6 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
     for (auto i : candidates) {
       unsigned width = llvm::cast<FixedVectorType>(i->getType())->getNumElements();
       fields.push_back({i, used++, 1, width, false, join});
-      ++guarded;
     }
   }
 
@@ -371,16 +367,6 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
     return false;
   if (verifyModule(module, &out))
     return false;
-  if (!producer && (saved || guarded)) {
-    static std::atomic_flag reported{};
-    if (!reported.test_and_set(std::memory_order_relaxed))
-      llvm::errs() << "mullion: Mesa preamble, " << saved << " reused lanes, " << guarded << " guarded exports\n";
-  }
-  if (!producer && samples) {
-    static std::atomic_flag reported{};
-    if (!reported.test_and_set(std::memory_order_relaxed))
-      llvm::errs() << "mullion: Spire split, " << samples << " VS samples, " << used << " instance words\n";
-  }
   return true;
 }
 }

@@ -6,8 +6,6 @@
 #include "llvm/IR/Module.h"
 #include "inactive_filters.hpp"
 #include "llvm/Support/raw_ostream.h"
-#include <atomic>
-
 namespace mullion::sparse {
 
 // Only an explicit level is allowed. The same AIR operation with a false
@@ -116,7 +114,7 @@ guard(llvm::Function &f, bool masks_enabled = true, bool weights_enabled = false
   if (masks.size() < 4 && checks.empty())
     return 0;
 
-  const unsigned inactive_filters = inactive::extend(program, results, checks);
+  inactive::extend(program, results, checks);
 
   // The continuation needs everything except the guarded results. Only
   // move instructions whose transitive users all lead to those results.
@@ -201,12 +199,6 @@ guard(llvm::Function &f, bool masks_enabled = true, bool weights_enabled = false
     i->replaceAllUsesWith(phi);
     phi->addIncoming(Constant::getNullValue(i->getType()), &entry);
     phi->addIncoming(i, then);
-  }
-  if (inactive_filters) {
-    static std::atomic<unsigned> reports{0};
-    if (reports.fetch_add(1, std::memory_order_relaxed) < 8)
-      llvm::errs() << "mullion: inactive tile signature guards " << inactive_filters
-                   << " complete filters across " << masks.size() << " taps in " << f.getName() << "\n";
   }
   return count;
 }

@@ -143,8 +143,6 @@ simplify(Function &f) {
       }
     }
   }
-  if (count)
-    llvm::errs() << "mullion: " << count << " interval simplifications in " << f.getName() << "\n";
   return count;
 }
 

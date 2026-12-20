@@ -64,7 +64,7 @@ inline bool gridPosition(Module &m, Function *f, Value *v) {
   return false;
 }
 
-inline bool prune(Module &m, unsigned axes = 2, const uint32_t *groupSize = nullptr, bool *clustered = nullptr) {
+inline bool prune(Module &m, unsigned axes = 2, const uint32_t *groupSize = nullptr) {
   auto f = m.getFunction("cs_main");
   if (!f || f->empty() || f->arg_empty() || f->size() > 256 || !axes || axes > 3)
     return false;
@@ -311,8 +311,6 @@ inline bool prune(Module &m, unsigned axes = 2, const uint32_t *groupSize = null
     u->set(pick);
   if (verifyModule(m, &errs()))
     return false;
-  if (clustered)
-    *clustered = cluster;
   return true;
 }
 } // namespace mullion::spheres

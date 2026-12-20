@@ -2626,35 +2626,29 @@ AIRCONV_API int SM50Compile(
     if ((common->flags & SM50_SHADER_FLAG_REUSE_TEXEL_ROWS) &&
         c.module->getFunction("air.read_texture_buffer_1d.v4f32")) {
       auto candidate = llvm::CloneModule(*c.module);
-      if (unsigned count = mullion::texel::reuse(*candidate)) {
+      if (mullion::texel::reuse(*candidate)) {
         c.module = std::move(candidate);
-        llvm::errs() << "mullion: " << count << " repeated texel groups in " << FunctionName << "\n";
       }
     }
     if ((common->flags & SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS) && common->simd_width == 32) {
       // A failed proof or an unverified rewrite leaves the original module intact.
       auto guarded = llvm::CloneModule(*c.module);
       auto group = ((mullion::dxbc::SM50ShaderInternal *)pShader)->threadgroup_size;
-      bool clustered = false;
-      if (mullion::spheres::prune(*guarded, 2, group, &clustered)) {
+      if (mullion::spheres::prune(*guarded, 2, group))
         c.module = std::move(guarded);
-        llvm::errs() << (clustered ? "mullion: occupied XYZ cluster in " : "mullion: SIMD sphere bounds in ")
-                     << FunctionName << "\n";
-      }
     }
     if (auto *pixel = c.module->getFunction(FunctionName);
         pixel && (common->flags & SM50_SHADER_FLAG_UNIFORM_CASES) && pixel->size() >= 10 && pixel->size() <= 34) {
       auto candidate = llvm::CloneModule(*c.module);
-      if (unsigned count = mullion::uniform_cases::convert(*candidate->getFunction(FunctionName)))
+      if (mullion::uniform_cases::convert(*candidate->getFunction(FunctionName)))
         if (!llvm::verifyModule(*candidate)) {
           c.module = std::move(candidate);
-          llvm::errs() << "mullion: " << count << " uniform cases in " << FunctionName << "\n";
         }
     }
-    if (auto *pixel = c.module->getFunction(FunctionName); pixel && (common->flags & (SM50_SHADER_FLAG_GUARD_SPARSE_MASK | SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS)))
-      if (unsigned taps = mullion::sparse::guard(*pixel, common->flags & SM50_SHADER_FLAG_GUARD_SPARSE_MASK,
-                                                   common->flags & SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS))
-        llvm::errs() << "mullion: sparse mask guards " << taps << " explicit samples in " << FunctionName << "\n";
+    if (auto *pixel = c.module->getFunction(FunctionName);
+        pixel && (common->flags & (SM50_SHADER_FLAG_GUARD_SPARSE_MASK | SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS)))
+      mullion::sparse::guard(*pixel, common->flags & SM50_SHADER_FLAG_GUARD_SPARSE_MASK,
+                              common->flags & SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS);
     if (auto *entry = c.module->getFunction(FunctionName);
         entry && (common->flags & SM50_SHADER_FLAG_INTERVAL_BOUNDS))
       mullion::clarberg::simplify(*entry);
