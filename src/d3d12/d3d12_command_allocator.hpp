@@ -296,7 +296,7 @@ private:
   std::deque<EncoderData> encoder_lists_;
 
   // ExecuteIndirect's indirect command buffers: those the open pass uses (`pass_icbs_`), those earlier passes of the
-  // allocator already finished with (`reusable_icbs_`, which a later pass may reuse behind an ordering boundary), and
+  // same recording already finished with (`reusable_icbs_`, which a later pass may reuse behind an ordering boundary), and
   // once the allocator is reset, a pool (`icb_pool_`) to take them from again. a game can run thousands each frame, and
   // Metal makes each slowly (AcquireICB). what the pool still holds at the next reset, oversized buffers at reset, and
   // all when the allocator is destroyed, go to the device's
@@ -308,6 +308,7 @@ private:
   static constexpr uint64_t kLocalICBMaxCommands = 1 << 16;
   small_vector<ActiveICB, 4> pass_icbs_;
   small_vector<ActiveICB, 4> reusable_icbs_;
+  size_t recording_icb_start_ = 0;
   std::unordered_multimap<uint64_t, PooledICB> icb_pool_;
   WMT::IndirectCommandBuffer AcquireICB(
       WMTIndirectCommandBufferInfo &info, uint64_t count, WMTResourceOptions options, uint64_t *out_capacity = nullptr
@@ -500,6 +501,8 @@ public:
     // a list's start orders nothing: the lists of one ExecuteCommandLists may overlap, each call's work follows all of
     // the call before (MTLD3D12CommandQueue's Commit), and a list ends with what orders the next where it must (Close)
     encoder_last->overlap = PassOverlap::Independent;
+    // A closed list on this allocator may still execute on a different queue.
+    recording_icb_start_ = reusable_icbs_.size();
     settle_after_ = nullptr;
     so_scratch_size_ = 0;
     event = nullptr;

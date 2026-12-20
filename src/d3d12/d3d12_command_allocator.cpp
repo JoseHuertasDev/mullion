@@ -525,18 +525,12 @@ MTLD3D12CommandAllocatorImpl::EncodeComputeResolver(MTLD3D12CommandSignature *pC
   return data;
 }
 
-// an indirect command buffer of the kind `info` describes, for `count` commands: a pooled one from this allocator's
-// previous reset, an already-finished pass of this allocator (behind an ordering boundary), or the device pool, else a
-// new one. small counts round up to a power of two; large counts align to 16K so they do not waste up to 2x of Metal's
-// finite per-device ICB address space. leaves its GPU resource ID in `info`; never caches a failed allocation
+// Reuse within an ordered recording or from a pool after reset. Only round small buffers up to a size class.
 WMT::IndirectCommandBuffer
 MTLD3D12CommandAllocatorImpl::AcquireICB(
     WMTIndirectCommandBufferInfo &info, uint64_t count, WMTResourceOptions options, uint64_t *out_capacity
 ) {
-  constexpr uint64_t kLargeICBGranule = 16384;
-  uint64_t capacity = count <= kLocalICBMaxCommands
-                          ? std::bit_ceil(std::max<uint64_t>(count, 1))
-                          : align<uint64_t>(count, kLargeICBGranule);
+  const uint64_t capacity = count <= kLocalICBMaxCommands ? std::bit_ceil(std::max<uint64_t>(count, 1)) : count;
   if (out_capacity)
     *out_capacity = capacity;
   WMTIndirectCommandBufferInfo kind = info;
@@ -556,7 +550,7 @@ MTLD3D12CommandAllocatorImpl::AcquireICB(
       break;
     }
   if (!pooled && encoder_current) {
-    for (auto it = reusable_icbs_.begin(); it != reusable_icbs_.end(); ++it)
+    for (auto it = reusable_icbs_.begin() + recording_icb_start_; it != reusable_icbs_.end(); ++it)
       if (it->entry.Is(key, kind, capacity, options)) {
         active = std::move(*it);
         reusable_icbs_.erase(it);
@@ -638,10 +632,8 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(
   info.gpu_resource_id = 0;
 
   auto icb = AcquireICB(info, MaxCount, WMTResourceStorageModeShared);
-  if (!icb) {
-    auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectComputeCommandData), 16);
-    return new (Ptr) IndirectComputeCommandData{};
-  }
+  if (!icb)
+    return nullptr;
 
   auto &cmd_use_icb = EncodeComputeCommand<wmtcmd_compute_useresource>();
   cmd_use_icb.type = WMTComputeCommandUseResource;
@@ -708,16 +700,13 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   info.max_object_threadgroup_memory_binding = 0;
   info.gpu_resource_id = 0;
 
-  // room for kIndexedCommands commands per indexed command of an ordinary pipeline: its draw, and past all the draws,
-  // its extra commands, should it have any (IndirectRenderCommandData::zeros, extras_claimed). cap extra headroom on
-  // large MaxCount so huge indirect buffers do not multiply Metal ICB memory by 4x; extras past icb_capacity clamp
-  constexpr size_t kMaxIndexedExtras = 16384;
-  bool indexed = !tessellation && pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
-  size_t needed = indexed ? MaxCount + std::min<size_t>(MaxCount * (kIndexedCommands - 1), kMaxIndexedExtras) : MaxCount;
+  // Every indexed draw can cross the view boundary. Reserve all of its fixups even for large batches.
+  const bool indexed = !tessellation && pCmdSig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+  const uint64_t needed = uint64_t(MaxCount) * (indexed ? kIndexedCommands : 1);
   uint64_t icb_capacity = MaxCount;
   WMT::IndirectCommandBuffer icb;
-  if (!draws)
-    icb = AcquireICB(info, needed, WMTResourceStorageModePrivate, &icb_capacity);
+  if (!draws && !(icb = AcquireICB(info, needed, WMTResourceStorageModePrivate, &icb_capacity)))
+    return nullptr;
 
   auto [Ptr, Offset] = AllocateGPUHeap(sizeof(IndirectRenderCommandData), 16);
   if (records_)
@@ -765,8 +754,6 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
   data->draws = 0;
   data->rootsig_base = data->vertex_base = 0;
   data->so_targets = data->so_scratch_size = data->so_invocations = data->so_workloads = data->so_lacked = 0;
-  if (!draws && !icb)
-    return data;
   if (draws) {
     auto [records, at] = AllocateGPUHeap(MaxCount * sizeof(IndirectMeshDraw), alignof(IndirectMeshDraw));
     memset(records, 0, MaxCount * sizeof(IndirectMeshDraw));
