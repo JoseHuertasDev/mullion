@@ -193,6 +193,8 @@ struct D3D12RenderEncoderData : RenderEncoderData {
   uint8_t presentation_draws = 0;
   bool read_trackable = false;
   bool buffer_vertices = true;
+  // A subdivided tessellation draw owns its encoder, even across list and copy optimizations.
+  bool isolated_patches = false;
   bool timestamp_draws = false;
   bool shared_icb = false;
   bool aliasing_after = false;

@@ -1089,7 +1089,11 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // counts in the same occlusion window, and needs no timestamp of either's end. its resolvers run before the pass it
   // goes on in (EncodePass's `joined`): as no ordering point is between the two, what they read was there then too
   static bool
-  SameTargets(const RenderEncoderData *x, const RenderEncoderData *y, uint32_t scissors, uint32_t viewports) {
+  SameTargets(const D3D12RenderEncoderData *x, const D3D12RenderEncoderData *y, uint32_t scissors, uint32_t viewports) {
+    // Copy hoisting and timestamp joining also consult this predicate. Neither
+    // may undo an encoder boundary requested for the device's mesh budget.
+    if (x->isolated_patches || y->isolated_patches)
+      return false;
     auto same = [](auto &p, auto &q) {
       return p.attachment.texture().handle == q.attachment.texture().handle &&
              (!p.attachment || (p.level == q.level && p.slice == q.slice && p.depth_plane == q.depth_plane &&
@@ -1113,7 +1117,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   ContinuesTargets(const EncoderData *a, const EncoderData *b, uint32_t scissors, uint32_t viewports) {
     return a && b && a->type == EncoderType::Render && b->type == EncoderType::Render &&
            !a->stamps && !b->stamps && !b->start_stamps &&
-           SameTargets(static_cast<const RenderEncoderData *>(a), static_cast<const RenderEncoderData *>(b),
+           SameTargets(static_cast<const D3D12RenderEncoderData *>(a), static_cast<const D3D12RenderEncoderData *>(b),
                        scissors, viewports);
   }
 

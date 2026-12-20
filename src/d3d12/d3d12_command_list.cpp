@@ -1536,10 +1536,12 @@ public:
   DrawCallStatus
   PreDraw(DeferredPipeline::Use use = DeferredPipeline::Use::Recording,
           bool SkipResourceBinding = false, bool IndirectRootArguments = false, bool OneMetalInstance = false,
-          bool PrepareInstances = false) {
+          bool PrepareInstances = false, uint32_t Patches = 0, uint32_t Instances = 0) {
     TakeSpecialized(IndirectRootArguments, OneMetalInstance, PrepareInstances);
     if (!pso_graphics_ || !TakeFuller(pso_graphics_, DirtyState::GraphicsPipelineState) || pso_graphics_->failed)
       return DrawCallStatus::Invalid;
+    // Decide only after specialization, validation and pipeline resolution.
+    const bool isolate = Patches && BeginLargePatchDraw(Patches, Instances);
     // a draw that tests the depth bounds where the GPU cannot finds the samples that pass first, unless the pass it is
     // in has them for this range and nothing has written depth since
     bool bounds_tested = pso_graphics_->depth_bounds_emulated && pso_graphics_->dsv_mask && dsv.Texture &&
@@ -1764,6 +1766,12 @@ public:
         }
       }
       Overlap(render, targets_);
+      if (isolate) {
+        static_cast<D3D12RenderEncoderData *>(render)->isolated_patches = true;
+        // This may also be the very first draw of a submitted command list.
+        render->overlap = PassOverlap::Ordered;
+        render->late = false;
+      }
 
       dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
       dirty_state_.set(DirtyState::Viewport, DirtyState::ScissorRect);
@@ -2221,16 +2229,9 @@ public:
     return view;
   }
 
-  // a tessellated draw runs each group of patches in one object threadgroup of 32 threads (airconv's layout), which
-  // reads the draw's D3D12 arguments (their layout is the one it expects) and its TessellationInputs; the view of a
-  // draw without indices is empty
-  template <typename Arguments>
-  void
-  EncodeTessellationDraw(const Arguments &Args, uint32_t Count, uint32_t ControlPoints, const D3D12_INDEX_BUFFER_VIEW &View) {
-    auto patches = ControlPoints ? Count / ControlPoints : 0, per_group = 32 / pso_graphics_->threads_per_patch;
-    if (!patches || !Args.InstanceCount)
-      return;
-    uint32_t groups = uint32_t((uint64_t(patches) + per_group - 1) / per_group), step = Args.InstanceCount;
+  uint32_t
+  TessellationStep(uint32_t groups, uint32_t instances) const {
+    uint32_t step = instances;
     // each object threadgroup has a payload, and on Apple7 and Apple8 past 2 GB of them in a draw a group's payload is
     // another's: 4096 patches in 80 instances, 7776 bytes each, drew 276169 = 2^31 / 7776 of them and no error
     // (d3d12_tessellation_large_draw, M1 Pro). a draw past it runs by instances, in parts that each start their
@@ -2240,7 +2241,52 @@ public:
       step = uint32_t(std::clamp<uint64_t>(device_->mesh_bytes_per_draw / 2 / groups /
                                                std::max(pso_graphics_->tessellation_parts, 1u) /
                                                std::max(pso_graphics_->tessellation_object_bytes, 1u),
-                                           1, Args.InstanceCount));
+                                           1, instances));
+    return step;
+  }
+
+  // On devices with a finite mesh budget, keep large instanced patch draws
+  // that already need multiple Metal draws from sharing a render encoder.
+  // Preserve the original subdivision, instance origins and patch factors.
+  bool
+  BeginLargePatchDraw(uint32_t patches, uint32_t instances) {
+    if (instances < 2 || device_->mesh_bytes_per_draw == -1ull || !pso_graphics_->threads_per_patch ||
+        pso_graphics_->stream_output || pso_graphics_->uses_uav || pso_graphics_->depth_bounds_emulated ||
+        in_render_pass_ || predication_region_ || shading_rate_image_ || pending_aliasing_ ||
+        !active_queries_.empty() || !active_statistics_.empty())
+      return false;
+    uint32_t per_group = 32 / pso_graphics_->threads_per_patch;
+    uint32_t groups = uint32_t((uint64_t(patches) + per_group - 1) / per_group);
+    if (!groups || TessellationStep(groups, instances) == instances)
+      return false;
+    auto pass = allocator_->encoder_current;
+    if (pass && pass->type == EncoderType::Render) {
+      if (pass == uav_draw_pass_ || static_cast<D3D12RenderEncoderData *>(pass)->aliasing_after)
+        return false;
+      allocator_->InvalidateCurrentPass();
+      OrderingPoint();
+    }
+    return true;
+  }
+
+  void
+  EndPatchPass() {
+    // Order both sides so the queue cannot fuse the passes again.
+    OrderingPoint();
+    allocator_->InvalidateCurrentPass();
+  }
+
+  // a tessellated draw runs each group of patches in one object threadgroup of 32 threads (airconv's layout), which
+  // reads the draw's D3D12 arguments (their layout is the one it expects) and its TessellationInputs; the view of a
+  // draw without indices is empty
+  template <typename Arguments>
+  void
+  EncodeTessellationDraw(const Arguments &Args, uint32_t Count, uint32_t ControlPoints, const D3D12_INDEX_BUFFER_VIEW &View) {
+    auto patches = ControlPoints ? Count / ControlPoints : 0, per_group = 32 / pso_graphics_->threads_per_patch;
+    if (!patches || !Args.InstanceCount)
+      return;
+    uint32_t groups = uint32_t((uint64_t(patches) + per_group - 1) / per_group);
+    uint32_t step = TessellationStep(groups, Args.InstanceCount);
     auto encode = [&](uint64_t Offset, uint32_t Instances) {
       EncodeBuffer(WMTRenderCommandSetObjectBuffer, Offset, SM50_BINDING_INDEX_INDEX_BUFFER);
       EncodeBuffer(
@@ -2257,10 +2303,27 @@ public:
       cmd.patch_per_mesh_instance = groups;
       cmd.parts = pso_graphics_->tessellation_parts;
     };
+    // Splitting into Metal draws alone can still exhaust GPU address space
+    // within one render encoder. Bound the number of full parts per encoder
+    // on the same safe path. Each normally uses at most half the draw budget
+    // (2 GiB on Apple7/8). This is a conservative batching heuristic, not a
+    // device limit. One instance can itself exceed the estimate.
+    constexpr uint32_t parts_per_encoder = 16;
+    const bool isolated = static_cast<D3D12RenderEncoderData *>(allocator_->encoder_current)->isolated_patches;
+    uint32_t encoded = 0;
     // the parts, kept only for stream output, which draws them twice
     std::vector<std::pair<uint64_t, uint32_t>> parts;
     // 64 bits: a 32-bit `first` wraps to 0 past 2^32 - step instances and the loop never ends
     for (uint64_t first = 0; first < Args.InstanceCount; first += step) {
+      if (isolated && encoded == parts_per_encoder) {
+        EndPatchPass();
+        if (PreDraw(DeferredPipeline::Use::Recording, false, false, false, false, patches, Args.InstanceCount) ==
+            DrawCallStatus::Invalid)
+          return;
+        RecordRenderReads(std::is_same_v<Arguments, D3D12_DRAW_INDEXED_ARGUMENTS>);
+        encoded = 0;
+      }
+      ++encoded;
       TessellationInputs inputs{View, ControlPoints, uint32_t(first)};
       auto part = Args;
       part.InstanceCount = uint32_t(std::min<uint64_t>(step, Args.InstanceCount - first));
@@ -2278,8 +2341,11 @@ public:
       else
         encode(Offset, part.InstanceCount);
     }
-    if (!pso_graphics_->stream_output)
+    if (!pso_graphics_->stream_output) {
+      if (isolated)
+        EndPatchPass();
       return;
+    }
     auto draw = [&] {
       for (auto [Offset, Instances] : parts)
         encode(Offset, Instances);
@@ -2962,7 +3028,8 @@ public:
     if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
       return;
     DrawCallStatus status = PreDraw(DeferredPipeline::Use::Recording, false, false,
-                                    InstanceCount == 1 && StartInstanceLocation == 0);
+                                    InstanceCount == 1 && StartInstanceLocation == 0, false,
+                                    cp_count ? VertexCountPerInstance / cp_count : 0, InstanceCount);
     if (status == DrawCallStatus::Invalid)
       return;
     RecordRenderReads(false);
@@ -3104,7 +3171,8 @@ public:
                         (pass != uav_draw_pass_ && render_serial_ == barrier_serial_ &&
                          !static_cast<D3D12RenderEncoderData *>(pass)->aliasing_after));
     DrawCallStatus status = PreDraw(DeferredPipeline::Use::Recording, false, false,
-                                    (InstanceCount == 1 && StartInstanceLocation == 0) || can_split, can_prepare);
+                                    (InstanceCount == 1 && StartInstanceLocation == 0) || can_split, can_prepare,
+                                    cp_count ? IndexCountPerInstance / cp_count : 0, InstanceCount);
     if (status == DrawCallStatus::Invalid)
       return;
     if (can_prepare && pso_graphics_->instance_kernel)
