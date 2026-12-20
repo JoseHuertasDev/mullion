@@ -18,7 +18,7 @@ main() {
     for (int i = 0; i < 120; ++i) {
       now += dt;
       double due = bw_pacing_next(&p, now);
-      if (due < now || due > now + fmin(dt, 0.032) + 1e-9 || due <= last)
+      if (due < now || due > now + fmin(dt, 0.024) + 1e-9 || due <= last)
         return 3;
       if (dt == 0.008 && due != now)
         return 7;
@@ -35,7 +35,7 @@ main() {
     double dt = i % 12 == 10 ? 0.042 : i % 12 == 11 ? 0.054 : 0.027;
     now += dt;
     double due = bw_pacing_next(&p, now);
-    if (due < now || due > now + 0.032 + 1e-9 || due <= last)
+    if (due < now || due > now + 0.024 + 1e-9 || due <= last)
       return 5;
     if (i >= 24)
       worst = fmax(worst, due - last);
@@ -43,5 +43,21 @@ main() {
   }
   if (worst >= 0.040 || bw_pacing_next(&p, now + 0.5) != now + 0.5)
     return 6;
+
+  // A slow layer must not keep its reserve once a fast scene starts, or influence a
+  // second layer presenting at a different cadence. Exercise the transition without a reset.
+  bw_pacing fast{};
+  double other = 1;
+  now += 0.5;
+  for (int i = 0; i < 240; ++i) {
+    other += 0.008;
+    if (bw_pacing_next(&fast, other) != other)
+      return 8;
+    now += (i < 80 ? 0.050 : 0.008);
+    double previous = p.due;
+    double due = bw_pacing_next(&p, now);
+    if (due <= previous || due < now || due > now + 0.024 + 1e-9 || (i > 160 && due != now))
+      return 9;
+  }
   printf("passed: bounded presentation and recovery, worst interval %.2f ms\n", worst * 1000);
 }

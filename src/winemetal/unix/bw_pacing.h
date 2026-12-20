@@ -23,7 +23,7 @@ bw_pacing_next(struct bw_pacing *p, double now) {
     p->period += (elapsed - p->period) / 16;
   double period = p->period;
   // Fade the reserve out when frames are already arriving at high rates.
-  double reserve = fmin(fmin(period, 0.032), fmax(0, (period - 0.012) * 2));
+  double reserve = fmin(fmin(period, 0.024), fmax(0, (period - 0.012) * 2));
   double next = p->due + period;
   // Correct phase slowly. Sudden changes in the producer's rate still take effect
   // immediately at either end of the window. Never hold more than one average interval.
