@@ -4845,7 +4845,7 @@ public:
       WMT::InitializeRenderPassInfo(info);
       info.colors[0].texture = data->src.texture();
       info.colors[0].load_action = WMTLoadActionLoad;
-      info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
+      info.colors[0].store_action = ResolvePassStoreAction(data->discards_src);
       info.colors[0].resolve_texture = data->dst.texture();
 
       if (diag::trace_encoders)

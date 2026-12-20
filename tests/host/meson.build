@@ -153,6 +153,12 @@ test('metal_sparse_streaming',
                 link_args : ['-framework', 'Foundation', '-framework', 'Metal'],
                 override_options : ['cpp_std=c++20'], native : true),
      suite : 'native-metal')
+test('host_render_pass_tile',
+     executable('host_render_pass_tile', 'render_pass_tile.cpp',
+                include_directories : include_directories('../../src/winemetal', '../../src/mullion'),
+                cpp_args : ['-UNDEBUG'],
+                override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')
 # the bridge's shader store, which is Objective-C built as the bridge builds it
 test('host_shader_store',
      executable('host_shader_store', ['shader_store.c', '../../src/winemetal/unix/cache.c'],

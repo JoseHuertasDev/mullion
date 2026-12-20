@@ -26,6 +26,7 @@
 #include "mullion_deptrack.hpp"
 #include "mullion_query.hpp"
 #include "mullion_presenter.hpp"
+#include "mullion_render_pass_tile.hpp"
 #include "mullion_residency.hpp"
 #include "mullion_sampler.hpp"
 #include "mullion_scaler.hpp"
@@ -261,19 +262,34 @@ struct RenderEncoderData : EncoderData {
   RenderEncoderDepthAttachmentData depth;
   RenderEncoderStencilAttachmentData stencil;
 
-  void discard(const TextureAllocation *allocation) {
-    auto drop = [&](auto &target) {
-      if (!target.attachment || target.attachment->allocation != allocation)
+  void discard(const RenderPassDiscardSpec &spec) {
+    auto drop = [&](auto &target, uint32_t depth_plane, uint8_t plane_bit) {
+      if (!target.attachment)
         return;
-      if (target.store_action == WMTStoreActionStore)
-        target.store_action = WMTStoreActionDontCare;
-      else if (target.store_action == WMTStoreActionStoreAndMultisampleResolve)
-        target.store_action = WMTStoreActionMultisampleResolve;
+      if (!spec.matches(
+              target.attachment->allocation, static_cast<uint8_t>(target.attachment->key.mip_start),
+              static_cast<uint8_t>(target.attachment->key.mip_end),
+              static_cast<uint16_t>(target.attachment->key.array_start),
+              static_cast<uint16_t>(target.attachment->key.array_end), depth_plane, render_target_array_length,
+              plane_bit
+          ))
+        return;
+      target.store_action = DowngradeStoreActionOnDiscard(target.store_action);
     };
-    for (auto &color : colors)
-      drop(color);
-    drop(depth);
-    drop(stencil);
+    if (spec.mask & kRenderPassDiscardColor) {
+      for (auto &color : colors)
+        drop(color, color.depth_plane, kRenderPassDiscardColor);
+    }
+    if ((spec.mask & kRenderPassDiscardDepth) &&
+        CanDowngradeDepthStencilStore(dsv_readonly_flags, kRenderPassDiscardDepth))
+      drop(depth, depth.depth_plane, kRenderPassDiscardDepth);
+    if ((spec.mask & kRenderPassDiscardStencil) &&
+        CanDowngradeDepthStencilStore(dsv_readonly_flags, kRenderPassDiscardStencil))
+      drop(stencil, stencil.depth_plane, kRenderPassDiscardStencil);
+  }
+
+  void discard(const TextureAllocation *allocation) {
+    discard(RenderPassDiscardSpec::Whole(allocation));
   }
 
   uint8_t default_raster_sample_count;

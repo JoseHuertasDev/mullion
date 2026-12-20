@@ -139,9 +139,17 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // the resolves the render pass runs when it ends
   std::vector<std::pair<D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_PARAMETERS, D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS>>
       pass_resolves_;
-  // the textures the render pass discards when it ends (D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD, or a resolve's
-  // source it need not preserve)
-  std::vector<Texture *> pass_discards_;
+  // the targets (and plane masks) the render pass discards when it ends (D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD,
+  // or a resolve's source it need not preserve)
+  struct PendingPassDiscard {
+    Texture *texture;
+    TextureViewKey view;
+    uint32_t depth_plane;
+    uint16_t array_length;
+    uint8_t mask;
+    bool whole_allocation;
+  };
+  std::vector<PendingPassDiscard> pass_discards_;
 
   std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertex_buffers_;
 
@@ -402,10 +410,10 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // wrote, unless they wrote through UAVs or stream output (PassWrote)
   const EncoderData *targets_pass_ = nullptr;
   std::array<const Texture *, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1> targets_{};
-  // the allocations DiscardResource left undefined whole, which the next render pass loads nothing of: while the
-  // allocator's encoders are as they were then (discard_last_, discard_current_), as a clear, copy or other pass between
-  // would give them contents again (DiscardTexture)
-  std::vector<const TextureAllocation *> discarded_;
+  // the allocations/subresources DiscardResource or BeginRenderPass left undefined, which the next render pass loads
+  // nothing of: while the allocator's encoders are as they were then (discard_last_, discard_current_), as a clear,
+  // copy or other pass between would give them contents again (DiscardTexture)
+  std::vector<RenderPassDiscardSpec> discarded_;
   const EncoderData *discard_last_ = nullptr, *discard_current_ = nullptr;
   // what orders the passes (EncoderData::overlap): events that order work without a pass of their own (barriers,
   // queries, predication, stream output) so far; the last pass a draw or dispatch began, and how many such events
@@ -1518,7 +1526,9 @@ public:
       render->previous_write = old;
       return;
     }
-    while (old && old->colors[0].attachment == color.attachment && old->colors[0].store_action == WMTStoreActionStore &&
+    while (old && old->colors[0].attachment == color.attachment &&
+           (old->colors[0].store_action == WMTStoreActionStore ||
+            old->colors[0].store_action == WMTStoreActionDontCare) &&
            !old->stamps && !old->statistics && !old->visibility_buffer && !old->before_head.next.ptr)
       RemovePass(std::exchange(old, old->previous_write));
   }
@@ -1598,8 +1608,14 @@ public:
       // what was discarded with nothing since loads nothing (DiscardTexture)
       bool discards = !discarded_.empty() && discard_last_ == allocator_->encoder_last &&
                       discard_current_ == allocator_->encoder_current;
-      auto discarded = [&](const TextureViewRef &view) {
-        return discards && view && std::ranges::find(discarded_, view->allocation) != discarded_.end();
+      auto discarded = [&](const TextureViewRef &view, uint32_t depth_plane, uint32_t array_length, uint8_t plane_bit) {
+        return discards && view &&
+               HasPendingDiscard(
+                   discarded_, view->allocation, static_cast<uint8_t>(view->key.mip_start),
+                   static_cast<uint8_t>(view->key.mip_end), static_cast<uint16_t>(view->key.array_start),
+                   static_cast<uint16_t>(view->key.array_end), depth_plane, static_cast<uint16_t>(array_length),
+                   plane_bit
+               );
       };
 
       allocator_->InvalidateCurrentPass();
@@ -1636,7 +1652,11 @@ public:
         auto &rt = render->colors[i];
         rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
         rt.depth_plane = AttachmentDesc.DepthPlane;
-        rt.load_action = discarded(rt.attachment) ? WMTLoadActionDontCare : WMTLoadActionLoad;
+        rt.load_action =
+            discarded(rt.attachment, AttachmentDesc.DepthPlane, AttachmentDesc.RenderTargetArrayLength,
+                      kRenderPassDiscardColor)
+                ? WMTLoadActionDontCare
+                : WMTLoadActionLoad;
         rt.store_action = WMTStoreActionStore;
         render_target_width = std::min(render_target_width, AttachmentDesc.Width);
         render_target_height = std::min(render_target_height, AttachmentDesc.Height);
@@ -1656,14 +1676,20 @@ public:
           auto &rt = render->depth;
           rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
           rt.depth_plane = 0; // DSV cannot be 3D
-          rt.load_action = discarded(rt.attachment) ? WMTLoadActionDontCare : WMTLoadActionLoad;
+          rt.load_action =
+              discarded(rt.attachment, 0, AttachmentDesc.RenderTargetArrayLength, kRenderPassDiscardDepth)
+                  ? WMTLoadActionDontCare
+                  : WMTLoadActionLoad;
           rt.store_action = WMTStoreActionStore;
         }
         if (dsv_planar_flags & 2) {
           auto &rt = render->stencil;
           rt.attachment = AttachmentDesc.Texture->view(AttachmentDesc.View);
           rt.depth_plane = 0; // DSV cannot be 3D
-          rt.load_action = discarded(rt.attachment) ? WMTLoadActionDontCare : WMTLoadActionLoad;
+          rt.load_action =
+              discarded(rt.attachment, 0, AttachmentDesc.RenderTargetArrayLength, kRenderPassDiscardStencil)
+                  ? WMTLoadActionDontCare
+                  : WMTLoadActionLoad;
           rt.store_action = WMTStoreActionStore;
         }
         render->dsv_planar_flags = dsv_planar_flags;
@@ -5145,11 +5171,15 @@ public:
         }
       }
     }
+    const uint8_t dsv_clear_mask =
+        ((CheckedFlags & D3D12_CLEAR_FLAG_DEPTH) ? kRenderPassDiscardDepth : kRenderPassDiscardNone) |
+        ((CheckedFlags & D3D12_CLEAR_FLAG_STENCIL) ? kRenderPassDiscardStencil : kRenderPassDiscardNone);
+    DowngradePriorRenderPassStore(AttachmentDesc, dsv_clear_mask);
     auto encoder_info = JoinableClear(AttachmentDesc);
     if (encoder_info && (encoder_info->depth.attachment || encoder_info->stencil.attachment ||
                          ClearTextures(encoder_info, AttachmentDesc.Texture)))
       encoder_info = nullptr;
-    encoder_info = ClearPass(encoder_info, AttachmentDesc);
+    encoder_info = ClearPass(encoder_info, AttachmentDesc, dsv_clear_mask);
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures.back() = AttachmentDesc.Texture;
     if (CheckedFlags & D3D12_CLEAR_FLAG_DEPTH) {
@@ -5211,6 +5241,7 @@ public:
       AttachmentDesc.Texture->cast_owner->cast_twin_dirty.store(2, std::memory_order_release);
     else if (AttachmentDesc.Texture->cast_twin)
       AttachmentDesc.Texture->cast_twin_dirty.store(1, std::memory_order_release);
+    DowngradePriorRenderPassStore(AttachmentDesc, kRenderPassDiscardColor);
     // the first free color of a clear pass of the same size, which has no view of the texture yet
     auto encoder_info = JoinableClear(AttachmentDesc);
     unsigned slot = 0;
@@ -5222,7 +5253,7 @@ public:
     }
     if (!encoder_info)
       slot = 0;
-    encoder_info = ClearPass(encoder_info, AttachmentDesc);
+    encoder_info = ClearPass(encoder_info, AttachmentDesc, kRenderPassDiscardColor);
     if (!clears_.empty() && clears_.back().pass == encoder_info)
       clears_.back().textures[slot] = AttachmentDesc.Texture;
     auto &rt = encoder_info->colors[slot];
@@ -5234,13 +5265,31 @@ public:
     SanitizeRTVClearColor(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View), rt.clear_color);
   };
 
+  void
+  DowngradePriorRenderPassStore(const MTL_RENDER_TARGET_DESC &Desc, uint8_t mask) {
+    if (predication_region_ || !mask || !Desc.Texture || Desc.Texture->isSparse() ||
+        Desc.Texture->storage == Texture::Storage::Aliasable || Desc.Texture->cast_owner ||
+        Desc.Texture->cast_twin || !Desc.Texture->blocks.empty() || !Desc.Texture->twins.empty())
+      return;
+    EncoderData *prev = allocator_->encoder_current ? allocator_->encoder_current : allocator_->encoder_last;
+    if (!prev || prev->type != EncoderType::Render)
+      return;
+    auto *render = static_cast<RenderEncoderData *>(prev);
+    auto spec = RenderPassDiscardSpec::Subresource(
+        Desc.Texture->current(), static_cast<uint8_t>(Desc.View.mip_start), static_cast<uint8_t>(Desc.View.mip_end),
+        static_cast<uint16_t>(Desc.View.array_start), static_cast<uint16_t>(Desc.View.array_end), Desc.DepthPlane,
+        static_cast<uint16_t>(Desc.RenderTargetArrayLength), mask
+    );
+    render->discard(spec);
+  }
+
   RenderEncoderData *
-  ClearPass(RenderEncoderData *joined, const MTL_RENDER_TARGET_DESC &Desc) {
+  ClearPass(RenderEncoderData *joined, const MTL_RENDER_TARGET_DESC &Desc, uint8_t cleared_mask = kRenderPassDiscardAll) {
     const Texture *tex = Desc.Texture;
     if (joined) {
       // joining keeps encoder_last unchanged, so a preceding discard would still suppress this clear
       if (!discarded_.empty() && discard_last_ == joined)
-        std::erase(discarded_, Desc.Texture->current());
+        CancelPendingDiscards(discarded_, Desc.Texture->current(), cleared_mask);
       if (joined->overlap == PassOverlap::Independent &&
           std::ranges::find(overlap_targets_, tex) != overlap_targets_.end())
         joined->overlap = PassOverlap::Shared;
@@ -5555,26 +5604,78 @@ public:
   };
 
   void
-  DiscardTexture(Texture *texture) {
-    const TextureAllocation *allocation = texture->current();
+  DiscardSpec(const RenderPassDiscardSpec &spec) {
+    if (!spec.allocation || !spec.mask)
+      return;
     auto uses = [&](const EncoderData *encoder) {
       if (!encoder || encoder->type != EncoderType::Render)
         return false;
       auto pass = static_cast<const RenderEncoderData *>(encoder);
-      auto of = [&](const TextureViewRef &view) { return view && view->allocation == allocation; };
-      return std::ranges::any_of(pass->colors, [&](auto &color) { return of(color.attachment); }) ||
-             of(pass->depth.attachment) || of(pass->stencil.attachment);
+      auto of = [&](const TextureViewRef &view, uint32_t depth_plane, uint8_t plane_bit) {
+        return view && spec.matches(
+                           view->allocation, static_cast<uint8_t>(view->key.mip_start),
+                           static_cast<uint8_t>(view->key.mip_end), static_cast<uint16_t>(view->key.array_start),
+                           static_cast<uint16_t>(view->key.array_end), depth_plane, pass->render_target_array_length,
+                           plane_bit
+                       );
+      };
+      bool used = false;
+      if (spec.mask & kRenderPassDiscardColor)
+        used |= std::ranges::any_of(pass->colors, [&](auto &color) {
+          return of(color.attachment, color.depth_plane, kRenderPassDiscardColor);
+        });
+      if (spec.mask & kRenderPassDiscardDepth)
+        used |= of(pass->depth.attachment, pass->depth.depth_plane, kRenderPassDiscardDepth);
+      if (spec.mask & kRenderPassDiscardStencil)
+        used |= of(pass->stencil.attachment, pass->stencil.depth_plane, kRenderPassDiscardStencil);
+      return used;
     };
     // a pass that draws to it still ends here: what it drew is discarded, and a draw after starts the next
     if (uses(allocator_->encoder_current))
       allocator_->InvalidateCurrentPass();
-    if (!allocator_->encoder_current && allocator_->encoder_last && allocator_->encoder_last->type == EncoderType::Render)
-      static_cast<RenderEncoderData *>(allocator_->encoder_last)->discard(allocation);
+    if (!allocator_->encoder_current && allocator_->encoder_last) {
+      if (allocator_->encoder_last->type == EncoderType::Render) {
+        static_cast<RenderEncoderData *>(allocator_->encoder_last)->discard(spec);
+      } else if (allocator_->encoder_last->type == EncoderType::Resolve && (spec.mask & kRenderPassDiscardColor)) {
+        auto resolve = static_cast<ResolveEncoderData *>(allocator_->encoder_last);
+        if (resolve->src &&
+            spec.matches(
+                resolve->src->allocation, static_cast<uint8_t>(resolve->src->key.mip_start),
+                static_cast<uint8_t>(resolve->src->key.mip_end), static_cast<uint16_t>(resolve->src->key.array_start),
+                static_cast<uint16_t>(resolve->src->key.array_end), 0,
+                spec.subresource.whole_allocation ? uint16_t(0) : spec.subresource.array_length,
+                kRenderPassDiscardColor
+            ))
+          resolve->discards_src = true;
+      }
+    }
     if (discard_last_ != allocator_->encoder_last || discard_current_ != allocator_->encoder_current)
       discarded_.clear();
-    discarded_.push_back(allocation);
+    discarded_.push_back(spec);
     discard_last_ = allocator_->encoder_last;
     discard_current_ = allocator_->encoder_current;
+  }
+
+  void
+  DiscardTexture(Texture *texture) {
+    if (!texture)
+      return;
+    DiscardSpec(RenderPassDiscardSpec::Whole(texture->current()));
+  }
+
+  void
+  DiscardPendingTarget(const PendingPassDiscard &pending) {
+    if (!pending.texture)
+      return;
+    auto spec = pending.whole_allocation
+                    ? RenderPassDiscardSpec::Whole(pending.texture->current(), pending.mask)
+                    : RenderPassDiscardSpec::Subresource(
+                          pending.texture->current(), static_cast<uint8_t>(pending.view.mip_start),
+                          static_cast<uint8_t>(pending.view.mip_end), static_cast<uint16_t>(pending.view.array_start),
+                          static_cast<uint16_t>(pending.view.array_end), pending.depth_plane, pending.array_length,
+                          pending.mask
+                      );
+    DiscardSpec(spec);
   }
 
   enum class QueryUse { Begin, End, Resolve };
@@ -6735,29 +6836,37 @@ public:
       auto [Heap, Index] = GetRenderTargetHeap(device_, handle);
       return Heap ? Heap->GetRenderTarget(Index).Texture : nullptr;
     };
-    std::vector<Texture *> begin_discards;
-    auto discards = [&](const D3D12_RENDER_PASS_BEGINNING_ACCESS &begin, const D3D12_RENDER_PASS_ENDING_ACCESS &end,
-                        D3D12_CPU_DESCRIPTOR_HANDLE handle) {
-      if (Flags & (D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS | D3D12_RENDER_PASS_FLAG_RESUMING_PASS))
+    std::vector<PendingPassDiscard> begin_discards;
+    auto record_discard = [&](uint8_t begin_mask, uint8_t end_mask, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+      if ((Flags & (D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS | D3D12_RENDER_PASS_FLAG_RESUMING_PASS)) ||
+          (!begin_mask && !end_mask))
         return;
-      // a discard of some of a texture's subresources keeps the rest: only a view of all of it discards it
       auto [Heap, Index] = GetRenderTargetHeap(device_, handle);
       if (!Heap)
         return;
       auto target = Heap->GetRenderTarget(Index);
       auto texture = target.Texture;
-      if (!texture)
+      if (!texture || texture->isSparse())
         return;
       auto view = target.View, all = texture->fullView;
-      if (view.mip_start != all.mip_start || view.mip_end != all.mip_end || view.array_start != all.array_start ||
-          view.array_end != all.array_end || target.DepthPlane ||
-          (texture->depth() > 1 && target.RenderTargetArrayLength != texture->depth()))
-        return;
-      if (begin.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD)
-        begin_discards.push_back(texture);
-      if (end.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD ||
-          (end.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE && !end.Resolve.PreserveResolveSource))
-        pass_discards_.push_back(texture);
+      const bool whole = view.mip_start == all.mip_start && view.mip_end == all.mip_end &&
+                         view.array_start == all.array_start && view.array_end == all.array_end && !target.DepthPlane &&
+                         (texture->depth() == 1 || target.RenderTargetArrayLength == texture->depth());
+      if (begin_mask)
+        begin_discards.push_back(
+            {texture, view, target.DepthPlane, static_cast<uint16_t>(target.RenderTargetArrayLength), begin_mask, whole}
+        );
+      if (end_mask)
+        pass_discards_.push_back(
+            {texture, view, target.DepthPlane, static_cast<uint16_t>(target.RenderTargetArrayLength), end_mask, whole}
+        );
+    };
+    auto discarding_begin = [](const D3D12_RENDER_PASS_BEGINNING_ACCESS &b) {
+      return b.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD;
+    };
+    auto discarding_end = [](const D3D12_RENDER_PASS_ENDING_ACCESS &e) {
+      return e.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD ||
+             (e.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE && !e.Resolve.PreserveResolveSource);
     };
     auto resolve = [&](const D3D12_RENDER_PASS_ENDING_ACCESS &end) {
       if (end.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE)
@@ -6778,9 +6887,13 @@ public:
       if (bound(pRenderTargets[i].BeginningAccess, false))
         targets[target_count++] = pRenderTargets[i].cpuDescriptor;
       resolve(pRenderTargets[i].EndingAccess);
-      discards(pRenderTargets[i].BeginningAccess, pRenderTargets[i].EndingAccess, pRenderTargets[i].cpuDescriptor);
+      record_discard(
+          discarding_begin(pRenderTargets[i].BeginningAccess) ? kRenderPassDiscardColor : kRenderPassDiscardNone,
+          discarding_end(pRenderTargets[i].EndingAccess) ? kRenderPassDiscardColor : kRenderPassDiscardNone,
+          pRenderTargets[i].cpuDescriptor
+      );
     }
-    // a depth stencil buffer's planes are one texture: it is discarded where both are, or the format has one
+    // each plane of a depth stencil attachment tracks its own beginning/ending discard independently
     if (pDepthStencil) {
       auto planes = [&] {
         auto texture = texture_of(pDepthStencil->cpuDescriptor);
@@ -6788,20 +6901,13 @@ public:
       }();
       auto &db = pDepthStencil->DepthBeginningAccess, &sb = pDepthStencil->StencilBeginningAccess;
       auto &de = pDepthStencil->DepthEndingAccess, &se = pDepthStencil->StencilEndingAccess;
-      auto discarding_begin = [](auto &b) { return b.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD; };
-      auto discarding_end = [](auto &e) {
-        return e.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD ||
-               (e.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE && !e.Resolve.PreserveResolveSource);
-      };
-      bool depth = planes & 1, stencil = planes & 2;
-      // DISCARD is both access types' 0: the texture keeps its contents unless both planes are discarded
-      D3D12_RENDER_PASS_BEGINNING_ACCESS begin{D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE};
-      D3D12_RENDER_PASS_ENDING_ACCESS end{D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE};
-      if ((!depth || discarding_begin(db)) && (!stencil || discarding_begin(sb)) && planes)
-        begin.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD;
-      if ((!depth || discarding_end(de)) && (!stencil || discarding_end(se)) && planes)
-        end.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD;
-      discards(begin, end, pDepthStencil->cpuDescriptor);
+      const uint8_t begin_mask =
+          ((planes & 1) && discarding_begin(db) ? kRenderPassDiscardDepth : kRenderPassDiscardNone) |
+          ((planes & 2) && discarding_begin(sb) ? kRenderPassDiscardStencil : kRenderPassDiscardNone);
+      const uint8_t end_mask =
+          ((planes & 1) && discarding_end(de) ? kRenderPassDiscardDepth : kRenderPassDiscardNone) |
+          ((planes & 2) && discarding_end(se) ? kRenderPassDiscardStencil : kRenderPassDiscardNone);
+      record_discard(begin_mask, end_mask, pDepthStencil->cpuDescriptor);
     }
     bool depth_stencil = pDepthStencil &&
                          (bound(pDepthStencil->DepthBeginningAccess, Flags & D3D12_RENDER_PASS_FLAG_BIND_READ_ONLY_DEPTH) ||
@@ -6827,8 +6933,8 @@ public:
       resolve(pDepthStencil->DepthEndingAccess);
       resolve(pDepthStencil->StencilEndingAccess);
     }
-    for (auto texture : begin_discards)
-      DiscardTexture(texture);
+    for (const auto &pending : begin_discards)
+      DiscardPendingTarget(pending);
     preserves_color_only_ =
         native_ui_enabled && !Flags && NumRenderTargets == 1 && !pDepthStencil &&
         pRenderTargets[0].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE &&
@@ -6857,8 +6963,8 @@ public:
       );
     }
     pass_resolves_.clear();
-    for (auto texture : pass_discards_)
-      DiscardTexture(texture);
+    for (const auto &pending : pass_discards_)
+      DiscardPendingTarget(pending);
     pass_discards_.clear();
     // the pass's targets "are not propagated out to the Command List": a draw after it has none
     OMSetRenderTargets(0, nullptr, FALSE, nullptr);

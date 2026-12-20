@@ -1583,7 +1583,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         WMT::InitializeRenderPassInfo(info);
         info.colors[0].texture = data->src.texture();
         info.colors[0].load_action = WMTLoadActionLoad;
-        info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
+        info.colors[0].store_action = ResolvePassStoreAction(data->discards_src);
         info.colors[0].resolve_texture = data->dst.texture();
 
         auto encoder = samples.sample_buffer ? cmdbuf.renderCommandEncoder(info, samples)
@@ -1822,16 +1822,18 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
       // just keep in mind DontCare != DontStore
       if (render->render_target_array_length == clear->array_length) {
         if (clear->clear_dsv) {
-          if ((clear->clear_dsv & 1) && sameTextureSubresource(render->depth.attachment, clear->attachment))
-            render->depth.store_action = WMTStoreActionDontCare;
-          if ((clear->clear_dsv & 2) && sameTextureSubresource(render->stencil.attachment, clear->attachment))
-            render->stencil.store_action = WMTStoreActionDontCare;
+          if ((clear->clear_dsv & 1) && CanDowngradeDepthStencilStore(render->dsv_readonly_flags, kRenderPassDiscardDepth) &&
+              sameTextureSubresource(render->depth.attachment, clear->attachment))
+            render->depth.store_action = DowngradeStoreActionOnDiscard(render->depth.store_action);
+          if ((clear->clear_dsv & 2) && CanDowngradeDepthStencilStore(render->dsv_readonly_flags, kRenderPassDiscardStencil) &&
+              sameTextureSubresource(render->stencil.attachment, clear->attachment))
+            render->stencil.store_action = DowngradeStoreActionOnDiscard(render->stencil.store_action);
         } else {
           for (unsigned i = 0; i < render->render_target_count; i++) {
             auto &color = render->colors[i];
-            if (color.store_action == WMTStoreActionStore && color.depth_plane == clear->depth_plane &&
+            if (color.depth_plane == clear->depth_plane &&
                 sameTextureSubresource(color.attachment, clear->attachment))
-              color.store_action = WMTStoreActionDontCare;
+              color.store_action = DowngradeStoreActionOnDiscard(color.store_action);
           }
         }
       }

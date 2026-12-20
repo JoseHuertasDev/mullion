@@ -818,25 +818,11 @@ renderCommandEncoder(void *obj, const struct WMTSampleBufferAttachmentInfo *samp
   MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
   SetRenderPassColors(descriptor, info);
 
-  if (info->depth.texture) {
-    descriptor.depthAttachment.clearDepth = info->depth.clear_depth;
-    descriptor.depthAttachment.depthPlane = info->depth.depth_plane;
-    descriptor.depthAttachment.level = info->depth.level;
-    descriptor.depthAttachment.slice = info->depth.slice;
-    descriptor.depthAttachment.texture = (id<MTLTexture>)info->depth.texture;
-    descriptor.depthAttachment.loadAction = (MTLLoadAction)info->depth.load_action;
-    descriptor.depthAttachment.storeAction = (MTLStoreAction)info->depth.store_action;
-  }
+  if (info->depth.texture)
+    SetRenderPassDepth(descriptor.depthAttachment, &info->depth);
 
-  if (info->stencil.texture) {
-    descriptor.stencilAttachment.clearStencil = info->stencil.clear_stencil;
-    descriptor.stencilAttachment.depthPlane = info->stencil.depth_plane;
-    descriptor.stencilAttachment.level = info->stencil.level;
-    descriptor.stencilAttachment.slice = info->stencil.slice;
-    descriptor.stencilAttachment.texture = (id<MTLTexture>)info->stencil.texture;
-    descriptor.stencilAttachment.loadAction = (MTLLoadAction)info->stencil.load_action;
-    descriptor.stencilAttachment.storeAction = (MTLStoreAction)info->stencil.store_action;
-  }
+  if (info->stencil.texture)
+    SetRenderPassStencil(descriptor.stencilAttachment, &info->stencil);
 
   descriptor.defaultRasterSampleCount = info->default_raster_sample_count;
   descriptor.renderTargetArrayLength = info->render_target_array_length;
@@ -6921,49 +6907,19 @@ _MTL4CommandBuffer_encoder(void *obj) {
             continue;
           if (descriptor == owner->render_desc)
             owner->render_desc_color_mask |= (uint8_t)(1u << i);
-          MTLRenderPassColorAttachmentDescriptor *att = colors[i];
-          att.clearColor = MTLClearColorMake(
-              info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
-              info->colors[i].clear_color.a
-          );
-          att.level = info->colors[i].level;
-          att.slice = info->colors[i].slice;
-          att.depthPlane = info->colors[i].depth_plane;
-          att.texture = (id<MTLTexture>)info->colors[i].texture;
-          att.loadAction = (MTLLoadAction)info->colors[i].load_action;
-          att.storeAction = (MTLStoreAction)info->colors[i].store_action;
-          if (info->colors[i].resolve_texture) {
-            att.resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
-            att.resolveLevel = info->colors[i].resolve_level;
-            att.resolveSlice = info->colors[i].resolve_slice;
-            att.resolveDepthPlane = info->colors[i].resolve_depth_plane;
-          }
+          SetRenderPassColorAttachment(colors[i], &info->colors[i]);
         }
 
         if (info->depth.texture) {
           if (descriptor == owner->render_desc)
             owner->render_desc_depth = true;
-          MTLRenderPassDepthAttachmentDescriptor *att = descriptor.depthAttachment;
-          att.clearDepth = info->depth.clear_depth;
-          att.depthPlane = info->depth.depth_plane;
-          att.level = info->depth.level;
-          att.slice = info->depth.slice;
-          att.texture = (id<MTLTexture>)info->depth.texture;
-          att.loadAction = (MTLLoadAction)info->depth.load_action;
-          att.storeAction = (MTLStoreAction)info->depth.store_action;
+          SetRenderPassDepth(descriptor.depthAttachment, &info->depth);
         }
 
         if (info->stencil.texture) {
           if (descriptor == owner->render_desc)
             owner->render_desc_stencil = true;
-          MTLRenderPassStencilAttachmentDescriptor *att = descriptor.stencilAttachment;
-          att.clearStencil = info->stencil.clear_stencil;
-          att.depthPlane = info->stencil.depth_plane;
-          att.level = info->stencil.level;
-          att.slice = info->stencil.slice;
-          att.texture = (id<MTLTexture>)info->stencil.texture;
-          att.loadAction = (MTLLoadAction)info->stencil.load_action;
-          att.storeAction = (MTLStoreAction)info->stencil.store_action;
+          SetRenderPassStencil(descriptor.stencilAttachment, &info->stencil);
         }
 
         descriptor.defaultRasterSampleCount = info->default_raster_sample_count;
