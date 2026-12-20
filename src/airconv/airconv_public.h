@@ -654,6 +654,8 @@ enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_REUSE_TEXEL_ROWS = 1 << 27,
   /* Prove scalar ranges in the final fragment program before folding clamps. */
   SM50_SHADER_FLAG_INTERVAL_BOUNDS = 1 << 28,
+  /* Opt-in for temporal volume lighting. Preserve the fourth channel (density/transmittance). */
+  SM50_SHADER_FLAG_FINITE_VOLUME_RGB = 1 << 29,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */

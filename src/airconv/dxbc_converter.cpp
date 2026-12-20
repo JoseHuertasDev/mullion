@@ -2620,7 +2620,8 @@ AIRCONV_API int SM50Compile(
   if (mullion::dxbc::args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common) &&
       (common->flags & (SM50_SHADER_FLAG_GUARD_SPARSE_MASK | SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS |
                         SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS | SM50_SHADER_FLAG_UNIFORM_CASES |
-                        SM50_SHADER_FLAG_REUSE_TEXEL_ROWS | SM50_SHADER_FLAG_INTERVAL_BOUNDS))) {
+                        SM50_SHADER_FLAG_REUSE_TEXEL_ROWS | SM50_SHADER_FLAG_INTERVAL_BOUNDS |
+                        SM50_SHADER_FLAG_FINITE_VOLUME_RGB))) {
     if (!mullion::runOptimizationPasses(*c.module, c.out))
       return c.Fail();
     if ((common->flags & SM50_SHADER_FLAG_REUSE_TEXEL_ROWS) &&
@@ -2652,6 +2653,24 @@ AIRCONV_API int SM50Compile(
     if (auto *entry = c.module->getFunction(FunctionName);
         entry && (common->flags & SM50_SHADER_FLAG_INTERVAL_BOUNDS))
       mullion::clarberg::simplify(*entry);
+    if (common->flags & SM50_SHADER_FLAG_FINITE_VOLUME_RGB) {
+      // One non-finite lighting sample can pollute every subsequent frame through trilinear history reads.
+      // Check exponent bits after optimization so fast math cannot fold away the guard. Leave alpha alone.
+      if (auto *write = c.module->getFunction("air.write_texture_3d.v4f32")) {
+        for (auto *user : write->users()) {
+          auto *call = dyn_cast<CallInst>(user);
+          if (!call || call->getCalledFunction() != write)
+            continue;
+          IRBuilder<> ir(call);
+          auto *rgb = call->getArgOperand(2);
+          auto *bits = ir.CreateBitCast(rgb, FixedVectorType::get(ir.getInt32Ty(), 4));
+          auto *mask = ConstantDataVector::get(c.context, ArrayRef<uint32_t>{0x7f800000, 0x7f800000, 0x7f800000, 0});
+          auto *exp = ir.CreateAnd(bits, mask);
+          auto *special = ir.CreateICmpEQ(exp, ConstantVector::getSplat(ElementCount::getFixed(4), ir.getInt32(0x7f800000)));
+          call->setArgOperand(2, ir.CreateSelect(special, Constant::getNullValue(rgb->getType()), rgb));
+        }
+      }
+    }
     return c.Write(ppBitcode);
   }
 

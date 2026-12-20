@@ -96,6 +96,9 @@ public:
     bool analyze = bounds && !shader_validation && !groups_work_together && common.simd_width == 32 &&
                    threadgroup_size.width >= 32 && ref_cs.UAVSlotMask == 1 && ref_cs.SRVSlotMaskLo == 3 &&
                    !ref_cs.SRVSlotMaskHi;
+    // Keep the variant in the shader key and in the fallback below. 3D UAVs are the only affected stores.
+    if (ref_cs.UAVSlotMask && (device_->ShaderVariantFlags() & SM50_SHADER_FLAG_FINITE_VOLUME_RGB))
+      common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_FINITE_VOLUME_RGB);
     auto original_flags = common.flags;
     if (analyze)
       common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS);
