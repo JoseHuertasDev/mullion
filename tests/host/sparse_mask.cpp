@@ -74,7 +74,7 @@ test(Variant mode) {
   return true;
 }
 
-enum class TileCase { Empty, Escaping, Unbounded, BadCutoff, UntrustedId, NonzeroFallback, Packed, PackedNaN };
+enum class TileCase { Empty, Escaping, Unbounded, BadCutoff, UntrustedId, NonzeroFallback, Packed, PackedNaN, SharedNaN };
 
 static bool
 test_tile(TileCase mode) {
@@ -118,9 +118,10 @@ test_tile(TileCase mode) {
       Value *gate = b.CreateSelect(b.CreateFCmpOGT(fn->getArg(0), zero), one, zero);
       if (mode == TileCase::Unbounded)
         gate = fn->getArg(0);
-      if (mode == TileCase::Packed || mode == TileCase::PackedNaN) {
-        auto bit = b.getInt32(mode == TileCase::PackedNaN ? 0x7fc00000 : 0x3f800000);
-        auto bits = b.CreateSelect(cmp, ConstantVector::get({bit, bit}), ConstantVector::get({z, z}));
+      if (mode == TileCase::Packed || mode == TileCase::PackedNaN || mode == TileCase::SharedNaN) {
+        auto bit = b.getInt32(mode == TileCase::Packed ? 0x3f800000 : 0x7fc00000);
+        auto predicate = mode == TileCase::PackedNaN ? b.CreateFCmpOGT(fn->getArg(0), zero) : cmp;
+        auto bits = b.CreateSelect(predicate, ConstantVector::get({bit, bit}), ConstantVector::get({z, z}));
         gate = b.CreateExtractElement(b.CreateBitCast(bits, FixedVectorType::get(f32, 2)), z);
       }
       auto value = b.CreateFMul(product, gate);
@@ -140,6 +141,10 @@ test_tile(TileCase mode) {
     sum = b.CreateAdd(output, sum);
   }
   b.CreateRet(sum);
+  // The NaN gate prevents widening the cut. If its predicate uses the
+  // same depth sample, no reads are exclusive to the scalar cut either.
+  if (mode == TileCase::SharedNaN)
+    return !mullion::sparse::guard(*fn) && fn->size() == 1 && !verifyModule(m, &errs());
   if (mullion::sparse::guard(*fn) != 12 || verifyModule(m, &errs()))
     return false;
   unsigned scalar = 0, vector = 0;
@@ -278,7 +283,8 @@ main() {
     return 1;
   }
   for (auto mode : {TileCase::Empty, TileCase::Escaping, TileCase::Unbounded, TileCase::BadCutoff,
-                    TileCase::UntrustedId, TileCase::NonzeroFallback, TileCase::Packed, TileCase::PackedNaN})
+                    TileCase::UntrustedId, TileCase::NonzeroFallback, TileCase::Packed, TileCase::PackedNaN,
+                    TileCase::SharedNaN})
     if (!test_tile(mode)) {
       std::fprintf(stderr, "Failed tile elimination case %d\n", int(mode));
       return 1;
