@@ -2718,13 +2718,22 @@ private:
               " enc(R/C/B/Clr)=", gpu_stats_.enc_render, "/", gpu_stats_.enc_compute, "/",
               gpu_stats_.enc_blit, "/", gpu_stats_.enc_clear
           ));
+          auto bp = device_->BufferPoolStats();
+          std::string bp_suffix = bp.slabs_created
+              ? str::format(
+                    " bufpool=", bp.slab_count, "(", (bp.active_bytes >> 20), "/", (bp.reserved_bytes >> 20),
+                    "MB,hits=", bp.alloc_hits, ",merges=", bp.coalesce_merges, ",frag=",
+                    std::fixed, std::setprecision(1), bp.fragmentation_ratio() * 100.0, "%)"
+                )
+              : std::string();
           WARN(str::format(
               "[MEM_STATS] alloc=", alloc_mb, "MB budget=", budget_mb, "MB",
               " tex=", rs.committed_textures.load(), "(", (rs.committed_texture_bytes.load() >> 20), "MB)",
               " buf=", rs.committed_buffers.load(), "(", (rs.committed_buffer_bytes.load() >> 20), "MB)",
               " heap=", rs.heaps.load(), "(", (rs.heap_bytes.load() >> 20), "MB)",
               " evicted=", rs.evicted_objects.load(), "(", (rs.evicted_bytes.load() >> 20), "MB)",
-              " evict_calls=", rs.evict_calls.load(), " make_res=", rs.make_resident_calls.load()
+              " evict_calls=", rs.evict_calls.load(), " make_res=", rs.make_resident_calls.load(),
+              bp_suffix
           ));
           if (!gpu_stats_.passes.empty()) {
             std::vector<std::pair<std::string, std::pair<uint32_t, double>>> ranked(
@@ -3331,6 +3340,7 @@ public:
   void STDMETHODCALLTYPE
   ExecuteCommandLists(UINT Count, ID3D12CommandList *const *ppCommandLists) {
     device_->AgeTexturePool();
+    device_->AgeBufferPool();
     for (UINT i = 0; i < Count; i++)
       if (static_cast<MTLD3D12GraphicsCommandList *>(ppCommandLists[i])->encoder_count ==
           std::numeric_limits<size_t>::max()) {

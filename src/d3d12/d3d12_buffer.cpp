@@ -41,6 +41,8 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
   // the heap a placed buffer is on, which it keeps: the heap's residency is the buffer's
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
+  MTLD3D12Device::PooledBufferLease pool_lease_;
+  uint64_t committed_bytes_ = 0;
   uint64_t residency_bytes_ = 0;
   std::atomic<int32_t> residency_ref_{1};
 
@@ -129,21 +131,37 @@ public:
     else if (pHeap)
       buffer->rename(buffer->place(pHeap->heap, Offset, pHeap->private_storage));
     else {
-      if (!IsCpuVisibleHeap(pHeapProps) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED))
+      WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
+      if (!IsCpuVisibleHeap(pHeapProps) && !(HeapFlags & D3D12_HEAP_FLAG_SHARED)) {
         flags.set(BufferAllocationFlag::CpuInvisible);
-      else if (pHeapProps->Type == D3D12_HEAP_TYPE_UPLOAD ||
-               pHeapProps->Type == sdk::D3D12_HEAP_TYPE_GPU_UPLOAD ||
-               (pHeapProps->Type == D3D12_HEAP_TYPE_CUSTOM &&
-                pHeapProps->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE))
+        options = WMTResourceOptions(options | WMTResourceStorageModePrivate);
+      } else if (pHeapProps->Type == D3D12_HEAP_TYPE_UPLOAD ||
+                 pHeapProps->Type == sdk::D3D12_HEAP_TYPE_GPU_UPLOAD ||
+                 (pHeapProps->Type == D3D12_HEAP_TYPE_CUSTOM &&
+                  pHeapProps->CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE)) {
         flags.set(BufferAllocationFlag::CpuWriteCombined);
-      buffer->rename(buffer->allocate(flags));
+        options = WMTResourceOptions(options | WMTResourceOptionCPUCacheModeWriteCombined);
+      }
+      const bool pool_eligible =
+          device_->buffer_pool_enabled && !create_not_resident &&
+          !(HeapFlags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER));
+      Rc<BufferAllocation> pooled;
+      if (pool_eligible)
+        pooled = device_->AcquirePooledBuffer(
+            buffer.ptr(), length, options, bool(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED), pool_lease_
+        );
+      if (pooled)
+        buffer->rename(std::move(pooled));
+      else
+        buffer->rename(buffer->allocate(flags));
     }
     if (!buffer->current()->buffer())
       return FAIL(E_OUTOFMEMORY);
     if (!pHeap && !Reserved) {
-      residency_bytes_ = buffer->current()->info().length;
+      committed_bytes_ = buffer->current()->info().length;
+      residency_bytes_ = pool_lease_ ? 0 : committed_bytes_;
       device_->resource_stats.committed_buffers.fetch_add(1, std::memory_order_relaxed);
-      device_->resource_stats.committed_buffer_bytes.fetch_add(int64_t(residency_bytes_), std::memory_order_relaxed);
+      device_->resource_stats.committed_buffer_bytes.fetch_add(int64_t(committed_bytes_), std::memory_order_relaxed);
       if (create_not_resident) {
         residency_ref_.store(0, std::memory_order_relaxed);
         device_->PooledMemory(int64_t(residency_bytes_));
@@ -164,22 +182,33 @@ public:
     if (imported_)
       device_->ImportedBuffer(false);
     const bool was_evicted = residency_bytes_ && residency_ref_.load(std::memory_order_acquire) == 0;
-    if (residency_bytes_) {
+    if (committed_bytes_) {
       device_->resource_stats.committed_buffers.fetch_sub(1, std::memory_order_relaxed);
-      device_->resource_stats.committed_buffer_bytes.fetch_sub(int64_t(residency_bytes_), std::memory_order_relaxed);
+      device_->resource_stats.committed_buffer_bytes.fetch_sub(int64_t(committed_bytes_), std::memory_order_relaxed);
       if (was_evicted) {
         device_->PooledMemory(-int64_t(residency_bytes_));
         device_->resource_stats.evicted_objects.fetch_sub(1, std::memory_order_relaxed);
         device_->resource_stats.evicted_bytes.fetch_sub(int64_t(residency_bytes_), std::memory_order_relaxed);
       }
     }
-    if (!buffer || !buffer->current()->buffer())
+    if (!buffer || !buffer->current()->buffer()) {
+      if (pool_lease_)
+        device_->ReleasePooledBuffer(std::move(pool_lease_), true);
       return;
+    }
     device_->UnregisterVA(buffer->current());
-    EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer), was_evicted] {
-      if (!was_evicted && !buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap))
-        device->UnregisterResidency(buffer->current()->buffer());
-    });
+    EndAfterWorkInFlight(
+        device_, [device = device_, buffer = std::move(buffer), lease = std::move(pool_lease_), was_evicted]() mutable {
+          if (lease) {
+            // Destroy the placed Metal buffer before returning its byte range for coalescing/reuse.
+            buffer = nullptr;
+            device->ReleasePooledBuffer(std::move(lease));
+            return;
+          }
+          if (!was_evicted && !buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+            device->UnregisterResidency(buffer->current()->buffer());
+        }
+    );
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -438,6 +467,200 @@ CreatePlacedBuffer(
   if (!ppResource)
     return S_FALSE;
   return buffer->QueryInterface(riid, ppResource);
+}
+
+Rc<BufferAllocation>
+MTLD3D12Device::AcquirePooledBuffer(
+    Buffer *buffer, uint64_t length, WMTResourceOptions options, bool not_zeroed, PooledBufferLease &lease
+) {
+  lease = {};
+  if (!buffer_pool_enabled || !buffer || !length)
+    return nullptr;
+
+  const uint64_t backing_length = align<uint64_t>(std::max<uint64_t>(length, 256ull), 16ull);
+  if (backing_length > max_buffer_length)
+    return nullptr;
+
+  const auto native = GetMTLDevice().heapBufferSizeAndAlign(backing_length, options);
+  if (!native.align)
+    return nullptr;
+
+  const uint64_t alignment = BufferRangePool::normalizeAlignment(native.align, 256ull);
+  const uint64_t needed = std::max<uint64_t>(backing_length, native.size);
+  const auto [alloc_size, eff_align] = buffer_pool_.computeRequest(needed, alignment);
+  if (!alloc_size)
+    return nullptr;
+
+  const uint32_t domain = static_cast<uint32_t>(options);
+  const bool is_private = (uint64_t(options) & 0xF0ull) == uint64_t(WMTResourceStorageModePrivate);
+  const bool require_zeroed = is_private && !not_zeroed;
+
+  BufferRangeAllocation range{};
+  WMT::Reference<WMT::Heap> heap;
+  uint64_t slab_size_to_create = 0;
+  std::vector<std::pair<WMT::Reference<WMT::Heap>, uint64_t>> evicted_heaps;
+
+  {
+    std::lock_guard<mullion::mutex> lock(buffer_pool_lock_);
+    if (buffer_pool_closed_)
+      return nullptr;
+    if (auto hit = buffer_pool_.tryAllocate(domain, needed, eff_align, require_zeroed)) {
+      range = *hit;
+      heap = buffer_pool_slabs_.at(range.slab_id);
+      buffer_pool_oldest_.store(buffer_pool_.oldestEmptyTimestamp(), std::memory_order_relaxed);
+    } else {
+      if (require_zeroed && buffer_pool_.hasEmptyDirtySlab(domain)) {
+        const uint64_t now = std::max<uint64_t>(GetTickCount64(), 1);
+        for (const auto &ev : buffer_pool_.evictEmptySlabs(now, 0, true, domain)) {
+          if (auto it = buffer_pool_slabs_.find(ev.slab_id); it != buffer_pool_slabs_.end()) {
+            evicted_heaps.emplace_back(std::move(it->second), ev.size);
+            buffer_pool_slabs_.erase(it);
+          }
+        }
+        buffer_pool_oldest_.store(buffer_pool_.oldestEmptyTimestamp(), std::memory_order_relaxed);
+      }
+      const uint64_t max_slab_limit = std::max<uint64_t>(
+          buffer_pool_.config().initial_slab_size,
+          std::min<uint64_t>(buffer_pool_.config().max_slab_size, memory::Limit(GetMTLDevice()) / 8)
+      );
+      slab_size_to_create = buffer_pool_.chooseSlabSize(domain, alloc_size, eff_align, max_slab_limit);
+    }
+  }
+
+  for (auto &[old_heap, old_size] : evicted_heaps) {
+    PooledMemory(-int64_t(old_size));
+    UnregisterResidency(old_heap);
+  }
+
+  bool created_slab = false;
+  uint64_t created_slab_size = 0;
+
+  if (!range) {
+    if (!slab_size_to_create || memory::Short(GetMTLDevice()))
+      return nullptr;
+    if (memory::LimitApplies() && !memory::AdmitBytes(GetMTLDevice(), slab_size_to_create))
+      return nullptr;
+
+    WMTHeapInfo heap_info{};
+    heap_info.options = options;
+    heap_info.size = slab_size_to_create;
+    heap_info.sparse_page_size = GetSparsePageSize();
+    heap_info.type = WMTHeapTypePlacement;
+    WMT::Reference<WMT::Heap> new_heap = GetMTLDevice().newHeap(heap_info);
+    if (!new_heap)
+      return nullptr;
+
+    RegisterResidency(new_heap);
+
+    {
+      std::lock_guard<mullion::mutex> lock(buffer_pool_lock_);
+      if (buffer_pool_closed_) {
+        // Device is tearing down; undo residency outside the lock.
+        heap = std::move(new_heap);
+      } else {
+        const uint64_t now = std::max<uint64_t>(GetTickCount64(), 1);
+        const uint64_t slab_id = buffer_pool_.addSlab(domain, slab_size_to_create, now);
+        buffer_pool_slabs_.emplace(slab_id, new_heap);
+        if (auto alloc = buffer_pool_.allocateFromNewSlab(slab_id, needed, eff_align)) {
+          range = *alloc;
+          heap = std::move(new_heap);
+          created_slab = true;
+          created_slab_size = slab_size_to_create;
+        }
+        buffer_pool_oldest_.store(buffer_pool_.oldestEmptyTimestamp(), std::memory_order_relaxed);
+      }
+    }
+
+    if (!range) {
+      if (heap)
+        UnregisterResidency(heap);
+      return nullptr;
+    }
+  }
+
+  if (created_slab)
+    PooledMemory(int64_t(created_slab_size - range.size));
+  else
+    PooledMemory(-int64_t(range.size));
+
+  auto allocation = buffer->place(heap, range.offset, options, backing_length);
+  if (!allocation || !allocation->buffer()) {
+    ReleasePooledBuffer(PooledBufferLease{range, std::move(heap)}, /*preserve_zeroed=*/true);
+    return nullptr;
+  }
+
+  if (!is_private && !not_zeroed && !range.zeroed) {
+    void *mapped = allocation->mappedMemory(0);
+    if (!mapped) {
+      allocation = nullptr;
+      ReleasePooledBuffer(PooledBufferLease{range, std::move(heap)}, /*preserve_zeroed=*/true);
+      return nullptr;
+    }
+    memset(mapped, 0, backing_length);
+  }
+
+  lease = PooledBufferLease{range, std::move(heap)};
+  return allocation;
+}
+
+void
+MTLD3D12Device::ReleasePooledBuffer(PooledBufferLease &&lease, bool preserve_zeroed) {
+  if (!lease)
+    return;
+
+  const BufferRangeAllocation range = lease.range;
+  std::vector<std::pair<WMT::Reference<WMT::Heap>, uint64_t>> freed_heaps;
+
+  {
+    std::lock_guard<mullion::mutex> lock(buffer_pool_lock_);
+    const uint64_t now = std::max<uint64_t>(GetTickCount64(), 1);
+    buffer_pool_.release(range, now, preserve_zeroed);
+    const bool purge = buffer_pool_closed_ || memory::Governing();
+    for (const auto &ev : buffer_pool_.evictEmptySlabs(now, kBufferPoolAge, purge)) {
+      if (auto it = buffer_pool_slabs_.find(ev.slab_id); it != buffer_pool_slabs_.end()) {
+        freed_heaps.emplace_back(std::move(it->second), ev.size);
+        buffer_pool_slabs_.erase(it);
+      }
+    }
+    buffer_pool_oldest_.store(buffer_pool_.oldestEmptyTimestamp(), std::memory_order_relaxed);
+  }
+
+  int64_t pooled_delta = int64_t(range.size);
+  for (auto &[old_heap, old_size] : freed_heaps) {
+    pooled_delta -= int64_t(old_size);
+    UnregisterResidency(old_heap);
+  }
+  if (pooled_delta != 0)
+    PooledMemory(pooled_delta);
+  lease = {};
+}
+
+void
+MTLD3D12Device::AgeBufferPool(uint64_t age, bool close) {
+  std::vector<std::pair<WMT::Reference<WMT::Heap>, uint64_t>> freed_heaps;
+  {
+    std::lock_guard<mullion::mutex> lock(buffer_pool_lock_);
+    if (close)
+      buffer_pool_closed_ = true;
+    const uint64_t now = std::max<uint64_t>(GetTickCount64(), 1);
+    for (const auto &ev : buffer_pool_.evictEmptySlabs(now, age, age == 0 || close)) {
+      if (auto it = buffer_pool_slabs_.find(ev.slab_id); it != buffer_pool_slabs_.end()) {
+        freed_heaps.emplace_back(std::move(it->second), ev.size);
+        buffer_pool_slabs_.erase(it);
+      }
+    }
+    buffer_pool_oldest_.store(buffer_pool_.oldestEmptyTimestamp(), std::memory_order_relaxed);
+  }
+  for (auto &[old_heap, old_size] : freed_heaps) {
+    PooledMemory(-int64_t(old_size));
+    UnregisterResidency(old_heap);
+  }
+}
+
+BufferRangePoolStats
+MTLD3D12Device::BufferPoolStats() {
+  std::lock_guard<mullion::mutex> lock(buffer_pool_lock_);
+  return buffer_pool_.stats();
 }
 
 } // namespace mullion

@@ -129,11 +129,12 @@ public:
     info.type = WMTHeapTypePlacement;
 
     auto fits = [&] { return memory::Admit(device_->GetMTLDevice(), [&] { return uint64_t(info.size); }); };
-    if (!fits() && (device_->AgeTexturePool(0), device_->CommitResidency(), !fits()))
+    if (!fits() && (device_->AgeTexturePool(0), device_->AgeBufferPool(0), device_->CommitResidency(), !fits()))
       return FAIL(E_OUTOFMEMORY);
     heap = device_->GetMTLDevice().newHeap(info);
     if (!heap) {
       device_->AgeTexturePool(0);
+      device_->AgeBufferPool(0);
       device_->CommitResidency();
       heap = device_->GetMTLDevice().newHeap(info);
     }

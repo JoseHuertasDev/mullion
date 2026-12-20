@@ -60,11 +60,17 @@ BufferAllocation::BufferAllocation(
 };
 
 BufferAllocation::BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t offset, bool private_storage) :
-    info_{.length = length, .options = Buffer::placement_options(private_storage)},
+    BufferAllocation(length, heap, offset, Buffer::placement_options(private_storage)) {}
+
+BufferAllocation::BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t offset, WMTResourceOptions options) :
+    info_{.length = length, .options = options},
     flags_(BufferAllocationFlag::AllocatedOnHeap),
     suballocation_size_(length) {
+  const bool private_storage = (uint64_t(options) & 0xF0ull) == uint64_t(WMTResourceStorageModePrivate);
   if (private_storage)
     flags_.set(BufferAllocationFlag::CpuInvisible);
+  if (uint64_t(options) & uint64_t(WMTResourceOptionCPUCacheModeWriteCombined))
+    flags_.set(BufferAllocationFlag::CpuWriteCombined);
   fenceTrackers.resize(suballocation_count_);
   obj_ = heap.newBuffer(info_, offset);
   if (diag::profile && obj_)
@@ -250,6 +256,11 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, uint32_t names, std::shared_
 Rc<BufferAllocation>
 Buffer::place(WMT::Heap heap, uint64_t offset, bool private_storage) {
   return new BufferAllocation(length_, heap, offset, private_storage);
+}
+
+Rc<BufferAllocation>
+Buffer::place(WMT::Heap heap, uint64_t offset, WMTResourceOptions options, uint64_t backing_length) {
+  return new BufferAllocation(backing_length ? backing_length : length_, heap, offset, options);
 }
 
 Rc<BufferAllocation>

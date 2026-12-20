@@ -27,6 +27,7 @@
 #include "dxgi_interfaces.h"
 #include "airconv_public.h"
 #include "mullion_buffer.hpp"
+#include "mullion_buffer_pool.hpp"
 #include "mullion_command.hpp"
 #include "mullion_diag.hpp"
 #include "mullion_fence.hpp"
@@ -1284,6 +1285,40 @@ private:
   std::atomic<uint64_t> texture_pool_oldest_ = 0;
 
 public:
+  // GMLake-inspired free-range pool for committed D3D12 buffers on compatible placement Metal heaps.
+  // Textures and per-frame render temporaries are never placed here; freed ranges are returned only
+  // after GPU work in flight completes (EndAfterWorkInFlight), then immediately coalesced with neighbors.
+  struct PooledBufferLease {
+    BufferRangeAllocation range{};
+    WMT::Reference<WMT::Heap> heap;
+
+    explicit operator bool() const noexcept { return bool(range) && bool(heap); }
+  };
+
+  Rc<BufferAllocation> AcquirePooledBuffer(
+      Buffer *buffer, uint64_t length, WMTResourceOptions options, bool not_zeroed, PooledBufferLease &lease
+  );
+  void ReleasePooledBuffer(PooledBufferLease &&lease, bool preserve_zeroed = false);
+  void AgeBufferPool(uint64_t age, bool close = false);
+  void
+  AgeBufferPool() {
+    uint64_t oldest = buffer_pool_oldest_.load(std::memory_order_relaxed);
+    if (oldest && memory::Governing())
+      AgeBufferPool(0);
+    else if (oldest && GetTickCount64() - oldest > kBufferPoolAge)
+      AgeBufferPool(kBufferPoolAge);
+  }
+  BufferRangePoolStats BufferPoolStats();
+  static constexpr uint64_t kBufferPoolAge = 2000;
+
+private:
+  mullion::mutex buffer_pool_lock_;
+  BufferRangePool buffer_pool_;
+  std::unordered_map<uint64_t, WMT::Reference<WMT::Heap>> buffer_pool_slabs_;
+  bool buffer_pool_closed_ = false;
+  std::atomic<uint64_t> buffer_pool_oldest_ = 0;
+
+public:
 
   // the buffer an address lies in, or none. pEnd, when given, is where the addresses that find the same buffer end:
   // its end, or the next buffer's start
@@ -1388,6 +1423,8 @@ public:
   // are dropped, instead of failing its creation (d3d12.ignoreFailedPipelines): an application
   // that does not expect CreateGraphicsPipelineState to fail keeps running without that pipeline's work
   bool ignore_failed_pipelines = false;
+  // GMLake-style suballocation and free-range coalescing for committed D3D12 buffers (d3d12.bufferPool)
+  bool buffer_pool_enabled = true;
 
   // the scratch area each list's indirect stream output commands share, from D3D11's start (kStagingBlockSize): a
   // command that lacked room was not run, and grows it for lists recorded later

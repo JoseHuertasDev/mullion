@@ -173,6 +173,7 @@ private:
       std::shared_ptr<void> memory
   );
   BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t offset, bool private_storage);
+  BufferAllocation(uint64_t length, WMT::Heap heap, uint64_t offset, WMTResourceOptions options);
   BufferAllocation(
       WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size
   );
@@ -222,6 +223,7 @@ public:
     );
   }
   Rc<BufferAllocation> place(WMT::Heap heap, uint64_t offset, bool private_storage = false);
+  Rc<BufferAllocation> place(WMT::Heap heap, uint64_t offset, WMTResourceOptions options, uint64_t backing_length = 0);
   // a placement sparse buffer, whose tiles are mapped to heaps later
   Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, WMTSparsePageSize page_size);
   // an allocation of a Metal buffer another API made, at its GPU address and with its CPU mapping or none

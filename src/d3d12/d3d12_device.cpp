@@ -507,6 +507,7 @@ public:
   ~MTLD3D12DeviceImpl() {
     heartbeat::Forget(heartbeat_);
     AgeTexturePool(0);
+    AgeBufferPool(0, true);
     if (archive_opener_)
       archive_opener_->Cancel();
     if (archive_writer_.joinable()) {
@@ -551,6 +552,7 @@ public:
     heartbeat_ = heartbeat::Watch([this](bool resident) {
       // an idle GPU: the pooled textures no target is made from go back
       AgeTexturePool();
+      AgeBufferPool();
       std::vector<WMT::Reference<WMT::Allocation>> retired;
       {
         std::unique_lock<mullion::mutex> lock(residency_lock_);
@@ -569,6 +571,9 @@ public:
     immediate_markers = Config::getInstance().getOption<bool>("d3d12.immediateMarkers", false);
     ignore_failed_pipelines = Config::getInstance().getOption<bool>("d3d12.ignoreFailedPipelines", false);
     report_emulated_features = Config::getInstance().getOption<bool>("d3d12.reportEmulatedFeatures", false);
+    buffer_pool_enabled = Config::getInstance().getOption<bool>("d3d12.bufferPool", true);
+    if (auto env_pool = env::getEnvVar("MULLION_D3D12_BUFFER_POOL"); !env_pool.empty())
+      buffer_pool_enabled = env_pool != "0" && env_pool != "false" && env_pool != "False";
     // Optional memory keeper (Alloy 3.0.1): pins hot game pages in RAM inside a budget to prevent compressor stalls on 16 GB Macs.
     {
       int keep_mb = Config::getInstance().getOption<int>("d3d12.keepMemoryMB", 0);
@@ -2041,7 +2046,7 @@ public:
       if (info.SizeInBytes == UINT64_MAX)
         return FAIL(E_INVALIDARG);
       auto fits = [&] { return memory::AdmitBytes(GetMTLDevice(), info.SizeInBytes); };
-      if (!fits() && (AgeTexturePool(0), !fits()))
+      if (!fits() && (AgeTexturePool(0), AgeBufferPool(0), !fits()))
         return FAIL(E_OUTOFMEMORY);
     }
     switch (pDesc->Dimension) {
