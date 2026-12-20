@@ -2,7 +2,9 @@
 
 #include <atomic>
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -122,6 +124,8 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
     Instruction *source;
     unsigned word, size, broadcast;
     bool mask;
+    BasicBlock *join = nullptr;
+    SmallVector<std::pair<unsigned, unsigned>, 4> reuse = {};
 
     Type *payload() const {
       auto type = source->getType();
@@ -129,7 +133,10 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
     }
   };
   SmallVector<Field, 32> fields;
-  unsigned used = 0;
+  // Mesa's AGX preamble separates the cost of materializing a result
+  // from the cost of rebuilding it. Treat scalar permutations as moves.
+  DenseMap<Value *, std::pair<unsigned, unsigned>> slots;
+  unsigned used = 0, saved = 0, guarded = 0;
   for (auto &i : instructions(fn)) {
     if (!per.count(&i) || !any_of(i.users(), [&](auto *u) { return varying.count(u); }))
       continue;
@@ -154,13 +161,97 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
         size = 1;
       }
     }
+    Field field{&i, used, size, broadcast, element->isIntegerTy(1)};
+    // A matrix and its transpose can share exactly the same payload.
+    // Match SSA identity only, never arithmetic equivalence. Keep whole
+    // vectors in memory unless *every* lane already has a location.
+    auto cast = dyn_cast<BitCastInst>(&i);
+    if (cast && size >= 2 && size <= 4 && element->isFloatTy() &&
+        cast->getSrcTy() == FixedVectorType::get(Type::getInt32Ty(module.getContext()), size)) {
+      SmallVector<Value *, 4> lanes;
+      for (unsigned k = 0; k < size; ++k) {
+        auto value = findScalarElement(cast->getOperand(0), k);
+        if (!value || !isa<Instruction>(value))
+          break;
+        lanes.push_back(value);
+      }
+      if (lanes.size() == size) {
+        if (all_of(lanes, [&](Value *v) { return slots.count(v); })) {
+          for (auto v : lanes)
+            field.reuse.push_back(slots.lookup(v));
+          saved += size;
+          size = 0;
+        } else {
+          for (unsigned k = 0; k < size; ++k)
+            slots.try_emplace(lanes[k], fields.size(), k);
+        }
+      }
+    }
     if (used + size > words)
       return false;
-    fields.push_back({&i, used, size, broadcast, element->isIntegerTy(1)});
+    fields.push_back(std::move(field));
     used += size;
   }
   if (fields.empty())
     return false;
+
+  // Spend remaining words on expensive uniform work inside one-arm
+  // diamonds. Transport the exact predicate too: an untaken producer
+  // arm can never supply a value to a taken arm in the vertex shader.
+  SmallPtrSet<Instruction *, 16> sent;
+  for (const auto &field : fields)
+    sent.insert(field.source);
+  for (auto &arm : *fn) {
+    auto head = arm.getSinglePredecessor();
+    auto join = arm.getSingleSuccessor();
+    if (used == words || !head || !join || !join->hasNPredecessors(2) ||
+        !dom.dominates(head, exit->getParent()))
+      continue;
+    auto br = dyn_cast<BranchInst>(head->getTerminator());
+    if (!br || !br->isConditional() || (br->getSuccessor(0) != join && br->getSuccessor(1) != join))
+      continue;
+    auto guard = dyn_cast<Instruction>(br->getCondition());
+    if (!guard || !per.count(guard))
+      continue;
+    SmallVector<Instruction *, 8> candidates;
+    for (auto &i : arm) {
+      auto shuffle = dyn_cast<ShuffleVectorInst>(&i);
+      if (!shuffle || !per.count(&i) || !isa<FixedVectorType>(i.getType()) ||
+          !i.getType()->getScalarType()->isFloatTy() ||
+          !any_of(i.users(), [&](auto u) { return varying.count(u); }))
+        continue;
+      auto lanes = shuffle->getShuffleMask();
+      if (lanes.front() >= 0 && all_of(lanes, [&](int x) { return x == lanes.front(); }))
+        candidates.push_back(&i);
+    }
+    unsigned extra = candidates.size() + !sent.count(guard);
+    if (candidates.empty() || extra > words - used)
+      continue;
+    // Score the shared DAG once. Shuffles and casts are free, arithmetic
+    // has unit cost and a division is worth at least four simple ops.
+    SmallPtrSet<Instruction *, 32> visited;
+    auto pending = candidates;
+    unsigned cost = 0;
+    while (!pending.empty() && cost < 4 * extra) {
+      auto i = pending.pop_back_val();
+      if (!visited.insert(i).second)
+        continue;
+      if (isa<BinaryOperator>(i))
+        cost += i->getOpcode() == Instruction::FDiv ? 4 : 1;
+      for (auto &operand : i->operands())
+        if (auto input = dyn_cast<Instruction>(operand.get()); input && input->getParent() == &arm && per.count(input))
+          pending.push_back(input);
+    }
+    if (cost < 4 * extra)
+      continue;
+    if (sent.insert(guard).second)
+      fields.push_back({guard, used++, 1, 0, true});
+    for (auto i : candidates) {
+      unsigned width = llvm::cast<FixedVectorType>(i->getType())->getNumElements();
+      fields.push_back({i, used++, 1, width, false, join});
+      ++guarded;
+    }
+  }
 
   auto &ctx = module.getContext();
   IRBuilder<> b(ctx);
@@ -207,9 +298,18 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
         a.replaceAllUsesWith(UndefValue::get(a.getType()));
       }
     b.SetInsertPoint(exit);
-    for (auto field : fields) {
+    for (const auto &field : fields) {
+      if (!field.reuse.empty())
+        continue;
       Type *storage = field.payload()->isVectorTy() ? (Type *)FixedVectorType::get(i32, field.size) : i32;
       Value *source = field.source;
+      if (field.join) {
+        auto arm = field.source->getParent();
+        auto phi = PHINode::Create(source->getType(), 2, "preamble.arm", &field.join->front());
+        phi->addIncoming(source, arm);
+        phi->addIncoming(Constant::getNullValue(source->getType()), arm->getSinglePredecessor());
+        source = phi;
+      }
       if (field.broadcast)
         source = b.CreateExtractElement(source, b.getInt32(0));
       auto value = field.mask ? b.CreateZExt(source, storage) : b.CreateBitCast(source, storage);
@@ -229,13 +329,26 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
       a.replaceAllUsesWith(next->getArg(a.getArgNo()));
     auto offset = b.CreateMul(next->getArg(instance->getArgNo()), b.getInt32(words));
     data = b.CreateGEP(i32, next->getArg(fn->arg_size()), offset);
-    for (auto field : fields) {
+    SmallVector<Value *, 32> imports;
+    for (const auto &field : fields) {
       auto ty = field.payload();
+      if (!field.reuse.empty()) {
+        Value *vector = PoisonValue::get(ty);
+        unsigned n = 0;
+        for (auto [row, lane] : field.reuse) {
+          auto scalar = b.CreateExtractElement(imports[row], b.getInt32(lane));
+          vector = b.CreateInsertElement(vector, scalar, b.getInt32(n++));
+        }
+        imports.push_back(vector);
+        field.source->replaceAllUsesWith(vector);
+        continue;
+      }
       Type *storage = ty->isVectorTy() ? (Type *)FixedVectorType::get(i32, field.size) : i32;
       auto address = b.CreateGEP(i32, data, b.getInt32(field.word));
       auto value = b.CreateAlignedLoad(storage, b.CreateBitCast(address, storage->getPointerTo(2)), Align(4));
       auto unpacked = field.mask ? b.CreateTrunc(value, ty) : b.CreateBitCast(value, ty);
-      field.source->replaceAllUsesWith(field.broadcast ? b.CreateVectorSplat(field.broadcast, unpacked) : unpacked);
+      imports.push_back(field.broadcast ? b.CreateVectorSplat(field.broadcast, unpacked) : unpacked);
+      field.source->replaceAllUsesWith(imports.back());
     }
     SmallVector<Metadata *> args;
     for (auto &op : inputs->operands())
@@ -258,6 +371,11 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
     return false;
   if (verifyModule(module, &out))
     return false;
+  if (!producer && (saved || guarded)) {
+    static std::atomic_flag reported{};
+    if (!reported.test_and_set(std::memory_order_relaxed))
+      llvm::errs() << "mullion: Mesa preamble, " << saved << " reused lanes, " << guarded << " guarded exports\n";
+  }
   if (!producer && samples) {
     static std::atomic_flag reported{};
     if (!reported.test_and_set(std::memory_order_relaxed))
