@@ -142,14 +142,16 @@ public:
         flags.set(BufferAllocationFlag::CpuWriteCombined);
         options = WMTResourceOptions(options | WMTResourceOptionCPUCacheModeWriteCombined);
       }
+      // Only buffers with undefined initial contents can freely reuse a dirty
+      // range. Zeroed private buffers would strand freed space in live slabs,
+      // and zeroed uploads would require a synchronous clear on reuse.
+      const bool not_zeroed = HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
       const bool pool_eligible =
-          device_->buffer_pool_enabled && !create_not_resident &&
+          device_->buffer_pool_enabled && not_zeroed && !create_not_resident &&
           !(HeapFlags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER));
       Rc<BufferAllocation> pooled;
       if (pool_eligible)
-        pooled = device_->AcquirePooledBuffer(
-            buffer.ptr(), length, options, bool(HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED), pool_lease_
-        );
+        pooled = device_->AcquirePooledBuffer(buffer.ptr(), length, options, not_zeroed, pool_lease_);
       if (pooled)
         buffer->rename(std::move(pooled));
       else
