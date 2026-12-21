@@ -1,4 +1,4 @@
-// The optional presentation clock follows the producer. Uneven completion times
+// The optional presentation clock follows the producer. Uneven submissions
 // should spend the queued interval without delaying a reset or growing the queue.
 #include "unix/bw_pacing.h"
 #include <cstdio>
@@ -59,5 +59,18 @@ main() {
     if (due <= previous || due < now || due > now + 0.022 + 1e-9 || (i > 160 && due != now))
       return 9;
   }
+  // An explicit minimum duration breaks the immediate-present sequence even
+  // when the next submission is only a few milliseconds away.
+  for (int i = 0; i < 60; ++i) {
+    now += 0.033;
+    bw_pacing_next(&p, now);
+  }
+  if (p.due <= now)
+    return 10;
+  bw_pacing_reset(&p);
+  now += 0.004;
+  if (bw_pacing_next(&p, now) != now || bw_pacing_next(&p, now + 0.008) != now + 0.008)
+    return 11;
+
   printf("passed: bounded presentation and recovery, worst interval %.2f ms\n", worst * 1000);
 }

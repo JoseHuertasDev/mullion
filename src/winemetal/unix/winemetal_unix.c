@@ -1845,58 +1845,32 @@ pace_immediate(void) {
   return enabled;
 }
 
+// Keep the clock on the layer, but let Metal own ordering and drawable lifetime.
+// Measure from submission so GPU work consumes the reserve instead of adding a
+// second wait after completion. A late buffer presents as soon as it is ready.
 @interface MullionFramePacer : NSObject {
-  dispatch_queue_t delivery;
   struct bw_pacing clock;
-  _Atomic uint64_t submitted;
-  uint64_t scheduled, delivered;
-  _Atomic uint64_t epoch;
 }
 - (void)enqueue:(id<MTLDrawable>)drawable buffer:(id<MTLCommandBuffer>)buffer;
 - (void)reset;
 @end
 
 @implementation MullionFramePacer
-- (instancetype)init {
-  if ((self = [super init]))
-    delivery = dispatch_queue_create("mullion-present",
-        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
-  return self;
-}
-
-- (void)dealloc {
-  dispatch_release(delivery);
-  [super dealloc];
-}
-
 - (void)reset {
-  atomic_fetch_add_explicit(&epoch, 1, memory_order_relaxed);
-  dispatch_async(delivery, ^{ self->clock = (struct bw_pacing){0}; });
+  @synchronized(self) {
+    bw_pacing_reset(&clock);
+  }
 }
 
 - (void)enqueue:(id<MTLDrawable>)drawable buffer:(id<MTLCommandBuffer>)buffer {
-  uint64_t frame = atomic_fetch_add_explicit(&submitted, 1, memory_order_relaxed) + 1;
-  uint64_t generation = atomic_load_explicit(&epoch, memory_order_relaxed);
-  [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-    if (completed.status != MTLCommandBufferStatusCompleted)
-      return;
-    double ready = bw_now_sec();
-    // Keep the deadline calculation and presentation ordered per layer. Neither Metal's
-    // callback nor the CPU issuing the next frame waits for the presentation deadline.
-    dispatch_async(self->delivery, ^{
-      if (generation != atomic_load_explicit(&self->epoch, memory_order_relaxed) || frame <= self->scheduled)
-        return;
-      self->scheduled = frame;
-      double due = bw_pacing_next(&self->clock, ready);
-      int64_t delay = (int64_t)(fmax(0, due - bw_now_sec()) * NSEC_PER_SEC);
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), self->delivery, ^{
-        if (generation != atomic_load_explicit(&self->epoch, memory_order_relaxed) || frame <= self->delivered)
-          return;
-        self->delivered = frame;
-        [drawable present];
-      });
-    });
-  }];
+  @synchronized(self) {
+    double now = bw_now_sec();
+    double due = bw_pacing_next(&clock, now);
+    if (due > now)
+      [buffer presentDrawable:drawable atTime:due];
+    else
+      [buffer presentDrawable:drawable];
+  }
 }
 @end
 

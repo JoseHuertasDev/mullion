@@ -2,11 +2,16 @@
 
 #include <math.h>
 
-// Time in seconds. One clock per layer. Keeping some completed work in reserve lets a
-// slow frame spend that reserve instead of passing its whole delay to the display.
+// One clock per layer, in seconds on the Core Animation timebase. Use the time
+// the producer requests presentation, so GPU execution can overlap the reserve.
 struct bw_pacing {
   double last, period, due;
 };
+
+static inline void
+bw_pacing_reset(struct bw_pacing *p) {
+  p->last = p->period = p->due = 0;
+}
 
 static inline double
 bw_pacing_next(struct bw_pacing *p, double now) {
