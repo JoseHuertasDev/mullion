@@ -654,6 +654,10 @@ enum SM50_SHADER_FLAG {
   SM50_SHADER_FLAG_REUSE_TEXEL_ROWS = 1 << 27,
   /* Prove scalar ranges in the final fragment program before folding clamps. */
   SM50_SHADER_FLAG_INTERVAL_BOUNDS = 1 << 28,
+  /* Emit speculatable, bit-exact LLVM IR for texture array index clamping so LICM can hoist invariant clamps. */
+  SM50_SHADER_FLAG_HOIST_ARRAY_INDEX = 1 << 29,
+  /* Prove finite scalar bounds before removing redundant float-to-integer conversion guards. */
+  SM50_SHADER_FLAG_CONVERT_GUARDS = 1 << 30,
 };
 
 /* what a view instanced draw binds at SM50_BINDING_INDEX_VIEW_INSTANCE for each of its views */

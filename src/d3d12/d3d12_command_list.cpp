@@ -34,6 +34,7 @@
 #include "mullion_olla.hpp"
 #include "mullion_scaler.hpp"
 #include "config/config.hpp"
+#include "d3d12_upscale_depth.hpp"
 
 namespace mullion {
 
@@ -8297,7 +8298,45 @@ public:
   // where content of `size` texels that starts at `offset` starts in a texture of `extent`: as far in as it fits
   static uint32_t
   ContentOffset(uint32_t offset, uint32_t size, uint32_t extent) {
-    return size >= extent ? 0 : std::min(offset, extent - size);
+    return UpscaleContentOffset(offset, size, extent);
+  }
+
+  void
+  ConvertUpscaleDepth(
+      Texture *source, WMT::Texture view, WMT::Texture output, WMT::ComputePipelineState pipeline,
+      const UpscaleDepthParams &params, uint32_t dispatch_w, uint32_t dispatch_h
+  ) {
+    const uint32_t clamped_w = std::min(dispatch_w, uint32_t(output.width()));
+    const uint32_t clamped_h = std::min(dispatch_h, uint32_t(output.height()));
+    if (!clamped_w || !clamped_h || !params.src_w || !params.src_h)
+      return;
+    UpscaleDepthParams clamped = params;
+    clamped.dst_w = std::min(clamped.dst_w, clamped_w);
+    clamped.dst_h = std::min(clamped.dst_h, clamped_h);
+    if (!clamped.dst_w || !clamped.dst_h)
+      return;
+    UsedTexture(source);
+    StartComputePass();
+    auto &pso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
+    pso.type = WMTComputeCommandSetPSO;
+    pso.pso = pipeline;
+    pso.threadgroup_size = {8, 4, 1};
+    auto &from = allocator_->EncodeComputeCommand<wmtcmd_compute_settexture>();
+    from.type = WMTComputeCommandSetTexture;
+    from.texture = view.handle;
+    from.index = 0;
+    auto &to = allocator_->EncodeComputeCommand<wmtcmd_compute_settexture>();
+    to.type = WMTComputeCommandSetTexture;
+    to.texture = output.handle;
+    to.index = 1;
+    auto &bytes = allocator_->EncodeComputeCommand<wmtcmd_compute_setbytes>();
+    bytes.type = WMTComputeCommandSetBytes;
+    bytes.bytes.set(memcpy(allocator_->AllocateCPUHeap(sizeof(clamped), 16), &clamped, sizeof(clamped)));
+    bytes.length = sizeof(clamped);
+    bytes.index = 0;
+    auto &dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
+    dispatch.type = WMTComputeCommandDispatchThreads;
+    dispatch.size = {clamped.dst_w, clamped.dst_h, 1};
   }
 
   // MetalFX reads depth and motion vectors at the input resolution: inputs at another size (or motion vectors in an
@@ -8708,9 +8747,24 @@ public:
     uint32_t color_x = ContentOffset(pDesc->ColorOffsetX, content_width, color->width());
     uint32_t color_y = ContentOffset(pDesc->ColorOffsetY, content_height, color->height());
     uint32_t depth_x = pDesc->DepthOffsetX, depth_y = pDesc->DepthOffsetY;
+    UpscaleDepthPlan depth_plan{};
     if (resize_depth) {
-      depth_x = uint64_t(depth_x) * scaler_in_w / depth->width();
-      depth_y = uint64_t(depth_y) * scaler_in_h / depth->height();
+      depth_plan = PlanUpscaleDepthConvert({
+          .use_drs_staging = use_drs_staging,
+          .depth_has_stencil = depth_has_stencil,
+          .color_w = color->width(),
+          .color_h = color->height(),
+          .depth_w = depth->width(),
+          .depth_h = depth->height(),
+          .content_w = content_width,
+          .content_h = content_height,
+          .scaler_in_w = scaler_in_w,
+          .scaler_in_h = scaler_in_h,
+          .depth_offset_x = depth_x,
+          .depth_offset_y = depth_y,
+      });
+      depth_x = depth_plan.prop_depth_x;
+      depth_y = depth_plan.prop_depth_y;
     } else {
       depth_x = ContentOffset(depth_x, content_width, depth->width());
       depth_y = ContentOffset(depth_y, content_height, depth->height());
@@ -8806,7 +8860,10 @@ public:
 
     // bring mismatched depth and motion inputs to the input resolution before MetalFX runs
     if (resize_depth)
-      ConvertUpscaleInput(depth, UpscaleView(depth, depth_format), cache->depth, device_->resize_upscale_depth);
+      ConvertUpscaleDepth(
+          depth, UpscaleView(depth, depth_format), cache->depth, device_->resize_upscale_depth, depth_plan.params,
+          depth_plan.dispatch_w, depth_plan.dispatch_h
+      );
     if (motion_pass) {
       const float scale[2] = {pDesc->MotionVectorScaleX, pDesc->MotionVectorScaleY};
       ConvertUpscaleInput(motion, UpscaleView(motion, motion_format), cache->motion, device_->downscale_motion, scale);

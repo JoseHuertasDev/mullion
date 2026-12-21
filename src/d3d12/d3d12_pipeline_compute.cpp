@@ -96,6 +96,9 @@ public:
     bool analyze = bounds && !shader_validation && !groups_work_together && common.simd_width == 32 &&
                    threadgroup_size.width >= 32 && ref_cs.UAVSlotMask == 1 && ref_cs.SRVSlotMaskLo == 3 &&
                    !ref_cs.SRVSlotMaskHi;
+    // Keep the opt-in conversion-guard transform in the shader cache key and fallback path.
+    if (device_->ShaderVariantFlags() & SM50_SHADER_FLAG_CONVERT_GUARDS)
+      common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_CONVERT_GUARDS);
     auto original_flags = common.flags;
     if (analyze)
       common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS);

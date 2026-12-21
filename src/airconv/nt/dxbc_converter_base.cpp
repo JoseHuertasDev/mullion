@@ -2238,10 +2238,75 @@ Converter::ConvertToHalfTowardZero(llvm::Value *Value) {
 llvm::Value *
 Converter::ClampArrayIndex(llvm::Value *ShaderValue, llvm::Value *Metadata) {
   using namespace llvm::air;
+  auto max_index = ir.CreateSub(DecodeTextureArrayLength(Metadata), ir.getInt32(1));
+  if (air.Has(SM50_SHADER_FLAG_HOIST_ARRAY_INDEX) && ShaderValue->getType()->isFloatTy()) {
+    // Emit bit-exact, speculatable standard LLVM IR without marking AIR intrinsic families
+    // speculatable. Clear fast-math flags so NaN, infinities, and IEEE-754 RNE rounding remain exact.
+    llvm::IRBuilder<>::FastMathFlagGuard strict(ir);
+    ir.clearFastMathFlags();
+    auto *i32_ty = ir.getInt32Ty();
+    auto *f32_ty = ir.getFloatTy();
+
+    llvm::Value *int_src = nullptr;
+    bool is_signed = false;
+    if (auto *ui = llvm::dyn_cast<llvm::UIToFPInst>(ShaderValue)) {
+      int_src = ui->getOperand(0);
+      is_signed = false;
+    } else if (auto *si = llvm::dyn_cast<llvm::SIToFPInst>(ShaderValue)) {
+      int_src = si->getOperand(0);
+      is_signed = true;
+    } else if (auto *call = llvm::dyn_cast<llvm::CallInst>(ShaderValue)) {
+      if (auto *callee = call->getCalledFunction(); callee && call->arg_size() == 1) {
+        auto name = callee->getName();
+        if (name == "air.convert.f.f32.u.i32" || name == "air.convert.f.f32.u.i16") {
+          int_src = call->getArgOperand(0);
+          is_signed = false;
+        } else if (name == "air.convert.f.f32.s.i32" || name == "air.convert.f.f32.s.i16") {
+          int_src = call->getArgOperand(0);
+          is_signed = true;
+        }
+      }
+    }
+
+    if (int_src && int_src->getType()->isIntegerTy()) {
+      unsigned bits = int_src->getType()->getIntegerBitWidth();
+      if (bits <= 24) {
+        llvm::Value *val = is_signed ? ir.CreateSExt(int_src, i32_ty) : ir.CreateZExt(int_src, i32_ty);
+        if (is_signed)
+          val = ir.CreateBinaryIntrinsic(llvm::Intrinsic::smax, val, ir.getInt32(0));
+        return ir.CreateBinaryIntrinsic(llvm::Intrinsic::smin, val, max_index);
+      }
+      if (bits == 32) {
+        // Largest u32 whose IEEE-754 binary32 RNE conversion is strictly below 2^31 (0x7FFFFF80 = 2^31 - 128;
+        // midpoint 0x7FFFFFC0 rounds to even 2^31 and saturates to INT32_MAX).
+        constexpr uint32_t kMaxBefore2Pow31 = 0x7FFFFFBFu;
+        llvm::Value *nonneg = is_signed ? ir.CreateBinaryIntrinsic(llvm::Intrinsic::smax, int_src, ir.getInt32(0))
+                                        : int_src;
+        llvm::Value *u_safe =
+            ir.CreateBinaryIntrinsic(llvm::Intrinsic::umin, nonneg, ir.getInt32(kMaxBefore2Pow31));
+        llvm::Value *f_safe = ir.CreateUIToFP(u_safe, f32_ty);
+        llvm::Value *i_safe = ir.CreateFPToSI(f_safe, i32_ty);
+        llvm::Value *overflow = is_signed ? ir.CreateICmpSGT(int_src, ir.getInt32(kMaxBefore2Pow31))
+                                          : ir.CreateICmpUGT(int_src, ir.getInt32(kMaxBefore2Pow31));
+        llvm::Value *integer = ir.CreateSelect(overflow, ir.getInt32(std::numeric_limits<int32_t>::max()), i_safe);
+        return ir.CreateBinaryIntrinsic(llvm::Intrinsic::smin, integer, max_index);
+      }
+    }
+
+    // General float path: rint + clamp into [0.0f, 2^31 - 128] (NaN maps to 0.0f via maxnum/minnum)
+    // before fptosi, saturating >= 2^31 to INT32_MAX, then signed min with max_index.
+    auto *rounded = ir.CreateUnaryIntrinsic(llvm::Intrinsic::rint, ShaderValue);
+    auto *clamped_lo = ir.CreateBinaryIntrinsic(llvm::Intrinsic::maxnum, rounded, llvm::ConstantFP::get(f32_ty, 0.0));
+    auto *clamped =
+        ir.CreateBinaryIntrinsic(llvm::Intrinsic::minnum, clamped_lo, llvm::ConstantFP::get(f32_ty, 2147483520.0));
+    auto *conv = ir.CreateFPToSI(clamped, i32_ty);
+    auto *ge = ir.CreateFCmpOGE(rounded, llvm::ConstantFP::get(f32_ty, 2147483648.0));
+    auto *positive_integer = ir.CreateSelect(ge, ir.getInt32(std::numeric_limits<int32_t>::max()), conv);
+    return ir.CreateBinaryIntrinsic(llvm::Intrinsic::smin, positive_integer, max_index);
+  }
   auto rounded = air.CreateFPUnOp(AIRBuilder::rint, ShaderValue);
   auto integer = air.CreateConvertToSigned(rounded);
   auto positive_integer = air.CreateIntBinOp(AIRBuilder::max, integer, ir.getInt32(0), true);
-  auto max_index = ir.CreateSub(DecodeTextureArrayLength(Metadata), ir.getInt32(1));
   return air.CreateIntBinOp(AIRBuilder::min, positive_integer, max_index, true);
 }
 

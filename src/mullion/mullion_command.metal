@@ -996,13 +996,36 @@ struct MullionClearUintMetadata {
   }
 }
 
+struct UpscaleDepthParams {
+  uint2 src_origin;
+  uint2 src_size;
+  uint2 dst_size;
+};
+
 [[kernel]] void cs_resize_upscale_depth(
   uint2 pos [[thread_position_in_grid]],
+  constant UpscaleDepthParams& params [[buffer(0)]],
   texture2d<float, access::read> source [[texture(0)]],
   texture2d<float, access::write> result [[texture(1)]]
 ) {
-  float2 uv = (float2(pos) + 0.5f) / float2(result.get_width(), result.get_height());
-  uint2 at = uint2(uv * float2(source.get_width(), source.get_height()));
+  if (pos.x >= params.dst_size.x || pos.y >= params.dst_size.y ||
+      pos.x >= result.get_width() || pos.y >= result.get_height() ||
+      params.src_size.x == 0 || params.src_size.y == 0)
+    return;
+  uint2 src_bounds = uint2(source.get_width(), source.get_height());
+  if (src_bounds.x == 0 || src_bounds.y == 0)
+    return;
+  uint2 sample_offset;
+  if (all(params.src_size == params.dst_size)) {
+    sample_offset = pos;
+  } else {
+    float2 uv = (float2(pos) + 0.5f) / float2(params.dst_size);
+    uint2 resampled = min(uint2(uv * float2(params.src_size)), params.src_size - 1u);
+    sample_offset = select(resampled, pos, params.src_size == params.dst_size);
+  }
+  uint2 clamped_origin = min(params.src_origin, src_bounds - 1u);
+  uint2 max_offset = (src_bounds - 1u) - clamped_origin;
+  uint2 at = clamped_origin + min(sample_offset, max_offset);
   result.write(source.read(at), pos);
 }
 

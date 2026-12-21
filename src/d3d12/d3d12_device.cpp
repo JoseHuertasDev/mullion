@@ -495,7 +495,8 @@ public:
         metal_version_(SM50_SHADER_METAL_VERSION(ShaderMetalVersion(adapter_->GetMTLDevice()))),
         shader_flags_(SM50_SHADER_FLAG(
             GPUShaderFlags(adapter_->GetMTLDevice()) |
-            (env::getEnvVar("MULLION_D3D12_PREDECODE_BUFFER_SRVS") == "1" ? SM50_SHADER_FLAG_PREDECODE_BUFFER_SRVS : 0)
+            (env::getEnvVar("MULLION_D3D12_PREDECODE_BUFFER_SRVS") == "1" ? SM50_SHADER_FLAG_PREDECODE_BUFFER_SRVS : 0) |
+            (env::getEnvVar("MULLION_D3D12_HOIST_ARRAY_INDEX") == "1" ? SM50_SHADER_FLAG_HOIST_ARRAY_INDEX : 0)
         )) {
     mesh_bytes_per_draw = MeshBytesPerDraw(adapter_->GetMTLDevice());
     if (GetMTLDevice().supportsPlacementSparse())

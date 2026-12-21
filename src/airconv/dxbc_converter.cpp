@@ -2620,7 +2620,8 @@ AIRCONV_API int SM50Compile(
   if (mullion::dxbc::args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common) &&
       (common->flags & (SM50_SHADER_FLAG_GUARD_SPARSE_MASK | SM50_SHADER_FLAG_GUARD_MASK_WEIGHTS |
                         SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS | SM50_SHADER_FLAG_UNIFORM_CASES |
-                        SM50_SHADER_FLAG_REUSE_TEXEL_ROWS | SM50_SHADER_FLAG_INTERVAL_BOUNDS))) {
+                        SM50_SHADER_FLAG_REUSE_TEXEL_ROWS | SM50_SHADER_FLAG_INTERVAL_BOUNDS |
+                        SM50_SHADER_FLAG_CONVERT_GUARDS))) {
     if (!mullion::runOptimizationPasses(*c.module, c.out))
       return c.Fail();
     if ((common->flags & SM50_SHADER_FLAG_REUSE_TEXEL_ROWS) &&
@@ -2652,6 +2653,13 @@ AIRCONV_API int SM50Compile(
     if (auto *entry = c.module->getFunction(FunctionName);
         entry && (common->flags & SM50_SHADER_FLAG_INTERVAL_BOUNDS))
       mullion::clarberg::simplify(*entry);
+    if (auto *entry = c.module->getFunction(FunctionName);
+        entry && (common->flags & SM50_SHADER_FLAG_CONVERT_GUARDS)) {
+      auto candidate = llvm::CloneModule(*c.module);
+      if (auto *fn = candidate->getFunction(FunctionName);
+          fn && mullion::clarberg::simplifyConversionGuards(*fn) && !llvm::verifyModule(*candidate))
+        c.module = std::move(candidate);
+    }
     return c.Write(ppBitcode);
   }
 
