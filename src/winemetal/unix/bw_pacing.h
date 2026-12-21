@@ -1,6 +1,8 @@
 #pragma once
 
 #include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 // One clock per layer, in seconds on the Core Animation timebase. Use the time
 // the producer requests presentation, so GPU execution can overlap the reserve.
@@ -17,7 +19,8 @@ bw_pacing_reset(struct bw_pacing *p) {
 // reserve from the completion timestamp.
 static inline double
 bw_pacing_remaining(double due, double completed) {
-  return fmax(0, due - completed);
+  double remaining = due - completed;
+  return remaining > 0.0005 ? remaining : 0;
 }
 
 static inline double
@@ -46,4 +49,28 @@ bw_pacing_next(struct bw_pacing *p, double now) {
   double stretch = fmax(0.16 * period, 0.039 - period);
   next += fmax(-0.12 * period, fmin(stretch, correction));
   return p->due = fmax(now, fmin(now + reserve, next));
+}
+
+// Access under the layer pacer's lock. A timer carries a frame number, never
+// a drawable. A newer completion takes the slot and invalidates the old timer.
+struct bw_delivery {
+  uint64_t submitted, latest, epoch, in_flight;
+};
+
+static inline void
+bw_delivery_reset(struct bw_delivery *d) {
+  ++d->epoch;
+  d->latest = d->submitted;
+  d->in_flight = 0;
+}
+
+static inline bool
+bw_delivery_complete(struct bw_delivery *d, uint64_t epoch, uint64_t frame, bool success) {
+  if (epoch != d->epoch)
+    return false;
+  --d->in_flight;
+  if (!success || frame <= d->latest)
+    return false;
+  d->latest = frame;
+  return true;
 }

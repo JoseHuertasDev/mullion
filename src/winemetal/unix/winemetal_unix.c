@@ -1846,62 +1846,79 @@ pace_immediate(void) {
 }
 
 @interface MullionFramePacer : NSObject {
-  dispatch_queue_t delivery;
   struct bw_pacing clock;
-  uint64_t submitted;
-  uint64_t delivered;
-  _Atomic uint64_t epoch;
+  struct bw_delivery delivery;
+  id<MTLDrawable> pending;
 }
 - (void)enqueue:(id<MTLDrawable>)drawable buffer:(id<MTLCommandBuffer>)buffer;
 - (void)reset;
 @end
 
 @implementation MullionFramePacer
-- (instancetype)init {
-  if ((self = [super init]))
-    delivery = dispatch_queue_create("mullion-present",
-        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
-  return self;
-}
-
-- (void)dealloc {
-  dispatch_release(delivery);
-  [super dealloc];
-}
-
 - (void)reset {
+  id<MTLDrawable> stale;
   @synchronized(self) {
-    atomic_fetch_add_explicit(&epoch, 1, memory_order_relaxed);
+    bw_delivery_reset(&delivery);
     bw_pacing_reset(&clock);
+    stale = pending;
+    pending = nil;
   }
+  [stale release];
+}
+
+// A timer must not retain a drawable after a reset or after the next frame
+// is ready. Only the layer's one pending slot owns that reference.
+- (void)fire:(uint64_t)frame {
+  id<MTLDrawable> ready;
+  @synchronized(self) {
+    if (frame != delivery.latest || !pending)
+      return;
+    ready = pending;
+    pending = nil;
+    [ready present];
+  }
+  [ready release];
 }
 
 - (void)enqueue:(id<MTLDrawable>)drawable buffer:(id<MTLCommandBuffer>)buffer {
-  // The GPU can spend the reserve while rendering. Do not schedule an absolute
-  // display time on an immediate layer: it can quantize presentation to vblank.
-  uint64_t frame, generation;
+  uint64_t frame, epoch;
   double due;
   @synchronized(self) {
-    frame = ++submitted;
-    generation = atomic_load_explicit(&epoch, memory_order_relaxed);
-    due = bw_pacing_next(&clock, bw_now_sec());
+    double now = bw_now_sec();
+    due = bw_pacing_next(&clock, now);
+    frame = ++delivery.submitted;
+    // Do not overtake a previous frame still waiting for its completion.
+    if (due <= now && !pending && !delivery.in_flight) {
+      delivery.latest = frame;
+      [buffer presentDrawable:drawable];
+      return;
+    }
+    epoch = delivery.epoch;
+    ++delivery.in_flight;
   }
   [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-    if (completed.status != MTLCommandBufferStatusCompleted)
-      return;
-    // Queue only the unspent time. A newer ready frame may overtake an older
-    // timer, so check its sequence and generation on the delivery queue.
-    void (^present)(void) = ^{
-      if (generation != atomic_load_explicit(&self->epoch, memory_order_relaxed) || frame <= self->delivered)
+    id<MTLDrawable> previous;
+    @synchronized(self) {
+      bool success = completed.status == MTLCommandBufferStatusCompleted;
+      if (!bw_delivery_complete(&self->delivery, epoch, frame, success))
         return;
-      self->delivered = frame;
-      [drawable present];
-    };
-    double remaining = bw_pacing_remaining(due, bw_now_sec());
-    if (remaining > 0)
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)), self->delivery, present);
-    else
-      dispatch_async(self->delivery, present);
+      // Deadlines can move backwards during a burst. Flush the older frame
+      // first, even if its timer has not run yet.
+      previous = self->pending;
+      self->pending = nil;
+      [previous present];
+      double remaining = bw_pacing_remaining(due, bw_now_sec());
+      if (remaining > 0) {
+        self->pending = [drawable retain];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+          [self fire:frame];
+        });
+      } else {
+        [drawable present];
+      }
+    }
+    [previous release];
   }];
 }
 @end

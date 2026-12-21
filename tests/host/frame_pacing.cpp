@@ -78,5 +78,22 @@ main() {
   if (bw_pacing_next(&p, now) != now || bw_pacing_next(&p, now + 0.008) != now + 0.008)
     return 11;
 
+  // A burst may shorten the deadline. Completion order, not timer order,
+  // decides which frame owns the pending slot.
+  bw_delivery delivery{3, 0, 0, 3};
+  if (!bw_delivery_complete(&delivery, 0, 1, true) || !bw_delivery_complete(&delivery, 0, 3, true) ||
+      bw_delivery_complete(&delivery, 0, 2, true) || delivery.latest != 3 || delivery.in_flight)
+    return 13;
+  ++delivery.submitted;
+  ++delivery.in_flight;
+  bw_delivery_reset(&delivery);
+  ++delivery.submitted;
+  ++delivery.in_flight;
+  if (bw_delivery_complete(&delivery, 0, 4, true) || delivery.in_flight != 1 ||
+      bw_delivery_complete(&delivery, 1, 5, false) || delivery.in_flight || delivery.latest != 4)
+    return 14;
+  if (bw_pacing_remaining(1.0004, 1) || bw_pacing_remaining(1.001, 1) <= 0)
+    return 15;
+
   printf("passed: bounded presentation and recovery, worst interval %.2f ms\n", worst * 1000);
 }
