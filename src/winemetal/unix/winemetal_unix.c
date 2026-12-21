@@ -1845,32 +1845,64 @@ pace_immediate(void) {
   return enabled;
 }
 
-// Keep the clock on the layer, but let Metal own ordering and drawable lifetime.
-// Measure from submission so GPU work consumes the reserve instead of adding a
-// second wait after completion. A late buffer presents as soon as it is ready.
 @interface MullionFramePacer : NSObject {
+  dispatch_queue_t delivery;
   struct bw_pacing clock;
+  uint64_t submitted;
+  uint64_t delivered;
+  _Atomic uint64_t epoch;
 }
 - (void)enqueue:(id<MTLDrawable>)drawable buffer:(id<MTLCommandBuffer>)buffer;
 - (void)reset;
 @end
 
 @implementation MullionFramePacer
+- (instancetype)init {
+  if ((self = [super init]))
+    delivery = dispatch_queue_create("mullion-present",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+  return self;
+}
+
+- (void)dealloc {
+  dispatch_release(delivery);
+  [super dealloc];
+}
+
 - (void)reset {
   @synchronized(self) {
+    atomic_fetch_add_explicit(&epoch, 1, memory_order_relaxed);
     bw_pacing_reset(&clock);
   }
 }
 
 - (void)enqueue:(id<MTLDrawable>)drawable buffer:(id<MTLCommandBuffer>)buffer {
+  // The GPU can spend the reserve while rendering. Do not schedule an absolute
+  // display time on an immediate layer: it can quantize presentation to vblank.
+  uint64_t frame, generation;
+  double due;
   @synchronized(self) {
-    double now = bw_now_sec();
-    double due = bw_pacing_next(&clock, now);
-    if (due > now)
-      [buffer presentDrawable:drawable atTime:due];
-    else
-      [buffer presentDrawable:drawable];
+    frame = ++submitted;
+    generation = atomic_load_explicit(&epoch, memory_order_relaxed);
+    due = bw_pacing_next(&clock, bw_now_sec());
   }
+  [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+    if (completed.status != MTLCommandBufferStatusCompleted)
+      return;
+    // Queue only the unspent time. A newer ready frame may overtake an older
+    // timer, so check its sequence and generation on the delivery queue.
+    void (^present)(void) = ^{
+      if (generation != atomic_load_explicit(&self->epoch, memory_order_relaxed) || frame <= self->delivered)
+        return;
+      self->delivered = frame;
+      [drawable present];
+    };
+    double remaining = bw_pacing_remaining(due, bw_now_sec());
+    if (remaining > 0)
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)), self->delivery, present);
+    else
+      dispatch_async(self->delivery, present);
+  }];
 }
 @end
 

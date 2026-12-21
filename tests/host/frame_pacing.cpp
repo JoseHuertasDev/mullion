@@ -61,12 +61,18 @@ main() {
   }
   // An explicit minimum duration breaks the immediate-present sequence even
   // when the next submission is only a few milliseconds away.
+  bw_pacing_reset(&p);
   for (int i = 0; i < 60; ++i) {
     now += 0.033;
     bw_pacing_next(&p, now);
   }
   if (p.due <= now)
     return 10;
+  // If 15 ms of a 22 ms reserve passed on the GPU, only 7 ms remain.
+  // A late completion has nothing left to wait for.
+  if (fabs(bw_pacing_remaining(p.due, now + 0.015) - 0.007) > 1e-6 ||
+      bw_pacing_remaining(p.due, p.due) || bw_pacing_remaining(p.due, now + 0.055))
+    return 12;
   bw_pacing_reset(&p);
   now += 0.004;
   if (bw_pacing_next(&p, now) != now || bw_pacing_next(&p, now + 0.008) != now + 0.008)

@@ -13,6 +13,13 @@ bw_pacing_reset(struct bw_pacing *p) {
   p->last = p->period = p->due = 0;
 }
 
+// Completion and submission use the same timebase. Never start another
+// reserve from the completion timestamp.
+static inline double
+bw_pacing_remaining(double due, double completed) {
+  return fmax(0, due - completed);
+}
+
 static inline double
 bw_pacing_next(struct bw_pacing *p, double now) {
   double elapsed = now - p->last;
