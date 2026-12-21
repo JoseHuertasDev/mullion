@@ -18,7 +18,7 @@ S3FifoEnvLimit(const char *name, size_t fallback, size_t min_value = 16) {
   return static_cast<size_t>(parsed);
 }
 
-constexpr size_t kDefaultReflectionCacheEntries = 4096;
+constexpr size_t kDefaultReflectionCacheEntries = 16384;
 constexpr size_t kDefaultArchivedCacheEntries = 65536;
 } // namespace
 

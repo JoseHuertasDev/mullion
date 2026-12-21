@@ -188,8 +188,8 @@ class MTLD3D12DescriptorHeapImpl final : public MTLD3D12Pageable<MTLD3D12Descrip
     if (!flags)
       return;
     view_emulations_.fetch_or(flags, std::memory_order_release);
-    if ((desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && (flags & ~device_->sampler_emulations.load()))
-      device_->sampler_emulations |= flags;
+    if (desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+      device_->NeedSamplerEmulations(flags);
   }
 
 public:

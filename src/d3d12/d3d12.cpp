@@ -294,8 +294,8 @@ public:
   }
 
 private:
-  static constexpr size_t kDefaultMaxEntries = 8192;
-  static constexpr size_t kDefaultMaxRetainedMB = 64;
+  static constexpr size_t kDefaultMaxEntries = 16384;
+  static constexpr size_t kDefaultMaxRetainedMB = 128;
   struct Entry {
     std::unique_ptr<uint8_t[]> copy;
     size_t len = 0;

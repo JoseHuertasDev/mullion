@@ -947,14 +947,17 @@ public:
   // (PopulateWMTSamplerInfo), a minimum or maximum filter Metal's sampler does not apply (mullion::Sampler), or a
   // placement-sparse typed texel buffer view (AddShaderResourceView/AddUnorderedAccessView). pipelines made from now on
   // emulate it (MTLD3D12PipelineState::left_out)
-  // Only sampler requirements persist. Texture view workarounds depend on current resource bindings.
-  static constexpr unsigned kRecordedSamplers = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
-                                                SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
-                                                SM50_SHADER_FLAG_NO_SAMPLER_LOD_BIAS;
-  static constexpr unsigned kSamplerEmulations = kRecordedSamplers | SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER |
+  // Persist all sampler and shader-visible view emulation flags per executable
+  // and versioned shader store so pipeline replay warms the exact variants the
+  // title binds, avoiding boot-time shard duplication and mid-frame TakeFuller stalls.
+  static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
+                                                 SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
+                                                 SM50_SHADER_FLAG_NO_SAMPLER_LOD_BIAS |
+                                                 SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER |
                                                  SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP |
                                                  SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER |
                                                  SM50_SHADER_FLAG_NO_UNBOUND_TEXTURE;
+  static constexpr unsigned kRecordedSamplers = kSamplerEmulations;
   std::atomic<unsigned> sampler_emulations{0};
   void RecordSamplerEmulations(unsigned emulations);
   void
@@ -991,8 +994,8 @@ public:
     size_t data_bytes = 0;
   };
   struct FunctionCache {
-    static constexpr size_t kDefaultMaxEntries = 1024;
-    static constexpr size_t kDefaultMaxMB = 64;
+    static constexpr size_t kDefaultMaxEntries = 4096;
+    static constexpr size_t kDefaultMaxMB = 128;
 
     FunctionCache() :
         hot(
