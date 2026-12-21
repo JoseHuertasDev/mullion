@@ -1089,10 +1089,13 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   // counts in the same occlusion window, and needs no timestamp of either's end. its resolvers run before the pass it
   // goes on in (EncodePass's `joined`): as no ordering point is between the two, what they read was there then too
   static bool
-  SameTargets(const D3D12RenderEncoderData *x, const D3D12RenderEncoderData *y, uint32_t scissors, uint32_t viewports) {
+  SameTargets(const D3D12RenderEncoderData *x, const D3D12RenderEncoderData *y, uint32_t scissors, uint32_t viewports,
+              uint32_t patch_parts) {
     // Copy hoisting and timestamp joining also consult this predicate. Neither
-    // may undo an encoder boundary requested for the device's mesh budget.
-    if (x->isolated_patches || y->isolated_patches)
+    // may undo an encoder boundary requested for the device's mesh budget or
+    // merge subdivided tessellation parts past kMaxPatchPartsPerEncoder.
+    if (x->isolated_patches || y->isolated_patches ||
+        patch_parts + y->patch_parts > D3D12RenderEncoderData::kMaxPatchPartsPerEncoder)
       return false;
     auto same = [](auto &p, auto &q) {
       return p.attachment.texture().handle == q.attachment.texture().handle &&
@@ -1114,16 +1117,17 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
   }
 
   static bool
-  ContinuesTargets(const EncoderData *a, const EncoderData *b, uint32_t scissors, uint32_t viewports) {
+  ContinuesTargets(const EncoderData *a, const EncoderData *b, uint32_t scissors, uint32_t viewports,
+                   uint32_t patch_parts) {
     return a && b && a->type == EncoderType::Render && b->type == EncoderType::Render &&
            !a->stamps && !b->stamps && !b->start_stamps &&
            SameTargets(static_cast<const D3D12RenderEncoderData *>(a), static_cast<const D3D12RenderEncoderData *>(b),
-                       scissors, viewports);
+                       scissors, viewports, patch_parts);
   }
 
   static bool
-  Continues(const EncoderData *a, const EncoderData *b, uint32_t scissors, uint32_t viewports) {
-    return b && b->overlap != PassOverlap::Ordered && ContinuesTargets(a, b, scissors, viewports);
+  Continues(const EncoderData *a, const EncoderData *b, uint32_t scissors, uint32_t viewports, uint32_t patch_parts) {
+    return b && b->overlap != PassOverlap::Ordered && ContinuesTargets(a, b, scissors, viewports, patch_parts);
   }
 
   struct VARange {
@@ -1650,13 +1654,14 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     std::vector<VARange> render_reads, hoisted_writes, hoisted_reads, deferred_sources, rk_reads;
     std::vector<ShadowEntry> shadow;
     BufferAliases aliases;
-    uint32_t total_scissors = r0->scissors, total_viewports = r0->viewports;
+    uint32_t total_scissors = r0->scissors, total_viewports = r0->viewports, total_patch_parts = r0->patch_parts;
     bool r0_collected = false;
 
     while (true) {
       size_t blit_token = 0, render_token = 0;
       EncoderData *blit_pass = nullptr, *render_pass = nullptr;
-      if (!next_pair(total_scissors, total_viewports, blit_token, blit_pass, render_token, render_pass))
+      if (!next_pair(total_scissors, total_viewports, total_patch_parts, blit_token, blit_pass, render_token,
+                     render_pass))
         break;
 
       const auto *bk = static_cast<const D3D12BlitEncoderData *>(blit_pass);
@@ -1700,6 +1705,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
           out.shadow_patched_renders++;
         total_scissors += rk->scissors;
         total_viewports += rk->viewports;
+        total_patch_parts += rk->patch_parts;
 
         if (!shadow.empty()) {
           render_reads.insert(render_reads.end(), rk_reads.begin(), rk_reads.end());
@@ -1792,6 +1798,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         out.shadow_patched_renders++;
       total_scissors += rk->scissors;
       total_viewports += rk->viewports;
+      total_patch_parts += rk->patch_parts;
 
       if (rk->aliasing_after)
         break;
@@ -1877,8 +1884,8 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       RenderBlitChainResult plan{};
       bool planned = PlanRenderBlitChain(
           i, p, arena, all_root_patches, plan,
-          [&](uint32_t total_scissors, uint32_t total_viewports, size_t &blit_idx, EncoderData *&blit_pass,
-              size_t &render_idx, EncoderData *&render_pass) -> bool {
+          [&](uint32_t total_scissors, uint32_t total_viewports, uint32_t total_patch_parts, size_t &blit_idx,
+              EncoderData *&blit_pass, size_t &render_idx, EncoderData *&render_pass) -> bool {
             size_t cur = pos;
             while (cur < n && passes[cur].first->type == EncoderType::Null) {
               if (passes[cur].first->stamps || passes[cur].first->start_stamps || pass_ordered[cur])
@@ -1903,7 +1910,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
               return false;
             const auto *rk = static_cast<const D3D12RenderEncoderData *>(passes[ri].first);
             if (rk->stamps || rk->start_stamps || rk->omitted || rk->before_head.next.ptr ||
-                !ContinuesTargets(r0, rk, total_scissors, total_viewports))
+                !ContinuesTargets(r0, rk, total_scissors, total_viewports, total_patch_parts))
               return false;
             blit_idx = bi;
             blit_pass = passes[bi].first;
@@ -2009,7 +2016,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       auto head = render(i);
       if (!head)
         continue;
-      uint32_t scissors = head->scissors, viewports = head->viewports;
+      uint32_t scissors = head->scissors, viewports = head->viewports, patch_parts = head->patch_parts;
       size_t first = markers.size(), last = i + 1, after = k;
       while (size_t end = next(k)) {
         auto p = passes[k + 1].first;
@@ -2031,7 +2038,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
           continue;
         }
         auto r = render(k);
-        if (!r || !SameTargets(head, r, scissors, viewports))
+        if (!r || !SameTargets(head, r, scissors, viewports, patch_parts))
           break;
         // Before-render resolvers of distinct lists can run together. A repeated list would write the same ICB.
         if (r->before_head.next.ptr && std::any_of(passes.begin() + i, passes.begin() + k,
@@ -2061,6 +2068,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
         kept[last] = true;
         scissors += r->scissors;
         viewports += r->viewports;
+        patch_parts += r->patch_parts;
         last = k + 1;
         after = k = end;
       }
@@ -3514,17 +3522,20 @@ public:
     if (!Metal4 && native_ui_enabled && native_ui_.scaler && !isolate && !profile_ && !record_totals_ &&
         !sparse_mappings && !native_ui_.sources.empty())
       ui = &native_ui_;
-    // the rectangles of the pass a list's last goes on in
-    for (uint32_t i = 0, scissors = 0, viewports = 0; i < recorded.size(); i++) {
+    // the rectangles and subdivided tessellation parts of the pass a list's last goes on in
+    for (uint32_t i = 0, scissors = 0, viewports = 0, patch_parts = 0; i < recorded.size(); i++) {
       ends[i] = Ends(recorded[i], ui);
       bool boundary = i < boundaries.size() && boundaries[i];
       joins[i] = i && !boundary && !isolate && !record_totals_ &&
-                 Continues(ends[i - 1].second, ends[i].first, scissors, viewports);
+                 Continues(ends[i - 1].second, ends[i].first, scissors, viewports, patch_parts);
       if (!joins[i] || ends[i].first != ends[i].second)
-        scissors = viewports = 0;
-      if (auto last = ends[i].second; last && last->type == EncoderType::Render)
-        scissors += static_cast<RenderEncoderData *>(last)->scissors,
-            viewports += static_cast<RenderEncoderData *>(last)->viewports;
+        scissors = viewports = patch_parts = 0;
+      if (auto last = ends[i].second; last && last->type == EncoderType::Render) {
+        auto *rd = static_cast<D3D12RenderEncoderData *>(last);
+        scissors += rd->scissors;
+        viewports += rd->viewports;
+        patch_parts += rd->patch_parts;
+      }
     }
     auto *overlay = std::exchange(native_ui_.pending, nullptr);
     if (overlay) {
@@ -3613,8 +3624,9 @@ public:
                 EncoderData *pos = current->next;
                 bool planned = PlanRenderBlitChain(
                     0, current, patch_arena, all_root_patches, plan,
-                    [&](uint32_t total_scissors, uint32_t total_viewports, size_t &blit_tok, EncoderData *&blit_pass,
-                        size_t &render_tok, EncoderData *&render_pass) -> bool {
+                    [&](uint32_t total_scissors, uint32_t total_viewports, uint32_t total_patch_parts,
+                        size_t &blit_tok, EncoderData *&blit_pass, size_t &render_tok,
+                        EncoderData *&render_pass) -> bool {
                       EncoderData *cur = pos;
                       while (cur && cur->type == EncoderType::Null) {
                         if (cur->stamps || cur->start_stamps)
@@ -3639,7 +3651,7 @@ public:
                       cur = cur->next;
                       const auto *rk = static_cast<const D3D12RenderEncoderData *>(rp);
                       if (rk->stamps || rk->start_stamps || rk->omitted || rk->before_head.next.ptr ||
-                          !ContinuesTargets(r0, rk, total_scissors, total_viewports))
+                          !ContinuesTargets(r0, rk, total_scissors, total_viewports, total_patch_parts))
                         return false;
                       blit_tok = 0;
                       blit_pass = bp;

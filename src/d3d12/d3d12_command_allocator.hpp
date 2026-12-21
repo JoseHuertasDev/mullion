@@ -190,10 +190,14 @@ struct B2BCopyRange {
 
 // D3D12-extended Render/Blit encoder payloads (trivial extra fields; allocated by AllocatePass).
 struct D3D12RenderEncoderData : RenderEncoderData {
+  // Bound subdivided tessellation parts per render encoder to keep transient GPU
+  // address space bounded on Apple7/Apple8 without isolating small draws individually.
+  static constexpr uint32_t kMaxPatchPartsPerEncoder = 16;
   uint8_t presentation_draws = 0;
+  uint16_t patch_parts = 0;
   bool read_trackable = false;
   bool buffer_vertices = true;
-  // A subdivided tessellation draw owns its encoder, even across list and copy optimizations.
+  // Set once an encoder hits kMaxPatchPartsPerEncoder subdivided tessellation parts.
   bool isolated_patches = false;
   bool timestamp_draws = false;
   bool shared_icb = false;
