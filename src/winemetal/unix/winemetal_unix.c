@@ -769,8 +769,10 @@ CREATES(_MTLDevice_newComputePipelineState)(void *obj) {
                                                     count:info->num_binary_archives_for_lookup];
   MTLPipelineOption options =
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  params->ret_pso =
-      (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+  params->ret_pso = (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor
+                                                                        options:options
+                                                                     reflection:nil
+                                                                          error:(info->fail_on_binary_archive_miss ? nil : &err)];
   if (params->ret_pso)
     bw_metrics_inc_pso();
   params->ret_error = (obj_handle_t)[err retain];
@@ -958,7 +960,7 @@ CREATES(_MTLDevice_newRenderPipelineState)(void *obj) {
   params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
                                                                                               options:options
                                                                                            reflection:nil
-                                                                                                error:&err];
+                                                                                                error:(info->fail_on_binary_archive_miss ? nil : &err)];
   if (params->ret_pso)
     bw_metrics_inc_pso();
   params->ret_error = (obj_handle_t)[err retain];
@@ -1067,7 +1069,7 @@ CREATES(_MTLDevice_newMeshRenderPipelineState)(void *obj) {
   params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithMeshDescriptor:descriptor
                                                                                                   options:options
                                                                                                reflection:nil
-                                                                                                    error:&err];
+                                                                                                    error:(info->fail_on_binary_archive_miss ? nil : &err)];
   if (params->ret_pso)
     bw_metrics_inc_pso();
   params->ret_error = (obj_handle_t)[err retain];
@@ -5468,7 +5470,7 @@ CREATES(_MTLDevice_newTileRenderPipelineState)(void *obj) {
   params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithTileDescriptor:descriptor
                                                                                                   options:options
                                                                                                reflection:nil
-                                                                                                    error:&err];
+                                                                                                    error:(info->fail_on_binary_archive_miss ? nil : &err)];
   if (params->ret_pso)
     bw_metrics_inc_pso();
   params->ret_error = (obj_handle_t)[err retain];

@@ -1047,12 +1047,26 @@ public:
     // A private writer may be the only shard on a cold launch. Skip the empty lookup but keep
     // the descriptor for the writer after the normal compile below.
     if (readable) {
-      info.binary_archives_for_lookup.set(archives.data());
-      info.num_binary_archives_for_lookup = readable;
-      info.fail_on_binary_archive_miss = true;
-      if (auto found = make(info, error)) {
-        MarkArchivedHit(pipeline);
-        return found;
+      auto hint = ArchivedShard(pipeline);
+      bool tried_single = hint && *hint < readable;
+      if (tried_single) {
+        obj_handle_t single = archives[*hint];
+        info.binary_archives_for_lookup.set(&single);
+        info.num_binary_archives_for_lookup = 1;
+        info.fail_on_binary_archive_miss = true;
+        if (auto found = make(info, error))
+          return found;
+      }
+      if (!tried_single || readable > 1) {
+        constexpr size_t max_lookup =
+            std::numeric_limits<decltype(info.num_binary_archives_for_lookup)>::max();
+        info.binary_archives_for_lookup.set(archives.data());
+        info.num_binary_archives_for_lookup = std::min(readable, max_lookup);
+        info.fail_on_binary_archive_miss = true;
+        if (auto found = make(info, error)) {
+          MarkArchivedHit(pipeline);
+          return found;
+        }
       }
     }
     // the miss compiles without the archives, so not under the lock: a write waiting for it would hold every lookup

@@ -453,7 +453,7 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device, ID3DD
   // Metal's copy of a loaded archive grows with the square of its pipelines (macOS 27.3, render pipelines: 3.5 MB a
   // pipeline and 6 s to load in one archive of 4,000; 12 KB and 0.07 s for 4,096 in shards of 32, where a lookup that
   // misses takes 0.021 ms against 0.013 ms in one archive)
-  static constexpr uint32_t kPipelinesPerArchive = 32;
+  static constexpr uint32_t kPipelinesPerArchive = 64;
   // as many as a pipeline's lookup names
   static constexpr size_t kMaxArchives =
       std::numeric_limits<decltype(WMTRenderPipelineInfo::num_binary_archives_for_lookup)>::max();
@@ -952,7 +952,7 @@ public:
       }
       // each write starts a shard, which the next launch opens: a burst's pipelines go in one, as long as they keep
       // coming within the last write's time, and half a second before the first write, which has none to go by
-      auto idle = std::max<std::chrono::steady_clock::duration>(took, std::chrono::milliseconds(500));
+      auto idle = std::max<std::chrono::steady_clock::duration>(took, std::chrono::milliseconds(2000));
       if (keys.empty()) {
         if (archive_closing_)
           return;
