@@ -3,7 +3,9 @@
 #include "mullion_qos.hpp"
 #include "thread.hpp"
 #include "util_env.hpp"
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -129,14 +131,22 @@ private:
     Get() {
       static Pool *pool = [] {
         auto pool = new Pool();
-        uint32_t count = std::max<uint32_t>(1, mullion::thread::hardware_concurrency() - 1);
+        uint32_t hw = std::max<uint32_t>(1, mullion::thread::hardware_concurrency());
+        uint32_t count = std::clamp<uint32_t>(hw / 2, 1, 4);
+        if (auto env_threads = env::getEnvVar("MULLION_D3D12_COMPILE_THREADS"); !env_threads.empty()) {
+          int parsed = std::atoi(env_threads.c_str());
+          if (parsed > 0)
+            count = std::clamp<uint32_t>(uint32_t(parsed), 1, hw);
+        }
         for (uint32_t i = 0; i < count; i++) {
           pool->threads.emplace_back([pool] {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             qos::Compile();
+            bool low_qos = false;
             for (;;) {
               std::shared_ptr<DeferredPipeline> next;
               bool background = false;
+              bool burst = false;
               {
                 std::unique_lock lock(pool->mutex);
                 pool->queued.wait(lock, [&] { return pool->Ready(); });
@@ -145,21 +155,33 @@ private:
                 auto &from = background ? pool->background : pool->queue;
                 next = std::move(from.front());
                 from.pop_front();
+                burst = !background && pool->queue.size() > 16;
                 if (background)
                   pool->background_running++;
               }
               if (!background) {
+                if (burst != low_qos) {
+                  low_qos = burst;
+                  if (low_qos) {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                    qos::Background();
+                  } else {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    qos::Compile();
+                  }
+                }
                 next->Run();
                 continue;
               }
-              SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-              qos::Background();
+              if (!low_qos) {
+                low_qos = true;
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                qos::Background();
+              }
               InBackground() = true;
               next->Run();
               next = nullptr;
               InBackground() = false;
-              SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-              qos::Compile();
               {
                 std::lock_guard lock(pool->mutex);
                 pool->background_running--;

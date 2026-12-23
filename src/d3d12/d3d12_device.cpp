@@ -770,13 +770,19 @@ public:
     static const uint64_t given = strtoull(env::getEnvVar("MULLION_D3D12_THREADS_AT_ONCE").c_str(), nullptr, 10);
     if (given)
       return std::max<uint64_t>(given / threads, 1);
+    bool dynamic_caching = GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
     // a core keeps a threadgroup of the most threads the device takes in one, whose barriers need them all at once, so
     // as many of these groups as fit in those threads (not the pipeline's own most: the converter declares it as its
     // group's size), and in the core's threadgroup memory where that is fixed: dynamic caching (Apple9 on) gives
-    // threadgroups their memory from the core's cache, where groups that took the most each still kept that many
-    uint64_t per_core = GetMTLDevice().maxThreadsPerThreadgroup() / threads;
+    // threadgroups their memory from the core's cache, where groups that took the most each still kept that many.
+    // On pre-Apple9 GPUs (M1/M2) with fixed per-core register files, heavy cooperative compute shaders cannot keep
+    // 1024 threads resident per core at once; cap per-core occupancy conservatively to prevent spin-wait GPU hangs.
+    uint64_t max_threads_per_core = dynamic_caching
+        ? GetMTLDevice().maxThreadsPerThreadgroup()
+        : std::min<uint64_t>(GetMTLDevice().maxThreadsPerThreadgroup(), 256);
+    uint64_t per_core = max_threads_per_core / threads;
     auto memory = pipeline.staticThreadgroupMemoryLength();
-    if (memory && !GetMTLDevice().supportsFamily(WMTGPUFamilyApple9))
+    if (memory && !dynamic_caching)
       per_core = std::min<uint64_t>(per_core, GetMTLDevice().maxThreadgroupMemoryLength() / memory);
     return std::max<uint64_t>(per_core, 1) * GetMTLDevice().gpuCoreCount();
   }
