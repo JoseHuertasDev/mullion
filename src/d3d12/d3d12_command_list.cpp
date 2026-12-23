@@ -5485,10 +5485,12 @@ public:
     }
     ~SharedComputePass() {
       list->allocator_->share_compute_ = false;
-      if (shared)
+      if (shared) {
         list->dirty_state_.set(
             DirtyState::ComputePipelineState, DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature
         );
+        list->compute_root_buf_ = 0;
+      }
     }
   };
 
@@ -6236,6 +6238,7 @@ public:
             arguments.buffer = allocator_->gpu_heap_buffer_;
             arguments.offset = root_arguments + i * rootsig_compute_->UploadQwords * sizeof(uint64_t);
             arguments.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
+            compute_root_buf_ = allocator_->gpu_heap_buffer_;
           }
           BindRays(at);
           auto &threads = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
