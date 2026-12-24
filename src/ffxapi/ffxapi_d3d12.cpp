@@ -397,9 +397,9 @@ ffxQuery(ffxContext *, ffxQueryDescHeader *desc) {
     *q->outputCount = 1;
     if (cap >= 1) {
       if (q->versionIds)
-        q->versionIds[0] = (uint64_t(q->createDescType) << 32) | 0x00030101u;
+        q->versionIds[0] = (uint64_t(q->createDescType) << 32) | 0x00030105u;
       if (q->versionNames)
-        q->versionNames[0] = "3.1.1";
+        q->versionNames[0] = "3.1.5";
     }
     return FFX_API_RETURN_OK;
   }
@@ -480,7 +480,7 @@ ffxDispatch(ffxContext *context, const ffxDispatchDescHeader *desc) {
     MTL_TEMPORAL_UPSCALE_D3D12_DESC u{};
     u.InputContentWidth = d->renderSize.width;
     u.InputContentHeight = d->renderSize.height;
-    u.AutoExposure = (ctx->flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) != 0 || d->exposure.resource == nullptr;
+    u.AutoExposure = true;
     u.InReset = d->reset;
     u.DepthReversed = (ctx->flags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) != 0;
     u.MotionVectorInDisplayRes = (ctx->flags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) != 0;
@@ -488,8 +488,8 @@ ffxDispatch(ffxContext *context, const ffxDispatchDescHeader *desc) {
     u.Depth = static_cast<ID3D12Resource *>(d->depth.resource);
     u.MotionVector = static_cast<ID3D12Resource *>(d->motionVectors.resource);
     u.Output = static_cast<ID3D12Resource *>(d->output.resource);
-    u.ExposureTexture = u.AutoExposure ? nullptr : static_cast<ID3D12Resource *>(d->exposure.resource);
-    u.ReactiveMask = static_cast<ID3D12Resource *>(d->reactive.resource);
+    u.ExposureTexture = nullptr;
+    u.ReactiveMask = nullptr;
     u.MotionVectorScaleX = d->motionVectorScale.x;
     u.MotionVectorScaleY = d->motionVectorScale.y;
     u.PreExposure = d->preExposure > 0.0f ? d->preExposure : 1.0f;
