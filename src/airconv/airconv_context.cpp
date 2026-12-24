@@ -595,7 +595,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
         // Only apply pixel-rate forcing to heavy PBR/lighting shaders (>= 2000 IR
         // instructions). Leave small/medium FineShading shaders (MSAA resolve,
         // depth/stencil/visibility masks, decals, AO) untouched at native per-sample!
-        if (F->getInstructionCount() < 1000)
+        if (F->getInstructionCount() < 2000)
           continue;
 
         SmallVector<Metadata *, 32> NewInputs;
@@ -638,43 +638,63 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
           NewInputs.push_back(modified ? MDNode::get(Ctx, Ops) : ArgMD);
         }
         Entry->replaceOperandWith(2, MDNode::get(Ctx, NewInputs));
+      }
+  }
 
-        // Keep early_fragment_tests intact (v1: 24-27 FPS with Early-Z) and strip
-        // fragment UAV texture writes that would otherwise force per-sample on MSAA.
-        SmallVector<Instruction *, 8> ToErase;
-        for (auto &BB : *F) {
-          for (auto &I : BB) {
-            if (auto *Call = dyn_cast<CallInst>(&I)) {
-              if (auto *Callee = Call->getCalledFunction()) {
-                if (Callee->getName().startswith("air.write_texture_"))
-                  ToErase.push_back(Call);
-              }
-            }
-          }
-        }
-        for (Instruction *I : ToErase)
-          I->eraseFromParent();
-
-        // Strip @mullion.zero_row cbuffer bounds selects on heavy pixel-rate 3D shaders.
-        if (GlobalVariable *ZeroRow = M.getNamedGlobal("mullion.zero_row")) {
-          SmallVector<SelectInst *, 64> Selects;
-          for (auto &BB : *F) {
-            for (auto &I : BB) {
-              if (auto *Sel = dyn_cast<SelectInst>(&I)) {
-                if (Sel->getTrueValue()->stripPointerCastsAndAliases() == ZeroRow ||
-                    Sel->getFalseValue()->stripPointerCastsAndAliases() == ZeroRow)
-                  Selects.push_back(Sel);
-              }
-            }
-          }
-          for (SelectInst *Sel : Selects) {
-            bool trueIsZero = (Sel->getTrueValue()->stripPointerCastsAndAliases() == ZeroRow);
-            Value *RealPtr = trueIsZero ? Sel->getFalseValue() : Sel->getTrueValue();
-            Sel->replaceAllUsesWith(RealPtr);
-            Sel->eraseFromParent();
-          }
+  // Disable 1x pixel-center subpixel triangle culling in compute kernels:
+  // round_ne(minX * W) == round_ne(maxX * W) || round_ne(minY * H) == round_ne(maxY * H)
+  // assumes single-sample centers (k + 0.5) and falsely drops micro-triangles that cover
+  // MSAA subsamples when GPUs without hardware VRS Tier 2 fall back to MSAA prepasses.
+  if (auto *KernMD = M.getNamedMetadata("air.kernel")) {
+    auto isRintArg = [](const Value *V) -> const Value * {
+      auto *CI = dyn_cast<CallInst>(V);
+      if (!CI || CI->arg_size() != 1)
+        return nullptr;
+      auto *Callee = CI->getCalledFunction();
+      if (!Callee)
+        return nullptr;
+      StringRef Name = Callee->getName();
+      if (Name != "air.fast_rint.f32" && Name != "air.rint.f32" && Name != "llvm.rint.f32")
+        return nullptr;
+      return CI->getArgOperand(0);
+    };
+    auto isScaledRintEq = [&](const Value *V) -> bool {
+      auto *FC = dyn_cast<FCmpInst>(V);
+      if (!FC || (FC->getPredicate() != FCmpInst::FCMP_OEQ && FC->getPredicate() != FCmpInst::FCMP_UEQ))
+        return false;
+      const Value *A = isRintArg(FC->getOperand(0));
+      const Value *B = isRintArg(FC->getOperand(1));
+      if (!A || !B)
+        return false;
+      auto *MA = dyn_cast<BinaryOperator>(A);
+      auto *MB = dyn_cast<BinaryOperator>(B);
+      if (!MA || !MB || MA->getOpcode() != Instruction::FMul || MB->getOpcode() != Instruction::FMul)
+        return false;
+      Value *A0 = MA->getOperand(0), *A1 = MA->getOperand(1);
+      Value *B0 = MB->getOperand(0), *B1 = MB->getOperand(1);
+      return A0 == B0 || A0 == B1 || A1 == B0 || A1 == B1;
+    };
+    LLVMContext &Ctx = M.getContext();
+    for (unsigned e = 0; e < KernMD->getNumOperands(); ++e) {
+      MDNode *Entry = KernMD->getOperand(e);
+      if (!Entry || Entry->getNumOperands() < 1)
+        continue;
+      auto *VMD = dyn_cast_or_null<ValueAsMetadata>(Entry->getOperand(0));
+      auto *F = VMD ? dyn_cast_or_null<Function>(VMD->getValue()) : nullptr;
+      if (!F)
+        continue;
+      for (auto &BB : *F) {
+        auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
+        if (!BI || !BI->isConditional())
+          continue;
+        auto *Or = dyn_cast<BinaryOperator>(BI->getCondition());
+        if (!Or || Or->getOpcode() != Instruction::Or)
+          continue;
+        if (isScaledRintEq(Or->getOperand(0)) && isScaledRintEq(Or->getOperand(1))) {
+          BI->setCondition(ConstantInt::getFalse(Ctx));
         }
       }
+    }
   }
 
   // Simplify heavy software VRS/4x-MSAA resolve compute shader (cs_main_vrs3) by keeping the exact

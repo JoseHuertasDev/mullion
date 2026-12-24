@@ -108,9 +108,6 @@ public:
       if (sha1.string().substr(0, 8) == "e0290396")
         cs_name = "cs_main_vrs3";
     }
-    if (cs_name == "cs_main" && pDesc->CS.pShaderBytecode && pDesc->CS.BytecodeLength >= 8192) {
-      cs_name = "cs_main_fastcs1";
-    }
     auto compile = [&] { return CompileFunction(
         device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature), std::array{pDesc->CS}, args,
         cs_name.c_str(), [&](auto args, auto name, auto bitcode, auto error) {
