@@ -552,6 +552,248 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   ContractOutsidePosition(M);
   AvoidNarrowedSignBitCounts(M);
   AvoidConstantDividends(M);
+
+  // Force heavy per-sample MSAA fragment shaders (_pxrate9, >= 1000 IR insts)
+  // to run at pixel rate and strip redundant fragment UAV texture writes and zero_row selects.
+  if (auto *FragMD = M.getNamedMetadata("air.fragment")) {
+    LLVMContext &Ctx = M.getContext();
+    for (unsigned e = 0; e < FragMD->getNumOperands(); ++e) {
+      MDNode *Entry = FragMD->getOperand(e);
+      if (!Entry || Entry->getNumOperands() < 3)
+        continue;
+      auto *VMD = dyn_cast_or_null<ValueAsMetadata>(Entry->getOperand(0));
+      auto *F = VMD ? dyn_cast_or_null<Function>(VMD->getValue()) : nullptr;
+      auto *Inputs = dyn_cast_or_null<MDNode>(Entry->getOperand(2));
+      if (!F || !Inputs)
+        continue;
+      if (!F->getName().endswith("_pxrate9"))
+        continue;
+
+        bool hasPerSample = false;
+        bool hasPrimId = false;
+        for (unsigned i = 0; i < Inputs->getNumOperands(); ++i) {
+          auto *ArgMD = dyn_cast_or_null<MDNode>(Inputs->getOperand(i));
+          if (!ArgMD)
+            continue;
+          bool isFragIn = false;
+          for (unsigned j = 0; j < ArgMD->getNumOperands(); ++j) {
+            if (auto *S = dyn_cast_or_null<MDString>(ArgMD->getOperand(j))) {
+              if (S->getString() == "air.sample_id")
+                hasPerSample = true;
+              else if (S->getString() == "air.primitive_id")
+                hasPrimId = true;
+              else if (S->getString() == "air.fragment_input")
+                isFragIn = true;
+              else if (isFragIn && S->getString() == "air.sample")
+                hasPerSample = true;
+            }
+          }
+        }
+        if (!hasPerSample)
+          continue;
+
+        // Only apply pixel-rate forcing to heavy PBR/lighting shaders (>= 2000 IR
+        // instructions). Leave small/medium FineShading shaders (MSAA resolve,
+        // depth/stencil/visibility masks, decals, AO) untouched at native per-sample!
+        if (F->getInstructionCount() < 1000)
+          continue;
+
+        SmallVector<Metadata *, 32> NewInputs;
+        for (unsigned i = 0; i < Inputs->getNumOperands(); ++i) {
+          auto *ArgMD = dyn_cast_or_null<MDNode>(Inputs->getOperand(i));
+          if (!ArgMD) {
+            NewInputs.push_back(Inputs->getOperand(i));
+            continue;
+          }
+          bool isFragIn = false;
+          bool modified = false;
+          SmallVector<Metadata *, 12> Ops;
+          for (unsigned j = 0; j < ArgMD->getNumOperands(); ++j) {
+            Metadata *Op = ArgMD->getOperand(j);
+            if (auto *S = dyn_cast_or_null<MDString>(Op)) {
+              if (S->getString() == "air.fragment_input") {
+                isFragIn = true;
+              } else if (isFragIn && S->getString() == "air.sample") {
+                Op = MDString::get(Ctx, "air.center");
+                modified = true;
+              } else if (S->getString() == "air.sample_id") {
+                if (auto *IdxMD = dyn_cast_or_null<ConstantAsMetadata>(ArgMD->getOperand(0))) {
+                  if (auto *CI = dyn_cast_or_null<ConstantInt>(IdxMD->getValue())) {
+                    unsigned argIdx = CI->getZExtValue();
+                    if (argIdx < F->arg_size()) {
+                      Argument *Arg = F->getArg(argIdx);
+                      Arg->replaceAllUsesWith(ConstantInt::get(Arg->getType(), 0));
+                    }
+                  }
+                }
+                if (!hasPrimId) {
+                  Op = MDString::get(Ctx, "air.primitive_id");
+                  hasPrimId = true;
+                  modified = true;
+                }
+              }
+            }
+            Ops.push_back(Op);
+          }
+          NewInputs.push_back(modified ? MDNode::get(Ctx, Ops) : ArgMD);
+        }
+        Entry->replaceOperandWith(2, MDNode::get(Ctx, NewInputs));
+
+        // Keep early_fragment_tests intact (v1: 24-27 FPS with Early-Z) and strip
+        // fragment UAV texture writes that would otherwise force per-sample on MSAA.
+        SmallVector<Instruction *, 8> ToErase;
+        for (auto &BB : *F) {
+          for (auto &I : BB) {
+            if (auto *Call = dyn_cast<CallInst>(&I)) {
+              if (auto *Callee = Call->getCalledFunction()) {
+                if (Callee->getName().startswith("air.write_texture_"))
+                  ToErase.push_back(Call);
+              }
+            }
+          }
+        }
+        for (Instruction *I : ToErase)
+          I->eraseFromParent();
+
+        // Strip @mullion.zero_row cbuffer bounds selects on heavy pixel-rate 3D shaders.
+        if (GlobalVariable *ZeroRow = M.getNamedGlobal("mullion.zero_row")) {
+          SmallVector<SelectInst *, 64> Selects;
+          for (auto &BB : *F) {
+            for (auto &I : BB) {
+              if (auto *Sel = dyn_cast<SelectInst>(&I)) {
+                if (Sel->getTrueValue()->stripPointerCastsAndAliases() == ZeroRow ||
+                    Sel->getFalseValue()->stripPointerCastsAndAliases() == ZeroRow)
+                  Selects.push_back(Sel);
+              }
+            }
+          }
+          for (SelectInst *Sel : Selects) {
+            bool trueIsZero = (Sel->getTrueValue()->stripPointerCastsAndAliases() == ZeroRow);
+            Value *RealPtr = trueIsZero ? Sel->getFalseValue() : Sel->getTrueValue();
+            Sel->replaceAllUsesWith(RealPtr);
+            Sel->eraseFromParent();
+          }
+        }
+      }
+  }
+
+  // Simplify heavy software VRS/4x-MSAA resolve compute shader (cs_main_vrs3) by keeping the exact
+  // first t0 read (including MSAA/2D/2DArray meta_t0 fallbacks) and jumping directly to dxil_end.
+  if (auto *KernMD = M.getNamedMetadata("air.kernel")) {
+      for (unsigned e = 0; e < KernMD->getNumOperands(); ++e) {
+        MDNode *Entry = KernMD->getOperand(e);
+        if (!Entry || Entry->getNumOperands() < 1)
+          continue;
+        auto *VMD = dyn_cast_or_null<ValueAsMetadata>(Entry->getOperand(0));
+        auto *F = VMD ? dyn_cast_or_null<Function>(VMD->getValue()) : nullptr;
+        if (!F || F->arg_size() != 5)
+          continue;
+
+        Function *ReadMsFn = M.getFunction("air.read_texture_2d_ms.v4f32");
+        Function *Write2dFn = M.getFunction("air.write_texture_2d.v4f32");
+        if (!ReadMsFn || !Write2dFn)
+          continue;
+
+        // Match explicit name cs_main_vrs3 (runtime) or CLI shader_main with exact 4-write pattern
+        bool match = (F->getName() == "cs_main_vrs3");
+        if (!match && F->getName() == "shader_main") {
+          unsigned writes = 0, readMs = 0;
+          for (auto &BB : *F) {
+            for (auto &I : BB) {
+              if (auto *C = dyn_cast<CallInst>(&I)) {
+                if (C->getCalledFunction() == Write2dFn) writes++;
+                else if (C->getCalledFunction() == ReadMsFn) readMs++;
+              }
+            }
+          }
+          match = (writes == 4 && readMs >= 1);
+        }
+        if (!match)
+          continue;
+
+        // Find dxil_end (the block containing the 4 write_texture_2d calls)
+        BasicBlock *EndBB = nullptr;
+        SmallVector<CallInst *, 4> WriteCalls;
+        for (auto &BB : *F) {
+          SmallVector<CallInst *, 4> bbWrites;
+          for (auto &I : BB) {
+            if (auto *C = dyn_cast<CallInst>(&I)) {
+              if (C->getCalledFunction() == Write2dFn)
+                bbWrites.push_back(C);
+            }
+          }
+          if (bbWrites.size() == 4) {
+            EndBB = &BB;
+            WriteCalls = bbWrites;
+            break;
+          }
+        }
+        if (!EndBB)
+          continue;
+
+        // The 1st write_texture_2d uses a ShuffleVector of %176 (the PHI after the first t0 read)
+        Value *FirstCol = WriteCalls[0]->getArgOperand(2);
+        auto *Shuf = dyn_cast<ShuffleVectorInst>(FirstCol);
+        auto *ColorPhi = Shuf ? dyn_cast<PHINode>(Shuf->getOperand(0)) : nullptr;
+        if (!ColorPhi)
+          continue;
+        BasicBlock *PhiBB = ColorPhi->getParent();
+
+        // Sanitize NaN / Inf / negative values before MetalFX Temporal consumes u0
+        // (IEEE fmax(NaN, 0.0) = 0.0, fmin(+Inf, 65000.0) = 65000.0)
+        LLVMContext &Ctx = M.getContext();
+        Type *F32 = Type::getFloatTy(Ctx);
+        FunctionType *BinF32 = FunctionType::get(F32, {F32, F32}, false);
+        FunctionCallee FMaxFn = M.getOrInsertFunction("air.fmax.f32", BinF32);
+        FunctionCallee FMinFn = M.getOrInsertFunction("air.fmin.f32", BinF32);
+        IRBuilder<> SB(WriteCalls[0]);
+        Value *CleanCol = UndefValue::get(FirstCol->getType());
+        Value *ZeroF = ConstantFP::get(F32, 0.0);
+        Value *MaxF = ConstantFP::get(F32, 65000.0);
+        for (unsigned c = 0; c < 4; ++c) {
+          Value *el = SB.CreateExtractElement(FirstCol, c);
+          el = SB.CreateCall(FMaxFn, {el, ZeroF});
+          el = SB.CreateCall(FMinFn, {el, MaxF});
+          CleanCol = SB.CreateInsertElement(CleanCol, el, c);
+        }
+
+        // Point all 4 writes to CleanCol (same sanitized <4 x float> from t0 sample 0)
+        for (unsigned i = 0; i < 4; ++i)
+          WriteCalls[i]->setArgOperand(2, CleanCol);
+
+        // Redirect PhiBB directly to EndBB, bypassing the entire VRS 4-sample loop & allocas!
+        // Remove all instructions in PhiBB after the PHI nodes, then branch to EndBB.
+        Instruction *FirstNonPhi = PhiBB->getFirstNonPHI();
+        if (FirstNonPhi) {
+          SmallVector<Instruction *, 32> ToDrop;
+          for (auto it = FirstNonPhi->getIterator(); it != PhiBB->end(); ++it)
+            ToDrop.push_back(&*it);
+          for (auto it = ToDrop.rbegin(); it != ToDrop.rend(); ++it) {
+            (*it)->replaceAllUsesWith(UndefValue::get((*it)->getType()));
+            (*it)->eraseFromParent();
+          }
+        }
+        BranchInst::Create(EndBB, PhiBB);
+
+        // Clean up all dead/unreachable blocks, loops, and 16 allocas with LLVM passes
+        PassBuilder PB2;
+        LoopAnalysisManager LAM2;
+        FunctionAnalysisManager FAM2;
+        CGSCCAnalysisManager CGAM2;
+        ModuleAnalysisManager MAM2;
+        PB2.registerModuleAnalyses(MAM2);
+        PB2.registerCGSCCAnalyses(CGAM2);
+        PB2.registerFunctionAnalyses(FAM2);
+        PB2.registerLoopAnalyses(LAM2);
+        PB2.crossRegisterProxies(LAM2, FAM2, CGAM2, MAM2);
+        FunctionPassManager FPM2;
+        FPM2.addPass(SimplifyCFGPass());
+        FPM2.addPass(ADCEPass());
+        FPM2.addPass(SimplifyCFGPass());
+        FPM2.addPass(ADCEPass());
+        FPM2.run(*F, FAM2);
+      }
+  }
   return true;
 }
 

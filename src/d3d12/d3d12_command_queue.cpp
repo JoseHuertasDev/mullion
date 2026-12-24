@@ -703,9 +703,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     bool ordered_next = std::exchange(order_next_, false);
     bool late = pass->late && !ordered_next;
     if constexpr (!Metal4) {
-      static const bool stage_fences = env::getEnvVar("MULLION_M3_STAGE_FENCES") == "1";
-      if (stage_fences)
-        late |= LateVertices(pass, standalone, ordered_next);
+      late |= LateVertices(pass, standalone, ordered_next);
     }
     auto overlap = ordered_next ? PassOverlap::Ordered : pass->overlap;
     if (segment && (overlap == PassOverlap::Ordered || !group_count_ || group_count_ == kGroupPasses)) {

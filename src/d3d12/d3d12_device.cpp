@@ -1387,7 +1387,7 @@ public:
         return FAIL(E_INVALIDARG);
       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS2 *>(pFeatureData);
       // Metal's on Apple10, the pixel shader's elsewhere (d3d12_command_list.cpp, DepthBoundsSamples)
-      out->DepthBoundsTestSupported = TRUE;
+      out->DepthBoundsTestSupported = GetMTLDevice().supportsFamily(WMTGPUFamilyApple10);
       // every Apple GPU family places samples where a render pass says (Metal feature set tables), one pattern for
       // all pixels
       out->ProgrammableSamplePositionsTier = report_emulated_features

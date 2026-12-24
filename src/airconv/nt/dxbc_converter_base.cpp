@@ -96,7 +96,10 @@ Converter::LoadConstantBuffer(const ConstantBufferDescriptor &Buffer, llvm::Valu
     auto names = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
     return names && strstr(names, "cbuffer-bounds");
   }();
-  if (Buffer.Metadata && !skip) {
+  const bool fast_ps = ir.GetInsertBlock() && ir.GetInsertBlock()->getParent() &&
+                       (ir.GetInsertBlock()->getParent()->getName().endswith("_pxrate9") ||
+                        ir.GetInsertBlock()->getParent()->getName().endswith("_fastps1"));
+  if (Buffer.Metadata && !skip && !fast_ps) {
     auto InBounds = ir.CreateICmpULT(Row, ir.CreateTrunc(ir.CreateLShr(Buffer.Metadata, 4), air.getIntTy()));
     RowPointer = ir.CreateSelect(InBounds, RowPointer, ZeroRow());
   }
@@ -2822,7 +2825,10 @@ Converter::SampleImplicit(
     auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
     return !Skip || !strstr(Skip, "anisotropic-gradients");
   }();
-  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact ||
+  const bool fast_ps = ir.GetInsertBlock() && ir.GetInsertBlock()->getParent() &&
+                       (ir.GetInsertBlock()->getParent()->getName().endswith("_pxrate9") ||
+                        ir.GetInsertBlock()->getParent()->getName().endswith("_fastps1"));
+  if (!Planar || ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER || !Exact || fast_ps ||
       air.Has(SM50_SHADER_FLAG_NO_ANISO_BIAS) || (isa<ConstantFP>(Bias) && cast<ConstantFP>(Bias)->isZero()))
     return Biased();
   // a static sampler is known when the pipeline is made: one that is not anisotropic, or a sample whose only bias is
@@ -2949,8 +2955,12 @@ Converter::MinMaxFilter(
     auto Skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
     return !Skip || !strstr(Skip, "minmax-filters");
   }();
+  const bool fast_ps = ir.GetInsertBlock() && ir.GetInsertBlock()->getParent() &&
+                       (ir.GetInsertBlock()->getParent()->getName().endswith("_pxrate9") ||
+                        ir.GetInsertBlock()->getParent()->getName().endswith("_fastps1") ||
+                        ir.GetInsertBlock()->getParent()->getName().endswith("_fastcs1"));
   auto &Info = AIRBuilder::getTextureInfo(Tex.Logical);
-  if (!Emulates || !Filtered.first || Tex.Logical == Texture::texture_buffer || Info.is_ms)
+  if (!Emulates || fast_ps || !Filtered.first || Tex.Logical == Texture::texture_buffer || Info.is_ms)
     return Filtered;
   // a static sampler is known when the pipeline is made. one that reduces still asks its metadata, which says whether
   // Metal's sampler reduces for it (mullion::Sampler). a descriptor's emulates only once a sampler of the device

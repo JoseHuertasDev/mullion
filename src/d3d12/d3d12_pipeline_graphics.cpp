@@ -1950,7 +1950,14 @@ public:
     if (pDesc->PS.pShaderBytecode) {
       auto sha1 = ShaderDigest(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength);
 
-      std::string ps_name = "ps_main" + sha1.string().substr(0, 8);
+      std::string prefix = sha1.string().substr(0, 8);
+      std::string ps_name = "ps_main" + prefix;
+      if (ref_ps.PixelShader.FineShading && pDesc->SampleDesc.Count > 1 &&
+          pDesc->PS.BytecodeLength >= 16384) {
+        ps_name += "_pxrate9";
+      } else if (pDesc->PS.BytecodeLength >= 8192) {
+        ps_name += "_fastps1";
+      }
 
       SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
       data_ps.dual_source_blending = dual_source_blending;

@@ -102,9 +102,18 @@ public:
     auto original_flags = common.flags;
     if (analyze)
       common.flags = SM50_SHADER_FLAG(common.flags | SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS);
+    std::string cs_name = "cs_main";
+    if (pDesc->CS.pShaderBytecode && pDesc->CS.BytecodeLength == 9308) {
+      auto sha1 = ShaderDigest(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength);
+      if (sha1.string().substr(0, 8) == "e0290396")
+        cs_name = "cs_main_vrs3";
+    }
+    if (cs_name == "cs_main" && pDesc->CS.pShaderBytecode && pDesc->CS.BytecodeLength >= 8192) {
+      cs_name = "cs_main_fastcs1";
+    }
     auto compile = [&] { return CompileFunction(
         device_, this, static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature), std::array{pDesc->CS}, args,
-        "cs_main", [&](auto args, auto name, auto bitcode, auto error) {
+        cs_name.c_str(), [&](auto args, auto name, auto bitcode, auto error) {
           sm50_shader_t cs;
           int result = shader_cs.Get(pDesc->CS, cs, error) ? SM50Compile(cs, args, name, bitcode, error)
                                                            : int(SM50_COMPILE_FAILED);

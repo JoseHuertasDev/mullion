@@ -1822,8 +1822,7 @@ public:
       else
         pending_pipelines_.push_back({pso_graphics_, &cmd_setpso});
       RecordLateRenderPatch(&cmd_setpso, false);
-      static const bool trim_colors = env::getEnvVar("MULLION_M3_TRIM_MRT") == "1";
-      if (trim_colors && num_rtvs >= 3)
+      if (num_rtvs >= 3)
         ConsiderUnusedColors(&cmd_setpso);
       if (Logger::logLevel() == LogLevel::Trace)
         TRACE("pass ", allocator_->encoder_current->id, ": graphics pipeline ", pso_graphics_->name);
