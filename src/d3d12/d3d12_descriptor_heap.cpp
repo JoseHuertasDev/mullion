@@ -24,6 +24,7 @@
 #include "mullion_sampler.hpp"
 #include "log/log.hpp"
 #include "log/trace.hpp"
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <set>
@@ -748,6 +749,21 @@ public:
   MTLD3D12SamplerDescriptorHeapImpl(MTLD3D12Device *pDevice) :
       MTLD3D12Pageable<MTLD3D12SamplerDescriptorHeap>(pDevice) {}
 
+  unsigned
+  Emulations(uint64_t table, uint64_t slots) override {
+    const auto offset = table - argument_buffer_gpu_address_;
+    const auto first = offset / sizeof(SamplerGPUStorage);
+    if (!argument_buffer_gpu_address_ || table < argument_buffer_gpu_address_ || offset % sizeof(SamplerGPUStorage) ||
+        first >= slot_emulations_.size() || std::bit_width(slots) > slot_emulations_.size() - first)
+      return ~0u;
+    // A volatile range can be populated on a different thread during recording. The queue samples it
+    // again on every submission, when the application's writes must be visible.
+    unsigned used = 0;
+    for (; slots; slots &= slots - 1)
+      used |= std::atomic_ref(slot_emulations_[first + std::countr_zero(slots)]).load(std::memory_order_relaxed);
+    return used;
+  }
+
   HRESULT
   Initialize(const D3D12_DESCRIPTOR_HEAP_DESC *pDesc) {
     if (!pDesc)
@@ -858,7 +874,7 @@ public:
     if (FAILED(hr))
       return hr;
     auto &sampler = cached.sampler;
-    slot_emulations_[Index] = cached.emulations;
+    std::atomic_ref(slot_emulations_[Index]).store(cached.emulations, std::memory_order_relaxed);
     if (desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
       device_->NeedSamplerEmulations(cached.emulations);
     if (trace::On(trace::Shader) &&
@@ -890,17 +906,18 @@ public:
     if (uint64_t(From) + CopyCount > samplers_.size() || uint64_t(DescriptorTo) + CopyCount > pHeapTo->samplers_.size())
       return;
     std::copy_n(samplers_.begin() + From, CopyCount, pHeapTo->samplers_.begin() + DescriptorTo);
-    std::copy_n(slot_emulations_.begin() + From, CopyCount, pHeapTo->slot_emulations_.begin() + DescriptorTo);
+    uint32_t copied = 0;
+    for (UINT i = 0; i < CopyCount; i++) {
+      auto flags = std::atomic_ref(slot_emulations_[From + i]).load(std::memory_order_relaxed);
+      std::atomic_ref(pHeapTo->slot_emulations_[DescriptorTo + i]).store(flags, std::memory_order_relaxed);
+      copied |= flags;
+    }
     std::copy_n(mapped_argument_buffer_ + From, CopyCount, pHeapTo->mapped_argument_buffer_ + DescriptorTo);
     std::copy_n(borders_ + From, CopyCount, pHeapTo->borders_ + DescriptorTo);
     for (UINT i = DescriptorTo; i < DescriptorTo + CopyCount; i++)
       pHeapTo->mapped_argument_buffer_[i].border = pHeapTo->BorderAddress(i);
-    if (pHeapTo->desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
-      uint32_t copied = 0;
-      for (UINT i = DescriptorTo; i < DescriptorTo + CopyCount; i++)
-        copied |= pHeapTo->slot_emulations_[i];
+    if (pHeapTo->desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
       device_->NeedSamplerEmulations(copied);
-    }
   }
 };
 

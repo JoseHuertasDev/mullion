@@ -222,6 +222,19 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     MTLD3D12GraphicsPipelineState::ColorFormats colors;
   };
   std::vector<SparseColors> sparse_colors_;
+  // A volatile table is an address, not a snapshot of its contents. Keep the heap for as long as this
+  // binding may be submitted. View emulations still apply independently of the sampler descriptors.
+  struct BoundSamplers {
+    Com<MTLD3D12SamplerDescriptorHeap> heap;
+    uint64_t table = 0;
+
+    unsigned
+    Needed(const MTLD3D12PipelineState &state, unsigned emulations) const {
+      if (!heap || !state.sampler_slots || !(state.left_out & emulations & MTLD3D12Device::kFilterEmulations))
+        return emulations;
+      return emulations & (~MTLD3D12Device::kFilterEmulations | heap->Emulations(table, state.sampler_slots));
+    }
+  };
   struct LateRenderPatch {
     Com<MTLD3D12GraphicsPipelineState, false> state;
     wmtcmd_render_setpso *command;
@@ -234,11 +247,13 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
     bool stats;
     bool queries;
     bool coarse;
+    BoundSamplers samplers;
   };
   struct LateComputePatch {
     Com<MTLD3D12ComputePipelineState, false> state;
     wmtcmd_compute_setpso *command;
     bool icb = false;
+    BoundSamplers samplers;
   };
   std::vector<LateRenderPatch> late_render_patches_;
   std::vector<LateComputePatch> late_compute_patches_;
@@ -284,6 +299,7 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   // GPU addresses of the bound CBV/SRV/UAV and sampler heaps (SetDescriptorHeaps)
   uint64_t resource_heap_ = 0, sampler_heap_ = 0;
   Com<MTLD3D12DescriptorHeap> cbv_srv_uav_heap_;
+  Com<MTLD3D12SamplerDescriptorHeap> sampler_descriptors_;
   // Bitmask of graphics root parameter slots explicitly bound since SetGraphicsRootSignature / heap switch
   uint64_t rootarg_graphics_bound_mask_ = 0;
   // Per-render-pass deduplication cache for Layer 2 buffer-read tracking
@@ -1146,6 +1162,7 @@ public:
     memset(rootarg_graphics_staging_, 0, sizeof(rootarg_graphics_staging_));
     graphics_uploads_ = {};
     cbv_srv_uav_heap_ = nullptr;
+    sampler_descriptors_ = nullptr;
     rootarg_graphics_bound_mask_ = 0;
     tracked_vb_mask_ = 0;
     tracked_ib_va_ = 0;
@@ -2587,6 +2604,16 @@ public:
       WARN("M3 trimmed unused colors: ", mask, " -> ", state->declared_colors);
   }
 
+  BoundSamplers
+  Samplers(const MTLD3D12PipelineState &state) const {
+    auto root = state.IsComputePipelineState ? rootsig_compute_.ptr() : rootsig_graphics_.ptr();
+    if (!root || !state.sampler_slots || root->sampler_table.slot == ~0u ||
+        !(state.left_out & MTLD3D12Device::kFilterEmulations))
+      return {};
+    auto values = state.IsComputePipelineState ? rootarg_compute_staging_ : rootarg_graphics_staging_;
+    return {sampler_descriptors_, values[root->SlotQwordOffsets[root->sampler_table.slot]]};
+  }
+
   void
   RecordLateRenderPatch(wmtcmd_render_setpso *command, bool counting) {
     if (!pso_graphics_ || !pso_graphics_->left_out)
@@ -2619,6 +2646,7 @@ public:
         !active_statistics_.empty(),
         !active_queries_.empty(),
         CoarseShading(),
+        Samplers(*pso_graphics_),
     });
   }
 
@@ -2630,14 +2658,14 @@ public:
     if (!late_samplers && !(pso_compute_->left_out & MTLD3D12Device::kViewEmulations))
       return;
     late_left_out |= pso_compute_->left_out;
-    late_compute_patches_.push_back({pso_compute_, command, icb});
+    late_compute_patches_.push_back({pso_compute_, command, icb, Samplers(*pso_compute_.ptr())});
   }
 
   void
   ResolveLateSamplers(uint32_t emulations) override {
     uint32_t remaining = 0;
     for (auto &patch : late_render_patches_) {
-      if (patch.state->left_out & emulations) {
+      if (patch.state->left_out & patch.samplers.Needed(*patch.state.ptr(), emulations)) {
         // Keep the recorded state until its full render-target variant is ready.
         // Another execution may need to retry after a failed resolution.
         auto s = patch.state;
@@ -2676,7 +2704,7 @@ public:
       remaining |= patch.state->left_out;
     }
     for (auto &patch : late_compute_patches_) {
-      if (patch.state->left_out & emulations) {
+      if (patch.state->left_out & patch.samplers.Needed(*patch.state.ptr(), emulations)) {
         while (patch.state->left_out & emulations) {
           ID3D12PipelineState *variant = nullptr;
           if (FAILED(patch.state->Fuller(device_, variant)) || !variant)
@@ -2710,7 +2738,12 @@ public:
   template <typename Pipeline>
   bool
   TakeFuller(auto &state, DirtyState dirty) {
-    while (state->left_out & device_->sampler_emulations) {
+    auto emulations = device_->sampler_emulations.load();
+    if (state->sampler_slots && (state->left_out & emulations & MTLD3D12Device::kFilterEmulations)) {
+      auto &pipeline = *std::to_address(state);
+      emulations = Samplers(pipeline).Needed(pipeline, emulations);
+    }
+    while (state->left_out & emulations) {
       ID3D12PipelineState *variant;
       if (HRESULT hr = state->Fuller(device_, variant); FAILED(hr)) {
         if (SUCCEEDED(recording_error_))
@@ -4968,6 +5001,7 @@ public:
       return;
     // tables carry their full address in their root argument; only directly indexed heaps need the heaps
     MTLD3D12DescriptorHeap *new_cbv_srv_uav_heap = nullptr;
+    MTLD3D12SamplerDescriptorHeap *new_samplers = nullptr;
     for (unsigned i = 0; i < HeapCount; i++) {
       D3D12_DESCRIPTOR_HEAP_DESC desc;
       D3D12_GPU_DESCRIPTOR_HANDLE start;
@@ -4975,12 +5009,20 @@ public:
       Heaps[i]->GetGPUDescriptorHandleForHeapStart(&start);
       if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
         sampler_heap_ = start.ptr;
+        new_samplers = static_cast<MTLD3D12SamplerDescriptorHeap *>(Heaps[i]);
       } else {
         resource_heap_ = start.ptr;
         if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
             (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
           new_cbv_srv_uav_heap = static_cast<MTLD3D12DescriptorHeap *>(Heaps[i]);
       }
+    }
+    if (sampler_descriptors_.ptr() != new_samplers) {
+      sampler_descriptors_ = new_samplers;
+      if (pso_graphics_ && pso_graphics_->sampler_slots)
+        dirty_state_.set(DirtyState::GraphicsPipelineState);
+      if (pso_compute_ && pso_compute_->sampler_slots)
+        dirty_state_.set(DirtyState::ComputePipelineState);
     }
     if (cbv_srv_uav_heap_.ptr() != new_cbv_srv_uav_heap) {
       cbv_srv_uav_heap_ = new_cbv_srv_uav_heap;
@@ -5042,6 +5084,14 @@ public:
     if (slot == Value)
       return;
     slot = Value;
+    // Each potentially different volatile table needs its own submission-time patch, including when
+    // the application changes only the table and never sets the pipeline again.
+    if (rootsig->LateSamplers && Index == rootsig->sampler_table.slot) {
+      if (dirty == DirtyState::GraphicsRootArguments && pso_graphics_ && pso_graphics_->sampler_slots)
+        dirty_state_.set(DirtyState::GraphicsPipelineState);
+      if (dirty == DirtyState::ComputeRootArguments && pso_compute_ && pso_compute_->sampler_slots)
+        dirty_state_.set(DirtyState::ComputePipelineState);
+    }
     RootArgumentsChanged(dirty);
   }
 

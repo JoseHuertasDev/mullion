@@ -12,6 +12,8 @@
 // - a sampler created after the last draw must not cause the next process to rebuild an archived pipeline for
 //   the earlier draw. once the sampler actually appears, that same pipeline must still upgrade before it draws.
 // - a shader that loads the view without a sampler never needs a new pipeline for a change of sampler.
+// - a shader reading s3 does not need a wider variant for s0, even in the same volatile table.
+// - the entire range of a dynamically indexed sampler array counts, including its final element.
 // the creations are the bridge's call counts (WMTDiagTakeCalls)
 #include "d3d12_test.hpp"
 #include "../../src/winemetal/winemetal.h"
@@ -24,6 +26,16 @@ Texture2D<float> t : register(t0);
 SamplerState s : register(s0);
 uint ps() : SV_Target { return 7 + uint(t.Sample(s, float2(0.5, 0.5))); }
 uint fetch() : SV_Target { return 9 + uint(t.Load(int3(0, 0, 0))); }
+SamplerState other : register(s3);
+uint fourth() : SV_Target { return 11 + uint(t.Sample(other, float2(0.5, 0.5))); }
+)hlsl";
+
+static const char indexed[] = R"hlsl(
+Texture2D<float> t : register(t0);
+SamplerState filters[2] : register(s2);
+uint ps(uint primitive : SV_PrimitiveID) : SV_Target {
+  return 11 + uint(t.Sample(filters[1 - (primitive & 1)], float2(0.5, 0.5)));
+}
 )hlsl";
 
 int
@@ -75,10 +87,16 @@ main(int argc, char **argv) {
       expect(!run("fetch_again", "fetch"), "the same load after the new sampler was created");
     if (expect(!run("middle", "batch"), "a view and a biased filter before the first draw"))
       expect(!run("middle_again", "batch"), "the pipeline before both descriptors are created");
+    if (expect(!run("slots", "slots"), "a new filter at an unrelated sampler register"))
+      expect(!run("slots_again", "slots"), "the unrelated filter before the archived pipeline");
+    expect(!run("array", "array"), "a dynamic array at s2 and s3");
+    if (!compiler.dxc)
+      expect(!run("legacy", "legacy"), "shader model 5.0 sampler registers");
     return verdict();
   }
 
   const std::string role = argv[3];
+  const bool slots = role == "slots" || role == "slots_again" || role == "array" || role == "legacy";
   CreateDirectoryA(argv[4], nullptr);
   SetEnvironmentVariableA("MULLION_SHADER_CACHE", "1");
   SetEnvironmentVariableA("MULLION_SHADER_CACHE_PATH", unix_path(argv[4]).c_str());
@@ -104,13 +122,17 @@ main(int argc, char **argv) {
       return false;
     // version 1.1: the sampler is written before its table is set
     D3D12_DESCRIPTOR_RANGE1 ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1}, {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1}};
+    if (slots) {
+      ranges[1].NumDescriptors = 4;
+      ranges[1].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+    }
     D3D12_ROOT_PARAMETER1 params[2] = {{D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
                                        {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE}};
     params[0].DescriptorTable = {1, &ranges[0]};
     params[1].DescriptorTable = {1, &ranges[1]};
     rs = root_signature1(device.Get(), {2, params});
     D3D12_DESCRIPTOR_HEAP_DESC view_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE},
-        sampler_desc{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+        sampler_desc{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, ranges[1].NumDescriptors, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     if (FAILED(device->CreateDescriptorHeap(&view_desc, IID_PPV_ARGS(&views))) ||
         FAILED(device->CreateDescriptorHeap(&sampler_desc, IID_PPV_ARGS(&samplers))))
       return false;
@@ -134,14 +156,16 @@ main(int argc, char **argv) {
                                                IID_PPV_ARGS(&list))) &&
            SUCCEEDED(list->Close());
   };
-  auto sampler = [&](bool biased = true, bool anisotropic = true) {
+  auto sampler = [&](bool biased = true, bool anisotropic = true, UINT slot = 0) {
     D3D12_SAMPLER_DESC desc{D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
                             D3D12_TEXTURE_ADDRESS_MODE_WRAP, -1, 16, D3D12_COMPARISON_FUNC_NEVER, {}, 0, D3D12_FLOAT32_MAX};
     if (!biased)
       desc.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT, desc.MipLODBias = 0;
     else if (!anisotropic)
       desc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-    device->CreateSampler(&desc, samplers->GetCPUDescriptorHandleForHeapStart());
+    auto handle = samplers->GetCPUDescriptorHandleForHeapStart();
+    handle.ptr += slot * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    device->CreateSampler(&desc, handle);
   };
   auto pipeline = [&] {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{.pRootSignature = rs.Get(), .VS = bytecode(vs), .PS = bytecode(ps)};
@@ -191,11 +215,19 @@ main(int argc, char **argv) {
     return printf("failed: no device\n"), 1;
   const bool load_only = role == "fetch" || role == "fetch_again";
   const bool middle = role == "middle" || role == "middle_again";
-  if (role == "late" || role == "reuse" || load_only || middle) {
+  if (role == "late" || role == "reuse" || load_only || middle || slots) {
     if (load_only)
       ps = compiler.compile(hlsl, "fetch", "ps");
     if (role != "middle_again")
       sampler(role == "fetch_again" || middle, !middle);
+    if (slots) {
+      ps = role == "array" ? compiler.compile(indexed, "ps", "ps")
+                           : compiler.compile(hlsl, "fourth", role == "legacy" ? "ps_5_0" : "ps");
+      for (UINT i = 1; i < 4; i++)
+        sampler(false, false, i);
+      if (role == "slots_again")
+        sampler();
+    }
     auto wm = GetModuleHandleA("winemetal.dll");
     ((decltype(&WMTDiagTimeCalls))GetProcAddress(wm, "WMTDiagTimeCalls"))();
     auto take = (decltype(&WMTDiagTakeCalls))GetProcAddress(wm, "WMTDiagTakeCalls");
@@ -213,12 +245,21 @@ main(int argc, char **argv) {
       null_view();
       sampler(true, false);
     }
-    unsigned expected = load_only ? 9 : 7;
+    unsigned expected = slots ? 11 : load_only ? 9 : 7;
     expect(draw(held.Get()) == expected, "draw with the original sampler");
     auto count = conversions();
-    if (role == "reuse" || role == "fetch_again" || role == "middle_again")
+    if (role == "reuse" || role == "fetch_again" || role == "middle_again" || role == "slots_again")
       expect(!count, "%llu shader conversions for an archived variant", (unsigned long long)count);
     sampler();
+    if (slots) {
+      expect(draw(held.Get()) == expected, "draw with a change at s0");
+      expect(!conversions(), "changing s0 recompiled a shader that does not read s0");
+      if (role != "slots") {
+        sampler(true, true, 3);
+        expect(draw(held.Get()) == expected, "draw with a change at s3");
+        expect(conversions() > 0, "changing s3 must make the wider pipeline");
+      }
+    }
     if (role == "reuse" || role == "fetch") {
       expect(draw(held.Get()) == expected, "draw after the new sampler");
       if (role == "reuse")

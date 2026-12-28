@@ -721,6 +721,7 @@ public:
     HasUnboundedBufferTable = (ResourceHeapQword != ~0u);
     ResourceTableRanges.clear();
     ResourceTableSlots.clear();
+    bool sampler_table_found = false;
     for (UINT i = 0; i < desc.NumParameters && i < ParameterSlots; i++) {
       const auto &parameter = desc.pParameters[i];
       if (parameter.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
@@ -730,8 +731,22 @@ public:
       uint32_t slot_total = 0;
       for (UINT j = 0; j < parameter.DescriptorTable.NumDescriptorRanges; j++) {
         const auto &range = parameter.DescriptorTable.pDescriptorRanges[j];
-        if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
+        if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
+          // A descriptor table cannot mix sampler and resource ranges. Direct indexing, static samplers
+          // and more complex layouts retain the conservative path.
+          const auto offset = range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+                                  ? 0u
+                                  : range.OffsetInDescriptorsFromTableStart;
+          if (!sampler_table_found && !desc.NumStaticSamplers && SamplerHeapQword == ~0u &&
+              parameter.DescriptorTable.NumDescriptorRanges == 1 && !range.RegisterSpace &&
+              range.BaseShaderRegister < 64 && range.NumDescriptors <= 64 - range.BaseShaderRegister &&
+              offset < 64 && range.NumDescriptors <= 64 - offset)
+            sampler_table = {i, range.BaseShaderRegister, range.NumDescriptors, offset};
+          else
+            sampler_table = {};
+          sampler_table_found = true;
           break;
+        }
         const uint32_t offset = range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
                                     ? next_offset
                                     : range.OffsetInDescriptorsFromTableStart;

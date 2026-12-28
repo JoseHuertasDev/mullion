@@ -27,13 +27,8 @@ float4 ps() : SV_Target { return read(); }
 [numthreads(1, 1, 1)] void cs() { o[0] = read(); }
 )hlsl";
 
-int
-main(int argc, char **argv) {
-  Compiler compiler;
-  if (!front_end(argc, argv, compiler)) {
-    printf("skipped: dxcompiler.dll not found\n");
-    return 77;
-  }
+static int
+test(Compiler &compiler, bool late) {
   auto vs = compiler.compile(hlsl, "vs", "vs"), ps = compiler.compile(hlsl, "ps", "ps"),
        cs = compiler.compile(hlsl, "cs", "cs"), hs = compiler.compile(hlsl, "hs", "hs"),
        ds = compiler.compile(hlsl, "ds", "ds");
@@ -45,8 +40,13 @@ main(int argc, char **argv) {
   CHECK(make_device(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
 
   // the pipelines first, before any sampler exists
-  // version 1.1: the samplers are written before each table is set
+  // Version 1.1 static ranges are written before binding. For a volatile range, replay the closed
+  // list after copying a new sampler into the second of two tables bound with the same pipeline.
   D3D12_DESCRIPTOR_RANGE1 ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1}, {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 2}};
+  if (late) {
+    ranges[1].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
+    ranges[1].OffsetInDescriptorsFromTableStart = 1;
+  }
   D3D12_ROOT_PARAMETER1 params[3] = {
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
       {D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE},
@@ -84,7 +84,9 @@ main(int argc, char **argv) {
   D3D12_COMPUTE_PIPELINE_STATE_DESC compute_desc{rs.Get(), bytecode(cs)};
   CHECK(device->CreateComputePipelineState(&compute_desc, IID_PPV_ARGS(&compute)));
 
-  D3D12_DESCRIPTOR_HEAP_DESC sampler_desc{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE},
+  D3D12_DESCRIPTOR_HEAP_DESC sampler_desc{
+      D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, late ? 5u : 2u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
+  },
       view_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE},
       rtv_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
   ComPtr<ID3D12DescriptorHeap> samplers, views, rtvs;
@@ -93,6 +95,7 @@ main(int argc, char **argv) {
   CHECK(device->CreateDescriptorHeap(&rtv_desc, IID_PPV_ARGS(&rtvs)));
   auto slot = [&](UINT i) {
     auto handle = samplers->GetCPUDescriptorHandleForHeapStart();
+    i += ranges[1].OffsetInDescriptorsFromTableStart;
     handle.ptr += i * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     return handle;
   };
@@ -106,6 +109,18 @@ main(int argc, char **argv) {
                             D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP};
   reduce.MaxLOD = D3D12_FLOAT32_MAX;
   device->CreateSampler(&reduce, slot(1));
+  auto second = samplers->GetGPUDescriptorHandleForHeapStart();
+  ComPtr<ID3D12DescriptorHeap> source;
+  if (late) {
+    second.ptr += 2 * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    device->CreateSampler(&border, slot(2));
+    device->CreateSampler(&reduce, slot(3));
+    D3D12_DESCRIPTOR_HEAP_DESC cpu{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1};
+    CHECK(device->CreateDescriptorHeap(&cpu, IID_PPV_ARGS(&source)));
+    auto minimum = reduce;
+    minimum.Filter = D3D12_FILTER_MINIMUM_MIN_MAG_LINEAR_MIP_POINT;
+    device->CreateSampler(&minimum, source->GetCPUDescriptorHandleForHeapStart());
+  }
 
   D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
   D3D12_RESOURCE_DESC texture_desc{
@@ -131,7 +146,7 @@ main(int argc, char **argv) {
   const float triangle[] = {-1, -1, -1, 3, 3, -1}, values[2] = {0, 1};
   auto vertices = buffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD, sizeof(triangle), D3D12_RESOURCE_STATE_GENERIC_READ);
   auto out = buffer(
-      device.Get(), D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+      device.Get(), D3D12_HEAP_TYPE_DEFAULT, 32, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
   );
   auto readback = buffer(device.Get(), D3D12_HEAP_TYPE_READBACK, footprint.Footprint.RowPitch + 16,
@@ -170,7 +185,6 @@ main(int argc, char **argv) {
   const float seed[4] = {-1, -1, -1, -1};
   auto run = [&](ID3D12PipelineState *pipeline, D3D_PRIMITIVE_TOPOLOGY topology, const char *drawn,
                  float reduced) -> unsigned {
-    CHECK(forget(readback.Get()));
     CHECK(allocator->Reset());
     CHECK(list->Reset(allocator.Get(), pipeline));
     list->ClearRenderTargetView(rtv, seed, 0, nullptr);
@@ -187,11 +201,20 @@ main(int argc, char **argv) {
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &scissor);
     list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    if (late) {
+      list->DrawInstanced(3, 1, 0, 0);
+      list->SetGraphicsRootDescriptorTable(1, second);
+    }
     list->DrawInstanced(3, 1, 0, 0);
     list->SetPipelineState(compute.Get());
     list->SetComputeRootSignature(rs.Get());
     list->SetComputeRootDescriptorTable(0, views->GetGPUDescriptorHandleForHeapStart());
     list->SetComputeRootDescriptorTable(1, samplers->GetGPUDescriptorHandleForHeapStart());
+    if (late) {
+      list->SetComputeRootUnorderedAccessView(2, out->GetGPUVirtualAddress() + 16);
+      list->Dispatch(1, 1, 1);
+      list->SetComputeRootDescriptorTable(1, second);
+    }
     list->SetComputeRootUnorderedAccessView(2, out->GetGPUVirtualAddress());
     list->Dispatch(1, 1, 1);
     transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -204,17 +227,30 @@ main(int argc, char **argv) {
     list->CopyBufferRegion(readback.Get(), footprint.Footprint.RowPitch, out.Get(), 0, 16);
     transition(list.Get(), target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     transition(list.Get(), out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    CHECK(submit(device.Get(), queue.Get(), list.Get()));
-    BYTE *got;
-    CHECK(readback->Map(0, nullptr, (void **)&got));
-    unsigned failures = 0;
-    const char *names[] = {drawn, "dispatch"};
-    for (UINT r = 0; r < 2; r++) {
-      auto value = (const float *)(got + r * footprint.Footprint.RowPitch);
-      if ((value[0] != color[0] || value[1] != reduced) && ++failures)
-        printf("%s: border %g, filtered %g, want %g and %g\n", names[r], value[0], value[1], color[0], reduced);
+    CHECK(list->Close());
+    auto check = [&](float expected) -> unsigned {
+      CHECK(forget(readback.Get()));
+      CHECK(execute(device.Get(), queue.Get(), list.Get()));
+      BYTE *got;
+      CHECK(readback->Map(0, nullptr, (void **)&got));
+      unsigned failures = 0;
+      const char *names[] = {drawn, "dispatch"};
+      for (UINT r = 0; r < 2; r++) {
+        auto value = (const float *)(got + r * footprint.Footprint.RowPitch);
+        if ((value[0] != color[0] || value[1] != expected) && ++failures)
+          printf("%s: border %g, filtered %g, want %g and %g\n", names[r], value[0], value[1], color[0], expected);
+      }
+      readback->Unmap(0, nullptr);
+      return failures;
+    };
+    unsigned failures = check(reduced);
+    if (late) {
+      device->CopyDescriptorsSimple(1, slot(3), source->GetCPUDescriptorHandleForHeapStart(),
+                                    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+      failures += check(0.0f);
+      device->CreateSampler(&reduce, slot(3));
+      failures += check(reduced);
     }
-    readback->Unmap(0, nullptr);
     return failures;
   };
 
@@ -223,10 +259,22 @@ main(int argc, char **argv) {
            run(tessellated.Get(), D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST, "tessellated draw", reduced);
   };
   unsigned failures = both(0.5f);
-  reduce.Filter = D3D12_FILTER_MINIMUM_MIN_MAG_LINEAR_MIP_POINT;
-  device->CreateSampler(&reduce, slot(1));
-  failures += both(0.0f);
-  printf("%s: %u of 8 reads through pipelines made before their samplers are wrong\n", failures ? "failed" : "passed",
-         failures);
+  if (!late) {
+    reduce.Filter = D3D12_FILTER_MINIMUM_MIN_MAG_LINEAR_MIP_POINT;
+    device->CreateSampler(&reduce, slot(1));
+    failures += both(0.0f);
+  }
+  printf("%s: %u wrong reads through %s sampler tables\n", failures ? "failed" : "passed", failures,
+         late ? "volatile" : "static");
   return failures != 0;
+}
+
+int
+main(int argc, char **argv) {
+  Compiler compiler;
+  if (!front_end(argc, argv, compiler)) {
+    printf("skipped: dxcompiler.dll not found\n");
+    return 77;
+  }
+  return test(compiler, true) || test(compiler, false);
 }

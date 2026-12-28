@@ -575,6 +575,10 @@ public:
   // with D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, a directly indexed sampler heap), later than a draw can
   // check what the device's samplers need (MTLD3D12PipelineState::left_out)
   bool LateSamplers = false;
+  // A single bounded sampler table. A missing mapping keeps the device-wide requirements.
+  struct SamplerTable {
+    UINT slot = ~0u, first = 0, count = 0, offset = 0;
+  } sampler_table;
   // bounded CBV/SRV/UAV descriptor table layout for queue-time buffer-read tracking during blit/render coalescing
   struct ResourceTableRange {
     uint32_t offset;
@@ -811,6 +815,8 @@ public:
   // Only the latter can require a new pipeline for a later draw or dispatch (Fuller).
   unsigned emulation_inputs = 0;
   unsigned left_out = 0;
+  // The shader's declared sampler registers, translated to offsets from the bound table by Lean.
+  uint64_t sampler_slots = 0;
   // what names its Metal pipelines in the program's archive: the description without embedded debug data and
   // the sampler emulations it leaves out (Lean)
   Sha1Digest archive_key;

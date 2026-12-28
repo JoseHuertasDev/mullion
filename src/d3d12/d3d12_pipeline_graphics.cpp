@@ -290,6 +290,87 @@ MTLD3D12PipelineState::Name(std::initializer_list<const PipelineShader *> shader
   }
 }
 
+// SM 5.1 and DXIL reflection names sampler *ranges*, not registers. Recover the inclusive bounds of
+// every range, including all possible array indices. Unknown layouts keep the device-wide check.
+static uint64_t
+SamplerRegisters(D3D12_SHADER_BYTECODE code, unsigned ranges) {
+  using namespace microsoft;
+  CDXBCParser parser;
+  if (code.BytecodeLength > UINT_MAX || FAILED(parser.ReadDXBC(code.pShaderBytecode, UINT(code.BytecodeLength))))
+    return ~0ull;
+  uint64_t registers = 0;
+  unsigned seen = 0;
+  auto add = [&](uint32_t space, uint32_t first, uint32_t last) {
+    if (space || first > last || last >= 64)
+      return false;
+    registers |= (~0ull << first) & (~0ull >> (63 - last));
+    return ++seen <= ranges;
+  };
+  bool dxil = parser.FindNextMatchingBlob(DXBC_DXIL) != DXBC_BLOB_NOT_FOUND;
+  auto part = parser.FindNextMatchingBlob(dxil ? DXBCFourCC(MAKEFOURCC('P', 'S', 'V', '0')) : DXBC_GenericShaderEx);
+  if (!dxil && part == DXBC_BLOB_NOT_FOUND)
+    part = parser.FindNextMatchingBlob(DXBC_GenericShader);
+  if (part == DXBC_BLOB_NOT_FOUND || parser.GetBlobSize(part) % 4)
+    return ~0ull;
+  auto bytes = static_cast<const uint8_t *>(parser.GetBlob(part));
+  const size_t words = parser.GetBlobSize(part) / 4;
+  auto word = [&](size_t i) {
+    uint32_t v;
+    memcpy(&v, bytes + 4 * i, 4);
+    return v;
+  };
+  if (words < 2)
+    return ~0ull;
+  if (dxil) {
+    // PSV0: sized RuntimeInfo, number of resources, byte stride and ResourceBindInfo records.
+    size_t at = 1 + word(0) / 4;
+    if (word(0) < 24 || word(0) % 4 || at + 2 > words || word(at + 1) % 4)
+      return ~0ull;
+    auto count = word(at), stride = word(at + 1) / 4;
+    at += 2;
+    if (stride < 4 || count > (words - at) / stride)
+      return ~0ull;
+    for (uint32_t i = 0; i < count; i++, at += stride)
+      if (word(at) == 1 && !add(word(at + 1), word(at + 2), word(at + 3)))
+        return ~0ull;
+  } else {
+    // dcl_sampler sN (SM 5.0 and earlier), or sID[lower:upper], spaceN (SM 5.1).
+    if (word(1) != words)
+      return ~0ull;
+    for (size_t at = 2; at < words && seen < ranges;) {
+      auto token = word(at);
+      auto op = DECODE_D3D10_SB_OPCODE_TYPE(token);
+      auto length = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(token);
+      if (op == D3D10_SB_OPCODE_CUSTOMDATA && at + 1 < words)
+        length = word(at + 1);
+      if (!length || length > words - at)
+        return ~0ull;
+      if (op == D3D10_SB_OPCODE_DCL_SAMPLER) {
+        if (DECODE_IS_D3D10_SB_OPCODE_EXTENDED(token) || length < 3)
+          return ~0ull;
+        auto operand = word(at + 1);
+        if (DECODE_IS_D3D10_SB_OPERAND_EXTENDED(operand) ||
+            DECODE_D3D10_SB_OPERAND_TYPE(operand) != D3D10_SB_OPERAND_TYPE_SAMPLER)
+          return ~0ull;
+        auto dimension = DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(operand);
+        for (unsigned d = 0; d < dimension; ++d)
+          if (DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(d, operand) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+            return ~0ull;
+        if (length == 3 && dimension == D3D10_SB_OPERAND_INDEX_1D) {
+          if (!add(0, word(at + 2), word(at + 2)))
+            return ~0ull;
+        } else if (length == 6 && dimension == D3D10_SB_OPERAND_INDEX_3D) {
+          if (!add(word(at + 5), word(at + 3), word(at + 4)))
+            return ~0ull;
+        } else
+          return ~0ull;
+      }
+      at += length;
+    }
+  }
+  return seen == ranges ? registers : ~0ull;
+}
+
 HRESULT
 MTLD3D12PipelineState::InitializeShader(
     MTLD3D12Device *Device, const PipelineShader &shader, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
@@ -299,7 +380,8 @@ MTLD3D12PipelineState::InitializeShader(
       !ShaderFeaturesSupported(Device, Bytecode.pShaderBytecode, Bytecode.BytecodeLength))
     return FAIL(E_INVALIDARG);
 
-  // the reflection of a shader seen before, in this process or an earlier one, leaves its bytecode unparsed
+  // Reuse reflection across runs without initializing the converter. Sampler ranges are recovered
+  // from the container below because cached binding slots can be range IDs.
   auto &cache = ShaderCache::getInstance(WMTMetalVersion(Device->GetMetalVersion()));
   auto &digest = shader.exact;
   ShaderReflection stored;
@@ -316,12 +398,17 @@ MTLD3D12PipelineState::InitializeShader(
     cache.setReflection(digest, stored);
   }
   // The slot masks can't represent every DXIL range. Use the full binding list, including on a cache hit.
+  unsigned samplers = 0;
   for (const auto &arg : stored.arguments) {
     if (arg.Type == SM50BindingType::Sampler)
-      emulation_inputs |= MTLD3D12Device::kFilterEmulations;
+      ++samplers;
     // Typed texel buffers are textures too. Raw and structured buffers never use view emulations.
     else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE)
       emulation_inputs |= MTLD3D12Device::kViewEmulations;
+  }
+  if (samplers) {
+    emulation_inputs |= MTLD3D12Device::kFilterEmulations;
+    sampler_slots |= SamplerRegisters(Bytecode, samplers);
   }
   return S_OK;
 }
@@ -637,6 +724,7 @@ CompileFunction(
 
 // the root constants of the specialized pipeline being made on this thread (ObserveConstants)
 thread_local const std::shared_ptr<const MTLD3D12PipelineState::RootConstants> *creating_specialized = nullptr;
+static thread_local bool creating_fuller = false;
 
 class MTLD3D12GraphicsPipelineStateImpl : public MTLD3D12PipelineObject<MTLD3D12GraphicsPipelineState> {
 protected:
@@ -2668,8 +2756,22 @@ Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device
     pso.emulation_inputs |= MTLD3D12Device::kViewEmulations;
   if (signature.SamplerHeapQword != ~0u)
     pso.emulation_inputs |= MTLD3D12Device::kFilterEmulations;
-  auto variant = ChooseSamplerVariant(device, metal, pso.emulation_inputs);
+  auto [slot, first, count, offset] = signature.sampler_table;
+  auto inputs = pso.emulation_inputs;
+  if (slot == ~0u || !count || pso.sampler_slots == ~0ull || creating_specialized ||
+      (pso.sampler_slots & ~((~0ull >> (64 - count)) << first)))
+    pso.sampler_slots = 0;
+  else if (pso.sampler_slots) {
+    pso.sampler_slots = (pso.sampler_slots >> first) << offset;
+    // A narrower archive is also usable if the draw checks its descriptors. Fuller itself must
+    // include the current requirements or it could keep selecting that narrower variant.
+    if (!creating_fuller)
+      inputs &= ~MTLD3D12Device::kFilterEmulations;
+  }
+  auto variant = ChooseSamplerVariant(device, metal, inputs);
   pso.left_out = variant.left_out & pso.emulation_inputs;
+  if (!(pso.left_out & MTLD3D12Device::kFilterEmulations))
+    pso.sampler_slots = 0;
   pso.archive_key = variant.key;
   if (creating_specialized)
     pso.specialized_on = *creating_specialized;
@@ -2753,6 +2855,10 @@ MTLD3D12PipelineState::Fuller(MTLD3D12Device *Device, ID3D12PipelineState *&resu
   if (!fuller) {
     // ResolveLateSamplers can replace the PSO after recording. A split command's Metal base
     // would be lost if that replacement read instance_id - base_instance as in an ordinary VS.
+    struct Scope {
+      bool previous = std::exchange(creating_fuller, true);
+      ~Scope() { creating_fuller = previous; }
+    } scope;
     auto previous = creating_specialized;
     if (specialized_on && specialized_on->InstanceFromBase())
       creating_specialized = &specialized_on;
