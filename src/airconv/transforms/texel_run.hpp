@@ -123,7 +123,7 @@ struct Run {
 inline bool analyze(BasicBlock &bb, Run &run) {
   auto prior = bb.getSinglePredecessor();
   auto join = bb.getSingleSuccessor();
-  if (!prior || !join || prior == join || bb.size() > 224 || !isa<BranchInst>(bb.getTerminator()))
+  if (!prior || !join || prior == join || bb.size() > 224 || !isa<CondBrInst, UncondBrInst>(bb.getTerminator()))
     return false;
   Read first{};
   unsigned n = 0;
@@ -226,7 +226,7 @@ inline unsigned reuse(llvm::Module &m) {
     for (auto &inst : bb) {
       if (auto call = dyn_cast<CallInst>(&inst)) {
         auto target = call->getCalledFunction();
-        if (!target || !target->getName().startswith("air.") || !call->onlyReadsMemory() ||
+        if (!target || !target->getName().starts_with("air.") || !call->onlyReadsMemory() ||
             !call->doesNotThrow() || !call->hasFnAttr(Attribute::WillReturn) ||
             target->getName().contains("atomic") || target->getName().contains("barrier"))
           return 0;

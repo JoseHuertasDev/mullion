@@ -16,6 +16,10 @@ struct unixcall_dispatchdata_bytes {
 STATIC_ASSERT(sizeof(struct unixcall_dispatchdata_bytes) ==
               sizeof(obj_handle_t) + sizeof(struct WMTMemoryPointer) + 2 * sizeof(uint64_t));
 
+struct unixcall_generic_uint64_ret {
+  uint64_t ret;
+};
+
 struct unixcall_generic_obj_ret {
   obj_handle_t ret;
 };
@@ -39,6 +43,12 @@ struct unixcall_generic_obj_uint64_ret {
   obj_handle_t handle;
   uint64_t ret;
 };
+
+struct unixcall_generic_obj_segment_ret {
+  obj_handle_t handle;
+  struct WMTMetal4Segment ret;
+};
+STATIC_ASSERT(sizeof(struct unixcall_generic_obj_segment_ret) == 24);
 
 struct unixcall_sparse_tile_size {
   obj_handle_t device;
@@ -110,6 +120,13 @@ struct unixcall_generic_obj_ptr_noret {
 struct unixcall_generic_obj_constptr_noret {
   obj_handle_t handle;
   struct WMTConstMemoryPointer arg;
+};
+
+struct unixcall_generic_obj_constptr_uint64_obj_ret {
+  obj_handle_t handle;
+  struct WMTConstMemoryPointer bytes;
+  uint64_t length;
+  obj_handle_t ret;
 };
 
 struct unixcall_generic_obj_obj_uint64_noret {
@@ -295,6 +312,8 @@ struct unixcall_mtlcommandbuffer_spatial_scale {
   obj_handle_t color;
   obj_handle_t output;
   obj_handle_t fence;
+  uint32_t content_width;
+  uint32_t content_height;
 };
 
 struct unixcall_mtldevice_newfxdenoisedscaler {
@@ -434,7 +453,7 @@ struct unixcall_get_os_version {
 
 struct unixcall_get_memory_state {
   uint64_t ret_pressure;  // kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical
-  uint64_t ret_available; // bytes macOS can give without paging: free, inactive, purgeable and speculative pages
+  uint64_t ret_available; // free (including speculative), inactive and purgeable pages, in bytes
 };
 
 struct unixcall_set_thread_qos {
@@ -476,6 +495,12 @@ struct unixcall_cache_get {
   obj_handle_t ret_data;
 };
 
+struct unixcall_generic_index_archive {
+  obj_handle_t writer;
+  struct WMTConstMemoryPointer keys;
+  uint64_t stride, count, file;
+};
+
 struct unixcall_cache_set {
   obj_handle_t cache;
   struct WMTConstMemoryPointer key;
@@ -485,6 +510,7 @@ struct unixcall_cache_set {
 
 struct unixcall_remove_other_versions {
   struct WMTConstMemoryPointer stem, kept;
+  obj_handle_t ret_archives;
 };
 
 struct unixcall_setmetalcachepath {
@@ -639,10 +665,9 @@ struct unixcall_wmtflight_write {
   uint64_t count, frequency, now, lost, overwritten;
 };
 struct unixcall_metal4_new {
-  obj_handle_t queue, fence, event, residency;
+  obj_handle_t queue, fence, event;
   uint64_t value;
-  struct WMTMetal4BindingCounts bindings;
-  uint32_t padding;
+  struct WMTMetal4BindingLayout bindings;
   obj_handle_t ret;
 };
 struct unixcall_metal4_encoder {
@@ -666,7 +691,14 @@ struct unixcall_metal4_queue_feedback {
   struct WMTMetal4QueueFeedback ret;
 };
 
-STATIC_ASSERT(sizeof(struct unixcall_metal4_new) == 64);
+STATIC_ASSERT(sizeof(struct unixcall_metal4_new) == 56);
+struct unixcall_generic_metal4_render_pass {
+  obj_handle_t buffer;
+  struct WMTConstMemoryPointer render;
+  struct WMTMemoryPointer samples;
+  struct WMTConstMemoryPointer commands;
+  obj_handle_t update;
+};
 struct unixcall_metal4_compute_pass {
   obj_handle_t buffer;
   struct WMTMemoryPointer samples;
@@ -677,6 +709,7 @@ struct unixcall_metal4_compute_pass {
 };
 
 STATIC_ASSERT(sizeof(struct unixcall_metal4_encoder) == 40);
+STATIC_ASSERT(sizeof(struct unixcall_generic_metal4_render_pass) == 40);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_compute_pass) == 40);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_commands) == 24);
 STATIC_ASSERT(sizeof(struct unixcall_metal4_feedback) == 48);

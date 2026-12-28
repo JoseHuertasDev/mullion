@@ -32,8 +32,8 @@ arithmetic(Instruction &i) {
     if (!c->getCalledFunction() || !c->onlyReadsMemory() || c->isConvergent())
       return false;
     StringRef n = c->getCalledFunction()->getName();
-    return n.startswith("air.fast_fabs.") || n.startswith("air.fast_fmin.") ||
-           n.startswith("air.fast_fmax.") || n.startswith("air.fma.");
+    return n.starts_with("air.fast_fabs.") || n.starts_with("air.fast_fmin.") ||
+           n.starts_with("air.fast_fmax.") || n.starts_with("air.fma.");
   }
   return !isa<PHINode>(i) && !isa<AllocaInst>(i) && !i.mayReadOrWriteMemory() && !i.mayHaveSideEffects();
 }
@@ -61,14 +61,14 @@ convert(Function &f) {
           return 0;
     }
     chain.push_back(at);
-    auto br = dyn_cast<BranchInst>(at->getTerminator());
-    if (!br)
-      return 0;
-    if (!br->isConditional()) {
-      if (j != f.size() - 2 || br->getSuccessor(0) != join)
+    if (auto ubr = dyn_cast<UncondBrInst>(at->getTerminator())) {
+      if (j != f.size() - 2 || ubr->getSuccessor() != join)
         return 0;
       break;
     }
+    auto br = dyn_cast<CondBrInst>(at->getTerminator());
+    if (!br)
+      return 0;
     auto test = dyn_cast<FCmpInst>(br->getCondition());
     if (!test || test->getParent() != at ||
         (test->getPredicate() != CmpInst::FCMP_OEQ && test->getPredicate() != CmpInst::FCMP_UNE))
@@ -130,12 +130,12 @@ convert(Function &f) {
           map[&i] = folded;
           clone->deleteValue();
         } else {
-          bb->getInstList().push_back(clone);
+          clone->insertInto(bb, bb->end());
           map[&i] = clone;
         }
       }
     }
-    BranchInst::Create(join, bb);
+    UncondBrInst::Create(join, bb);
     for (auto &phi : join->phis()) {
       auto v = phi.getIncomingValueForBlock(chain[j]);
       phi.addIncoming(map.lookup(v) ? map.lookup(v) : v, bb);

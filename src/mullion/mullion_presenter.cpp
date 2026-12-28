@@ -137,13 +137,6 @@ Presenter::upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32
   return true;
 }
 
-double
-Presenter::screenRefreshRate(bool primary) {
-  WMTDisplayDescription desc{};
-  WMTGetDisplayDescription(primary ? WMTGetPrimaryDisplayId() : WMTGetSecondaryDisplayId(), &desc);
-  return desc.refresh_rate;
-}
-
 bool
 Presenter::changeLayerProperties(
     DXGI_FORMAT format, WMTColorSpace colorspace, double width, double height, uint8_t sample_count
@@ -170,20 +163,6 @@ Presenter::changeLayerColorSpace(WMTColorSpace colorspace) {
   if (should_invalidated)
     pso_valid.clear();
   return should_invalidated;
-}
-
-void
-Presenter::changeHDRMetadata(const WMTHDRMetadata *metadata) {
-  if (metadata) {
-    has_hdr_metadata_ = true;
-    hdr_metadata_ = *metadata;
-    pso_valid.clear();
-  } else {
-    if (has_hdr_metadata_) {
-      has_hdr_metadata_ = false;
-      pso_valid.clear();
-    }
-  }
 }
 
 void
@@ -223,27 +202,31 @@ Presenter::changeGammaRamp(const MullionGammaRamp *gamma_ramp) {
 }
 
 Presenter::PresentState
-Presenter::synchronizeLayerProperties() {
+Presenter::synchronizeLayerProperties(uint64_t present_id) {
   uint64_t display_setting_version = 0;
 
   WMTQueryDisplaySettingForLayer(
       layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
   );
 
-  if (display_setting_version != display_setting_version_) {
+  auto final_colorspace = display_setting_version > 0 ? display_colorspace_ : colorspace_;
+  // Microsoft Learn, Use DirectX with Advanced Color: scRGB's 1.0 is 80 nits on an HDR display, and an SDR display's
+  // own white. the window may have moved to the other kind since the last frame
+  if (final_colorspace == WMTColorSpaceHDR_scRGB && display_edr_value_.maximum_potential_edr_color_component_value <= 1)
+    final_colorspace = WMTColorSpaceSRGBLinear;
+
+  if (display_setting_version != display_setting_version_ || final_colorspace != presented_colorspace_) {
     display_setting_version_ = display_setting_version;
+    presented_colorspace_ = final_colorspace;
     pso_valid.clear();
   }
 
-  auto final_colorspace = display_setting_version_ > 0 ? display_colorspace_ : colorspace_;
   auto is_hdr = WMT_COLORSPACE_IS_HDR(final_colorspace);
-  auto hdr_metadata = display_setting_version_ > 0 ? &display_hdr_metadata_
-                      : has_hdr_metadata_          ? &hdr_metadata_
-                                                   : nullptr;
+  auto hdr_metadata = display_setting_version_ > 0 ? &display_hdr_metadata_ : nullptr;
   if (unlikely(!pso_valid.test_and_set()))
     buildRenderPipelineState(
         final_colorspace == WMTColorSpaceHDR_PQ, is_hdr, sample_count_ > 1,
-        gamma_version_ != 0
+        !is_hdr && gamma_version_ != 0
     );
 
   MullionPresentMetadata metadata;
@@ -287,7 +270,25 @@ Presenter::synchronizeLayerProperties() {
     hdr_logged_headroom_ = 0;
   }
 
-  return {metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_};
+  return {present_id, metadata, layer_props_, final_colorspace, gamma_lut_texture_, present_blit_, present_scale_};
+}
+
+WMT::MetalDrawable
+Presenter::acquireDrawable(const PresentState &state) {
+  if (!layer_)
+    return {};
+  auto began = diag::profile ? diag::Now() : 0;
+  layer_.setProps(state.layer_props);
+  layer_.setColorSpace(state.colorspace);
+  auto drawable = layer_.nextDrawable();
+  if (diag::profile)
+    diag::Write(diag::Line("span", "drawable", "", GetCurrentThreadId(), began, diag::Now() - began));
+  return drawable;
+}
+
+void
+Presenter::countPresent(WMT::MetalDrawable drawable, uint64_t number) {
+  drawable.countPresent(statistics_, number);
 }
 
 template <typename CommandBuffer, typename Encoder>
@@ -295,24 +296,25 @@ WMT::MetalDrawable
 Presenter::encodeCommands(
     CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
     std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
-    std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count
+    std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count,
+    WMT::MetalDrawable drawable
 ) {
   // a composition swap chain's frame is its buffer, which a compositor reads: no layer or window shows it
   if (!layer_ && !window_)
     return {};
-  const auto &metadata = state.metadata;
   double width = state.layer_props.drawable_width;
   double height = state.layer_props.drawable_height;
-  layer_.setProps(state.layer_props);
-  layer_.setColorSpace(state.colorspace);
-
-  auto drawable = layer_ ? layer_.nextDrawable() : WMT::MetalDrawable{};
   if (layer_ && !drawable)
     return {};
-  auto number = ++frames_;
   if (drawable)
-    drawable.countPresent(statistics_, number);
+    countPresent(drawable, state.present_id);
   if (!drawable && (!window_target_ || window_target_.width() != width || window_target_.height() != height)) {
+    if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>) {
+      if (!window_fence_ && !(window_fence_ = device_.newFence())) {
+        Logger::err("out of memory for window readback fence");
+        return {};
+      }
+    }
     WMTTextureInfo texture_info{};
     texture_info.type = WMTTextureType2D;
     texture_info.pixel_format = state.layer_props.pixel_format;
@@ -327,7 +329,66 @@ Presenter::encodeCommands(
     window_target_ = device_.newTexture(texture_info);
   }
   WMT::Texture target = drawable ? drawable.texture() : window_target_;
+  encodeCommandsToTarget(
+      cmdbuf, backbuffer, state, std::move(wait_fences), std::move(update_fences), seq_id, encoder_count, target
+  );
 
+  // a layer whose drawable timed out drops this frame; only a window without a layer takes frames through GDI
+  if (!layer_) {
+    WindowFrame frame{.width = (uint32_t)width, .height = (uint32_t)height, .number = state.present_id};
+    WMTBufferInfo buffer_info{
+        .length = uint64_t(frame.width) * frame.height * sizeof(uint32_t), .options = WMTResourceStorageModeShared
+    };
+    frame.pixels = AllocateBufferPages(buffer_info);
+    if (frame.pixels)
+      frame.buffer = device_.newBuffer(buffer_info);
+    if (!frame.buffer) {
+      Logger::err("out of memory for window readback");
+    } else {
+      wmtcmd_blit_copy_from_texture_to_buffer copy{.type = WMTBlitCommandCopyFromTextureToBuffer};
+      copy.next.set(nullptr);
+      copy.src = target.handle;
+      copy.size = {frame.width, frame.height, 1};
+      copy.dst = frame.buffer.handle;
+      copy.bytes_per_row = frame.width * 4;
+      copy.bytes_per_image = frame.width * frame.height * 4;
+      auto blit = cmdbuf.blitCommandEncoder();
+      if (encoder_count)
+        (*encoder_count)++;
+      if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>)
+        blit.waitForFence(window_fence_);
+      blit.encodeCommands((const wmtcmd_blit_nop *)&copy);
+      if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>)
+        blit.updateFence(window_fence_);
+      blit.endEncoding();
+    }
+    std::lock_guard lock(window_mutex_);
+    window_frames_.push_back(std::move(frame));
+  }
+  return drawable;
+}
+
+template WMT::MetalDrawable Presenter::encodeCommands(
+    WMT::CommandBuffer, WMT::Texture, const PresentState &, std::function<void(WMT::RenderCommandEncoder)> &&,
+    std::function<void(WMT::RenderCommandEncoder)> &&, uint64_t, unsigned *, WMT::MetalDrawable
+);
+template WMT::MetalDrawable Presenter::encodeCommands(
+    WMT::Metal4CommandBuffer, WMT::Texture, const PresentState &,
+    std::function<void(WMT::Metal4RenderCommandEncoder)> &&, std::function<void(WMT::Metal4RenderCommandEncoder)> &&,
+    uint64_t, unsigned *, WMT::MetalDrawable
+);
+
+template <typename CommandBuffer, typename Encoder>
+void
+Presenter::encodeCommandsToTarget(
+    CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
+    std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
+    std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count,
+    WMT::Texture target
+) {
+  const auto &metadata = state.metadata;
+  double width = state.layer_props.drawable_width;
+  double height = state.layer_props.drawable_height;
   WMTRenderPassInfo info;
   WMT::InitializeRenderPassInfo(info);
   info.colors[0].load_action = WMTLoadActionDontCare;
@@ -348,12 +409,17 @@ Presenter::encodeCommands(
     }
   }
   wait_fences(encoder);
+  // Metal 4 can overlap one frame's window readback with either render to the same target.
+  if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>)
+    if (window_fence_)
+      encoder.waitForFence(window_fence_, WMTRenderStageFragment);
   encoder.setFragmentTexture(backbuffer, 0);
   encoder.setFragmentTexture(state.gamma_lut, 1);
 
   encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
   // a back buffer as large as the target is read texel for texel, when all of it is presented as it is
-  if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height && metadata.presentation.plain()) {
+  if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height &&
+      metadata.presentation.plain()) {
     encoder.setRenderPipelineState(state.blit);
   } else {
     encoder.setRenderPipelineState(state.scale);
@@ -361,61 +427,41 @@ Presenter::encodeCommands(
   encoder.setViewport({0, 0, width, height, 0, 1});
   encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
   update_fences(encoder);
+  if constexpr (std::is_same_v<CommandBuffer, WMT::Metal4CommandBuffer>)
+    if (window_fence_)
+      encoder.updateFence(window_fence_, WMTRenderStageFragment);
   encoder.endEncoding();
-
-  // a layer whose drawable timed out drops this frame; only a window without a layer takes frames through GDI
-  if (!layer_) {
-    WindowFrame frame{.width = (uint32_t)width, .height = (uint32_t)height, .number = number};
-    WMTBufferInfo buffer_info{
-        .length = align(frame.width * frame.height * 4ull, MULLION_PAGE_SIZE), .options = WMTResourceStorageModeShared
-    };
-    frame.pixels.reset(wsi::aligned_malloc(buffer_info.length, MULLION_PAGE_SIZE));
-    buffer_info.memory.set(frame.pixels.get());
-    frame.buffer = device_.newBuffer(buffer_info);
-    wmtcmd_blit_copy_from_texture_to_buffer copy{.type = WMTBlitCommandCopyFromTextureToBuffer};
-    copy.next.set(nullptr);
-    copy.src = target.handle;
-    copy.size = {frame.width, frame.height, 1};
-    copy.dst = frame.buffer.handle;
-    copy.bytes_per_row = frame.width * 4;
-    copy.bytes_per_image = frame.width * frame.height * 4;
-    auto blit = cmdbuf.blitCommandEncoder();
-    if (encoder_count)
-      (*encoder_count)++;
-    blit.encodeCommands((const wmtcmd_blit_nop *)&copy);
-    blit.endEncoding();
-    std::lock_guard lock(window_mutex_);
-    window_frames_.push_back(std::move(frame));
-  }
-  return drawable;
 }
 
-template WMT::MetalDrawable Presenter::encodeCommands(
+template void Presenter::encodeCommandsToTarget(
     WMT::CommandBuffer, WMT::Texture, const PresentState &, std::function<void(WMT::RenderCommandEncoder)> &&,
-    std::function<void(WMT::RenderCommandEncoder)> &&, uint64_t, unsigned *
+    std::function<void(WMT::RenderCommandEncoder)> &&, uint64_t, unsigned *, WMT::Texture
 );
-template WMT::MetalDrawable Presenter::encodeCommands(
+template void Presenter::encodeCommandsToTarget(
     WMT::Metal4CommandBuffer, WMT::Texture, const PresentState &,
     std::function<void(WMT::Metal4RenderCommandEncoder)> &&, std::function<void(WMT::Metal4RenderCommandEncoder)> &&,
-    uint64_t, unsigned *
+    uint64_t, unsigned *, WMT::Texture
 );
 
 void
 Presenter::drawToWindow(double after) {
-  std::this_thread::sleep_until(window_last_draw_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                                        std::chrono::duration<double>(after)
-                                                    ));
+  // from when the last frame was due, not from the end of its copy, which would add to every interval
+  window_due_ = std::max(
+      std::chrono::steady_clock::now(),
+      window_due_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(after))
+  );
+  std::this_thread::sleep_until(window_due_);
   WindowFrame frame;
   {
     std::lock_guard lock(window_mutex_);
     // with no window nothing was encoded, and the sync interval is waited out all the same (IDXGISwapChain::Present)
-    if (window_frames_.empty()) {
-      window_last_draw_ = std::chrono::steady_clock::now();
+    if (window_frames_.empty())
       return;
-    }
     frame = std::move(window_frames_.front());
     window_frames_.pop_front();
   }
+  if (!frame.buffer)
+    return;
   // a top-down bitmap: negative height
   BITMAPINFO bitmap{{sizeof(BITMAPINFOHEADER), (LONG)frame.width, -(LONG)frame.height, 1, 32, BI_RGB}};
   // the window may be gone, and its own DC may be in use on its thread (CS_OWNDC): a cache DC, or no frame
@@ -429,7 +475,6 @@ Presenter::drawToWindow(double after) {
       SRCCOPY
   );
   ReleaseDC(window_, dc);
-  window_last_draw_ = std::chrono::steady_clock::now();
   WMT::MetalDrawable{}.countPresent(statistics_, frame.number);
 }
 
@@ -491,9 +536,10 @@ Presenter::buildRenderPipelineState(bool is_pq, bool is_hdr, bool is_ms, bool ga
       {{&true_data}, WMTDataTypeBool, kPresentFCIndex_BackbufferSizeMatched},
       {{is_pq ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_HDRPQ},
       {{with_hdr_metadata ? &true_data : &false_data}, WMTDataTypeBool, kPresentFCIndex_WithHDRMetadata},
-      // linear values the target takes as sRGB bytes: an sRGB back buffer's, or a linear color space's in a GDI
-      // bitmap, where an sRGB target's own encoding misses D3D11.3 3.2.3.8 by up to 0.8 of a code
-      {{Is_sRGBVariant(ConvertSwapChainFormat(source_format_)) || (!layer_ && colorspace_ & WMTColorSpaceSRGBLinear)
+      // linear values the target takes as sRGB bytes: an sRGB back buffer's, one said to be linear, or a linear color
+      // space's in a GDI bitmap, where an sRGB target's own encoding misses D3D11.3 3.2.3.8 by up to 0.8 of a code
+      {{Is_sRGBVariant(ConvertSwapChainFormat(source_format_)) || linear_content_ ||
+                (!layer_ && colorspace_ & WMTColorSpaceSRGBLinear)
             ? &true_data
             : &false_data},
        WMTDataTypeBool, kPresentFCIndex_BackbufferIsSRGB},

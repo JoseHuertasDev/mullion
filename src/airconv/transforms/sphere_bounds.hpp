@@ -86,14 +86,14 @@ inline bool prune(Module &m, unsigned axes = 2, const uint32_t *groupSize = null
         StringRef n = call->getCalledFunction()->getName();
         if (n == "air.write_texture_3d.v4f32") {
           ++writes;
-        } else if (!n.startswith("air.") || n.contains("atomic") || n.contains("barrier") ||
+        } else if (!n.starts_with("air.") || n.contains("atomic") || n.contains("barrier") ||
                    n.contains("write") || n.contains("simd") || n.contains("threadgroup"))
           return false;
       } else if (i.mayHaveSideEffects())
         return false;
     }
-    auto br = dyn_cast<BranchInst>(bb.getTerminator());
-    auto cmp = br && br->isConditional() ? dyn_cast<FCmpInst>(br->getCondition()) : nullptr;
+    auto br = dyn_cast<CondBrInst>(bb.getTerminator());
+    auto cmp = br ? dyn_cast<FCmpInst>(br->getCondition()) : nullptr;
     if (!cmp || cmp->getPredicate() != FCmpInst::FCMP_OLT ||
         !named(cmp->getOperand(1), "air.dot.v3f32"))
       continue;
@@ -111,7 +111,7 @@ inline bool prune(Module &m, unsigned axes = 2, const uint32_t *groupSize = null
   if (!body || writes != 1 || !body->getSinglePredecessor() || fma->getParent() != body ||
       !radius->getType()->isFloatTy())
     return false;
-  auto skip = cast<BranchInst>(body->getTerminator())->getSuccessor(0);
+  auto skip = cast<CondBrInst>(body->getTerminator())->getSuccessor(0);
   auto head = body->getSinglePredecessor();
   if (skip->size() != 2 || skip->getSinglePredecessor() != body || skip->getSingleSuccessor() != head)
     return false;
@@ -120,8 +120,8 @@ inline bool prune(Module &m, unsigned axes = 2, const uint32_t *groupSize = null
   PostDominatorTree post(*f);
   if (!post.dominates(head, body))
     return false;
-  auto br = dyn_cast<BranchInst>(head->getTerminator());
-  auto cond = br && br->isConditional() ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
+  auto br = dyn_cast<CondBrInst>(head->getTerminator());
+  auto cond = br ? dyn_cast<ICmpInst>(br->getCondition()) : nullptr;
   if (!cond || cond->getPredicate() != ICmpInst::ICMP_ULT || br->getSuccessor(0) != body || head->size() != 3)
     return false;
   auto i = dyn_cast<PHINode>(cond->getOperand(0));
@@ -148,7 +148,7 @@ inline bool prune(Module &m, unsigned axes = 2, const uint32_t *groupSize = null
   if (pre->getSingleSuccessor() != outer || !dt.dominates(pre, outer))
     return false;
   for (auto &ins : *outer)
-    if (!isa<PHINode>(ins) && !isa<BranchInst>(ins))
+    if (!isa<PHINode>(ins) && !isa<CondBrInst, UncondBrInst>(ins))
       return false;
   SmallPtrSet<Value *, 32> seen;
   auto pos = fma->getArgOperand(0);

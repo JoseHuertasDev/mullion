@@ -41,7 +41,6 @@ WMT_UNIX_CALLS(WMT_THUNK_NONE, WMT_THUNK_NONE, WMT_THUNK_GET, WMT_THUNK_DO)
 #ifndef MULLION_NATIVE
 #include "winbase.h"
 #include "winnls.h"
-#include <intrin.h>
 
 int wmt_diag_calls;
 static struct WMTDiagCall diag_calls[WMTUnixCallCount];
@@ -115,22 +114,21 @@ static uint64_t flight_started, flight_started_qpc;
 
 static inline uint64_t
 flight_ticks(void) {
-// ARM64EC code defines __x86_64__ too
-#if defined(__aarch64__) || defined(__arm64ec__)
+#if defined(__i386__)
+  return __builtin_ia32_rdtsc();
+#else
   uint64_t ticks;
   __asm__ volatile("mrs %0, cntvct_el0" : "=r"(ticks));
   return ticks;
-#elif defined(__x86_64__) || defined(__i386__)
-  return __rdtsc();
-#else
-#error "the flight recorder has no counter for this CPU"
 #endif
 }
 static const void *flight_exception_site;
-// the registers of a thread whose exception dumps, four to a record (x86_64 and ARM64EC)
+#ifdef __arm64ec__
 static const void *flight_registers_site[4];
-// the words on its stack that point into a module: return addresses, which say what it was called from
+static const void *flight_link_site;
+// module addresses on the stack include old data as well as possible returns
 static const void *flight_stack_site;
+#endif
 // flight_exception, registered while the DLL is loaded
 static void *flight_handler;
 
@@ -280,11 +278,15 @@ reason_module(char *reason, size_t size, const void *address) {
 static void
 flight_exception_reason(char *reason, size_t size, const void *address, const uint64_t *callers, int count) {
   MEMORY_BASIC_INFORMATION memory;
-  strcpy(reason, "exception in ");
+  if (!size)
+    return;
+  reason[0] = '\0';
+  reason_append(reason, size, "exception in ");
   if (reason_module(reason, size, address))
     return;
   if (!VirtualQuery(address, &memory, sizeof(memory))) {
-    strcpy(reason, "exception");
+    reason[0] = '\0';
+    reason_append(reason, size, "exception");
     return;
   }
   reason_append(reason, size, "memory ");
@@ -326,13 +328,18 @@ flight_exception(EXCEPTION_POINTERS *pointers) {
       // the first of the stack's return addresses, for the dump's heading
       uint64_t callers[8];
       int called = 0;
-#if defined(__x86_64__) || defined(__arm64ec__)
+#ifdef __arm64ec__
       // the faulting thread's registers: what pointer it held when it faulted
       const CONTEXT *context = pointers->ContextRecord;
       WMTFlightRecord(flight_registers_site[0], context->Rip, context->Rsp, context->Rbp, context->Rax);
       WMTFlightRecord(flight_registers_site[1], context->Rbx, context->Rcx, context->Rdx, context->Rsi);
       WMTFlightRecord(flight_registers_site[2], context->Rdi, context->R8, context->R9, context->R10);
       WMTFlightRecord(flight_registers_site[3], context->R11, context->R12, context->R13, context->R14);
+      // the same slot holds x87 state for an x64 instruction. decode it offline from the faulting PC
+      if ((context->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
+        const ARM64EC_NT_CONTEXT *ec = CONTAINING_RECORD(context, ARM64EC_NT_CONTEXT, AMD64_Context);
+        WMTFlightRecord(flight_link_site, context->R15, ec->Lr, context->ContextFlags, context->EFlags);
+      }
       MEMORY_BASIC_INFORMATION stack;
       if (VirtualQuery((const void *)context->Rsp, &stack, sizeof(stack)) && stack.State == MEM_COMMIT) {
         const uint64_t *start = (const uint64_t *)(context->Rsp & ~7ull), *at = start;
@@ -389,11 +396,14 @@ wmt_flight_main(DWORD reason, BOOL exiting) {
     flight_started = flight_ticks();
     flight_started_qpc = started.QuadPart;
     flight_exception_site = WMTFlightSite("exception %#llx at %#llx, information %#llx %#llx");
+#ifdef __arm64ec__
     flight_registers_site[0] = WMTFlightSite("registers rip %#llx rsp %#llx rbp %#llx rax %#llx");
     flight_registers_site[1] = WMTFlightSite("registers rbx %#llx rcx %#llx rdx %#llx rsi %#llx");
     flight_registers_site[2] = WMTFlightSite("registers rdi %#llx r8 %#llx r9 %#llx r10 %#llx");
     flight_registers_site[3] = WMTFlightSite("registers r11 %#llx r12 %#llx r13 %#llx r14 %#llx");
+    flight_link_site = WMTFlightSite("registers r15 %#llx lr_or_st0_low %#llx context %#llx eflags %#llx");
     flight_stack_site = WMTFlightSite("stack rsp+%#llx: %#llx, module %#llx +%#llx");
+#endif
     flight_handler = AddVectoredExceptionHandler(1, flight_exception);
     break;
   case DLL_THREAD_DETACH: {
@@ -690,7 +700,8 @@ MTLCommandBuffer_encodeTemporalScale(
 
 WINEMETAL_API void
 MTLCommandBuffer_encodeSpatialScale(
-    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence
+    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
+    uint32_t content_width, uint32_t content_height
 ) {
   struct unixcall_mtlcommandbuffer_spatial_scale params;
   params.cmdbuf = cmdbuf;
@@ -698,6 +709,8 @@ MTLCommandBuffer_encodeSpatialScale(
   params.color = color;
   params.output = output;
   params.fence = fence;
+  params.content_width = content_width;
+  params.content_height = content_height;
   UNIX_CALL(WMTUnix_MTLCommandBuffer_encodeSpatialScale, &params);
 }
 
@@ -818,6 +831,9 @@ WMT_THUNK(
     colorspace
 )
 WMT_THUNK(uint32_t, WMTGetSecondaryDisplayId, obj_ret, ())
+WMT_THUNK(uint32_t, WMTGetDisplayId, obj_uint64_ret, (uint32_t number), number)
+
+WMT_THUNK(uint64_t, WMTGetDisplayGeneration, obj_ret, ())
 
 WINEMETAL_API void
 WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc) {
@@ -828,11 +844,11 @@ WMTGetDisplayDescription(uint32_t display_id, struct WMTDisplayDescription *desc
 }
 
 WINEMETAL_API void
-MetalLayer_getEDRValue(obj_handle_t layer, struct WMTEDRValue *value) {
-  struct unixcall_generic_obj_constptr_noret params;
-  params.handle = layer;
-  WMT_MEMPTR_SET(params.arg, value);
-  UNIX_CALL(WMTUnix_MetalLayer_getEDRValue, &params);
+WMTGetScreenTiming(obj_handle_t view, struct WMTScreenTiming *timing) {
+  struct unixcall_generic_obj_ptr_noret params;
+  params.handle = view;
+  WMT_MEMPTR_SET(params.arg, timing);
+  UNIX_CALL(WMTUnix_WMTGetScreenTiming, &params);
 }
 
 WINEMETAL_API obj_handle_t
@@ -1039,12 +1055,14 @@ WMTSetMetalShaderCachePath(const char *path) {
   return params.ret_success;
 }
 
-WINEMETAL_API void
+WINEMETAL_API obj_handle_t
 WMTRemoveOtherVersions(const char *stem, const char *kept) {
   struct unixcall_remove_other_versions params;
   WMT_MEMPTR_SET(params.stem, stem);
   WMT_MEMPTR_SET(params.kept, kept);
+  params.ret_archives = NULL_OBJECT_HANDLE;
   UNIX_CALL(WMTUnix_WMTRemoveOtherVersions, &params);
+  return params.ret_archives;
 }
 
 WINEMETAL_API obj_handle_t
@@ -1170,7 +1188,7 @@ MTL4CommandQueue_updateMappings(
     obj_handle_t queue, obj_handle_t resource, bool texture, obj_handle_t heap, const void *operations, uint64_t count
 ) {
   struct unixcall_mtl4_mappings params = {queue, resource, heap, texture};
-  params.operations.ptr = (void *)operations;
+  WMT_MEMPTR_SET(params.operations, (void *)operations);
   params.count = count;
   UNIX_CALL(WMTUnix_MTL4CommandQueue_updateMappings, &params);
 }
@@ -1181,7 +1199,7 @@ MTL4CommandQueue_copyMappings(
     uint64_t count
 ) {
   struct unixcall_mtl4_mappings params = {queue, source, destination, texture};
-  params.operations.ptr = (void *)operations;
+  WMT_MEMPTR_SET(params.operations, (void *)operations);
   params.count = count;
   UNIX_CALL(WMTUnix_MTL4CommandQueue_copyMappings, &params);
 }
@@ -1541,11 +1559,11 @@ WMTPresentStatistics_get(obj_handle_t statistics, struct WMTPresentStatistics *o
 
 WINEMETAL_API obj_handle_t
 MTL4CommandBuffer_new(
-    obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value, obj_handle_t residency,
-    struct WMTMetal4BindingCounts bindings
+    obj_handle_t queue, obj_handle_t fence, obj_handle_t event, uint64_t value,
+    struct WMTMetal4BindingLayout bindings
 ) {
   struct unixcall_metal4_new p = {
-      .queue = queue, .fence = fence, .event = event, .residency = residency, .value = value, .bindings = bindings
+      .queue = queue, .fence = fence, .event = event, .value = value, .bindings = bindings
   };
   UNIX_CALL(WMTUnix_MTL4CommandBuffer_new, &p);
   return p.ret;
@@ -1573,8 +1591,9 @@ MTL4CommandEncoder_endEncoding(obj_handle_t encoder, bool segment) {
   UNIX_CALL(WMTUnix_MTL4CommandEncoder_endEncoding, &p);
 }
 WINEMETAL_API void
-MTL4CommandBuffer_commit(obj_handle_t buffer) {
-  UNIX_CALL(WMTUnix_MTL4CommandBuffer_commit, &buffer);
+MTL4CommandBuffer_commit(obj_handle_t buffer, obj_handle_t tiles) {
+  struct unixcall_generic_obj_obj_noret p = {.handle = buffer, .arg = tiles};
+  UNIX_CALL(WMTUnix_MTL4CommandBuffer_commit, &p);
 }
 WINEMETAL_API struct WMTMetal4Feedback
 MTL4CommandBuffer_feedback(obj_handle_t buffer) {
@@ -1648,7 +1667,8 @@ MTLDevice_newSpatialScaler4(obj_handle_t device, const struct WMTFXSpatialScaler
 
 WINEMETAL_API void
 MTL4CommandBuffer_encodeSpatialScale(
-    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence
+    obj_handle_t cmdbuf, obj_handle_t scaler, obj_handle_t color, obj_handle_t output, obj_handle_t fence,
+    uint32_t content_width, uint32_t content_height
 ) {
   struct unixcall_mtlcommandbuffer_spatial_scale params;
   params.cmdbuf = cmdbuf;
@@ -1656,6 +1676,8 @@ MTL4CommandBuffer_encodeSpatialScale(
   params.color = color;
   params.output = output;
   params.fence = fence;
+  params.content_width = content_width;
+  params.content_height = content_height;
   UNIX_CALL(WMTUnix_MTL4CommandBuffer_encodeSpatialScale, &params);
 }
 

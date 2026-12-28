@@ -9,6 +9,8 @@
 #include "d3d12.h"
 #include "../winemetal/winemetal.h"
 #include "llvm/ADT/STLExtras.h"
+#include "air_typed.hpp"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -32,6 +34,7 @@
 #include "transforms/sphere_bounds.hpp"
 #include "transforms/clarberg.hpp"
 #include <bit>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -114,17 +117,34 @@ uint32_t next_pow2(uint32_t x) {
 }
 
 
+llvm::Value *
+shader_variable(
+    llvm::air::AIRBuilder &air, llvm::Function &entry, llvm::Constant *initial, llvm::StringRef name, bool constant
+) {
+  // the validating compiler treats even an in-range access to a shader-global table as an invalid load on an
+  // indirect-capable pipeline. use the same per-thread storage as a writable DXIL variable in that case.
+  if (constant && !air.Has(SM50_SHADER_FLAG_GUARD_CBUFFER_LOADS))
+    return new llvm::GlobalVariable(
+        *entry.getParent(), initial->getType(), true, llvm::GlobalValue::InternalLinkage, initial, name, nullptr,
+        llvm::GlobalValue::NotThreadLocal, unsigned(air::AddressSpace::constant)
+    );
+
+  auto &block = entry.getEntryBlock();
+  llvm::IRBuilder<> ir(&block, block.getFirstInsertionPt());
+  auto local = ir.CreateAlloca(initial->getType());
+  if (!llvm::isa<llvm::UndefValue>(initial))
+    ir.CreateStore(initial, local);
+  return local;
+}
+
 void setup_immediate_constant_buffer(
-  const ShaderInfo *shader_info, io_binding_map &resource_map,
-  air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
+  const ShaderInfo *shader_info, io_binding_map &resource_map, llvm::air::AIRBuilder &air
 ) {
   if (!shader_info->immConstantBufferData.size()) {
     return;
   }
-  auto &context = module.getContext();
-  auto type = llvm::ArrayType::get(
-    types._int4, shader_info->immConstantBufferData.size()
-  );
+  auto &context = air.builder.getContext();
+  auto type = llvm::ArrayType::get(air.getIntTy(4), shader_info->immConstantBufferData.size());
   auto const_data = llvm::ConstantArray::get(
     type,
     shader_info->immConstantBufferData |
@@ -137,18 +157,8 @@ void setup_immediate_constant_buffer(
         );
       }
   );
-  llvm::GlobalVariable *icb = new llvm::GlobalVariable(
-    module, type, true, llvm::GlobalValue::InternalLinkage, const_data, "icb",
-    nullptr, llvm::GlobalValue::NotThreadLocal, 2
-  );
-  icb->setAlignment(llvm::Align(4));
-  resource_map.icb = icb;
-  resource_map.icb_float = builder.CreateBitCast(
-    resource_map.icb, llvm::ArrayType::get(
-                        types._float4, shader_info->immConstantBufferData.size()
-                      )
-                        ->getPointerTo(2)
-  );
+  resource_map.icb_type = type;
+  resource_map.icb = shader_variable(air, *air.builder.GetInsertBlock()->getParent(), const_data, "icb", true);
 }
 
 void setup_tgsm(
@@ -172,7 +182,7 @@ index_from_view(llvm::IRBuilder<> &builder, air::AirType &types, llvm::Value *vi
   // an index is one or two ushorts of the view
   constexpr uint32_t kFormatR32Uint = 42; // DXGI_FORMAT_R32_UINT
   auto view_ty = llvm::StructType::get(builder.getContext(), {types._long, types._int, types._int});
-  auto ushort_ptr = builder.getInt16Ty()->getPointerTo((uint32_t)air::AddressSpace::device);
+  auto ushort_ptr = builder.getPtrTy((uint32_t)air::AddressSpace::device);
   auto wide = builder.CreateICmpEQ(format, builder.getInt32(kFormatR32Uint));
   auto shorts = builder.CreateSelect(wide, builder.getInt64(2), builder.getInt64(1));
   auto first = builder.CreateMul(builder.CreateZExt(position, types._long), shorts);
@@ -191,7 +201,7 @@ index_from_view(llvm::IRBuilder<> &builder, air::AirType &types, llvm::Value *vi
           ),
           ushort_ptr
       ),
-      builder.CreateBitCast(view, ushort_ptr)
+      builder.CreatePointerCast(view, ushort_ptr)
   );
   auto lo = builder.CreateZExt(builder.CreateLoad(builder.getInt16Ty(), p), types._int);
   auto hi = builder.CreateZExt(
@@ -219,11 +229,8 @@ void setup_temp_register(
       auto channel_count = std::bit_width(mask);
       auto type_int_vec = llvm::ArrayType::get(types._int, numRegisters * channel_count);
       auto ptr_int_vec = builder.CreateAlloca(type_int_vec);
-      auto ptr_float_vec = builder.CreateBitCast(
-          ptr_int_vec, llvm::ArrayType::get(types._float, numRegisters * channel_count)->getPointerTo()
-      );
       phase_temp.indexable_temp_map[idx] = {
-        ptr_int_vec, ptr_float_vec, (uint32_t)channel_count, type_int_vec
+        ptr_int_vec, ptr_int_vec, (uint32_t)channel_count, type_int_vec
       };
     }
   }
@@ -232,11 +239,8 @@ void setup_temp_register(
     auto channel_count = std::bit_width(mask);
     auto type_int_vec = llvm::ArrayType::get(types._int, numRegisters * channel_count);
     auto ptr_int_vec = builder.CreateAlloca(type_int_vec);
-    auto ptr_float_vec = builder.CreateBitCast(
-        ptr_int_vec, llvm::ArrayType::get(types._float, numRegisters * channel_count)->getPointerTo()
-    );
     resource_map.indexable_temp_map[idx] = {
-      ptr_int_vec, ptr_float_vec, (uint32_t)channel_count, type_int_vec
+      ptr_int_vec, ptr_int_vec, (uint32_t)channel_count, type_int_vec
     };
   }
   if (shader_info->use_cmp_exch) {
@@ -262,7 +266,7 @@ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_v
     airLangVersion->addOperand(MDTuple::get(
         context, {createString("Metal"), createUnsignedInteger(3), createUnsignedInteger(2), createUnsignedInteger(0)}
     ));
-    module.setTargetTriple("air64-apple-macosx15.0.0");
+    module.setTargetTriple(llvm::Triple("air64-apple-macosx15.0.0"));
     break;
   }
   case SM50_SHADER_METAL_400: {
@@ -272,7 +276,7 @@ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_v
     airLangVersion->addOperand(MDTuple::get(
         context, {createString("Metal"), createUnsignedInteger(4), createUnsignedInteger(0), createUnsignedInteger(0)}
     ));
-    module.setTargetTriple("air64_v28-apple-macosx26.0.0");
+    module.setTargetTriple(llvm::Triple("air64_v28-apple-macosx26.0.0"));
     break;
   }
   default: {
@@ -378,20 +382,20 @@ gate_writes(llvm::Function &function, llvm::Value *live) {
       writes.push_back(store);
     if (auto call = llvm::dyn_cast<llvm::CallInst>(&i); call && call->getCalledFunction()) {
       auto name = call->getCalledFunction()->getName();
-      if (name.startswith("air.write_") || name.startswith("air.atomic_") ||
-          (name.startswith("air.atomic.global.") && !name.startswith("air.atomic.global.load.")))
+      if (name.starts_with("air.write_") || name.starts_with("air.atomic_") ||
+          (name.starts_with("air.atomic.global.") && !name.starts_with("air.atomic.global.load.")))
         writes.push_back(call);
     }
   }
   for (auto write : writes) {
     auto head = write->getParent();
     auto then = llvm::SplitBlockAndInsertIfThen(
-        new llvm::LoadInst(llvm::Type::getInt1Ty(function.getContext()), live, "", write), write, false
+        new llvm::LoadInst(llvm::Type::getInt1Ty(function.getContext()), live, "", write->getIterator()), write, false
     );
-    write->moveBefore(then);
+    write->moveBefore(then->getIterator());
     if (write->use_empty())
       continue;
-    auto phi = llvm::PHINode::Create(write->getType(), 2, "", &*then->getSuccessor(0)->begin());
+    auto phi = llvm::PHINode::Create(write->getType(), 2, "", then->getSuccessor(0)->begin());
     write->replaceAllUsesWith(phi);
     phi->addIncoming(write, then->getParent());
     phi->addIncoming(llvm::Constant::getNullValue(write->getType()), head);
@@ -638,7 +642,6 @@ llvm::Error convert_dxbc_pixel_shader(
   uint32_t pso_sample_mask = 0xffffffff;
   bool pso_dual_source_blending = false;
   bool pso_disable_depth_output = false;
-  uint32_t pso_unorm_output_reg_mask = 0;
   uint32_t *pso_pixel_formats = nullptr;
   bool pso_alpha_to_coverage = false;
   bool early_tests = func_signature.EarlyFragmentTests();
@@ -649,7 +652,6 @@ llvm::Error convert_dxbc_pixel_shader(
     forced = pso_data->conservative ? pso_data->forced_samples : 0;
     pso_dual_source_blending = pso_data->dual_source_blending;
     pso_disable_depth_output = pso_data->disable_depth_output;
-    pso_unorm_output_reg_mask = pso_data->unorm_output_reg_mask;
     pso_sample_mask = pso_data->sample_mask;
     pso_pixel_formats = pso_data->pixel_formats;
     pso_alpha_to_coverage = pso_data->alpha_to_coverage && (pShaderInternal->pso_valid_output_reg_mask & 1);
@@ -685,7 +687,6 @@ llvm::Error convert_dxbc_pixel_shader(
     sig_ctx.pull_mode_reg_mask = shader_info->pull_mode_reg_mask;
     sig_ctx.pull_centroids = pso_sample_mask != 0xffffffff || forced;
     sig_ctx.barycentric_rows = pso_data && (pso_data->quad_lines || pso_data->conservative || pso_data->diamond_lines);
-    sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
     if (pso_pixel_formats)
       memcpy(sig_ctx.pixel_formats, pso_pixel_formats, sizeof(sig_ctx.pixel_formats));
     for (auto &p : pShaderInternal->signature_handlers) {
@@ -766,12 +767,16 @@ llvm::Error convert_dxbc_pixel_shader(
   // D3D tests clip distances at each sample and never cuts the primitive (D3D11.3 15.4.1); Metal cuts it, and runs a
   // pixel on the cut once for each piece. a pipeline whose runs are seen gives the distances here as varyings
   uint32_t clips = pso_data ? pso_data->clip_distances : 0, input_coverage = ~0u;
-  std::vector<uint32_t> distances;
+  struct ClipDistance {
+    uint32_t input;
+    llvm::Value *tolerance = nullptr, *inclusive = nullptr;
+  };
+  llvm::SmallVector<ClipDistance> distances;
   for (uint32_t i = 0; i < clips; i++)
-    distances.push_back(func_signature.DefineInput(air::InputFragmentStageIn{
+    distances.push_back({func_signature.DefineInput(air::InputFragmentStageIn{
         .user = clip_varying_name(i), .type = air::msl_float, .interpolation = air::Interpolation::center_perspective,
         .pull_mode = true
-    }));
+    })});
   if (clips || pso_sample_mask != 0xffffffff || forced)
     input_coverage = func_signature.DefineInput(air::InputInputCoverage{});
   // the cull distances' varyings, linear in the window (SM50_CULL_VARYING)
@@ -954,6 +959,17 @@ llvm::Error convert_dxbc_pixel_shader(
       });
   }
 
+  uint32_t pattern = ~0u;
+  if (forced && pso_data->programmable_samples)
+    pattern = func_signature.DefineInput(air::ArgumentBindingBuffer{
+        .location_index = SM50_BINDING_INDEX_DEPTH_RANGES,
+        .array_size = 1,
+        .memory_access = air::MemoryAccess::read,
+        .address_space = air::AddressSpace::constant,
+        .type = air::msl_float,
+        .arg_name = "depth_ranges",
+    });
+
   uint32_t view_idx = DefineViewInstance(func_signature, pArgs);
   auto [function, function_metadata] =
     func_signature.CreateFunction(name, context, module, 0, false);
@@ -967,8 +983,23 @@ llvm::Error convert_dxbc_pixel_shader(
 
   setup_metal_version(module, metal_version);
   air.CenteredSamples = pso_data && pso_data->centered_samples;
-  air.PairedSamples = pso_data && pso_data->paired_samples;
+  air.PairedSamples = pso_data ? pso_data->paired_samples : 0;
   air.ForcedSamples = forced;
+  air.ProgrammedSamples = builder.getInt32(0);
+  air.ProgrammedPattern = llvm::ConstantAggregateZero::get(types._int4);
+  if (~pattern) {
+    auto word = [&](uint32_t i) -> pvalue {
+      return builder.CreateBitCast(
+          builder.CreateLoad(
+              types._float, builder.CreateConstGEP1_32(types._float, function->getArg(pattern), SM50_SAMPLE_PATTERN + i)
+          ),
+          types._int
+      );
+    };
+    air.ProgrammedSamples = word(0);
+    for (uint32_t i = 0; i < 4; i++)
+      air.ProgrammedPattern = builder.CreateInsertElement(air.ProgrammedPattern, word(1 + i), uint64_t(i));
+  }
 
   // On Apple8/M2 (AGX), air.simd_is_helper_thread() is not ordered against air.discard_fragment().
   // Track helper-lane state in an entry-block i1 alloca initialized before any prologue discards
@@ -986,6 +1017,12 @@ llvm::Error convert_dxbc_pixel_shader(
       builder.CreateStore(builder.CreateICmpEQ(helper_cov, builder.getInt32(0)), air.Helper);
       break;
     }
+  }
+
+  // before the first discard, which clears it
+  if (writes) {
+    air.Live = builder.CreateAlloca(builder.getInt1Ty());
+    builder.CreateStore(builder.getTrue(), air.Live);
   }
 
   // under a forced sample count the shader runs only where the sample mask has one of the targets' samples (D3D11.3
@@ -1079,12 +1116,12 @@ llvm::Error convert_dxbc_pixel_shader(
               "mullion.forced_coverage.i32",
               llvm::FunctionType::get(
                   builder.getInt32Ty(), {types._float2, types._float2, types._float2, types._float2, types._float2,
-                                         types._float2, builder.getInt32Ty()},
+                                         types._float2, types._int, types._int, types._int4},
                   false
               )
           ),
           {builder.CreateShuffleVector(position, {0, 1}), corner[0], corner[1], corner[2], corner[3], corner[4],
-           builder.getInt32(forced)}
+           builder.getInt32(forced), air.ProgrammedSamples, air.ProgrammedPattern}
       );
       auto discard = llvm::BasicBlock::Create(context, "forced_discard", function, epilogue_bb);
       auto live = llvm::BasicBlock::Create(context, "forced_live", function, epilogue_bb);
@@ -1131,9 +1168,29 @@ llvm::Error convert_dxbc_pixel_shader(
         conservative_own.insert(&instruction);
   }
 
-  // the covered samples whose distances are all at least 0, which NaN never is
+  // the covered samples inside every clip plane
   llvm::Value *kept = nullptr;
   if (clips) {
+    auto zero = air.getFloat(0);
+    if (forced) {
+      // the expanded triangle carries distance/w with vertex w = 1. a clipped edge owns ties
+      // when the plane rises rightward, or down for a horizontal edge (D3D11.3 3.4.2.1).
+      // bound interpolation noise by half a 1/256 pixel snap along each axis.
+      constexpr float step = 0.25f, snap = 1.0f / 256;
+      auto right = air.getFloat2(0.5f + step, 0.5f), down = air.getFloat2(0.5f, 0.5f + step);
+      auto abs = [&](llvm::Value *v) { return air.CreateFPUnOp(llvm::air::AIRBuilder::fabs, v, false); };
+      for (auto &d : distances) {
+        auto arg = function->getArg(d.input);
+        auto center = air.CreateInterpolateAtOffset(arg, air.getFloat2(0.5f, 0.5f), true);
+        auto dx = builder.CreateFSub(air.CreateInterpolateAtOffset(arg, right, true), center);
+        auto dy = builder.CreateFSub(air.CreateInterpolateAtOffset(arg, down, true), center);
+        auto slope = builder.CreateFAdd(abs(dx), abs(dy));
+        auto finite = builder.CreateFCmpOLT(slope, air.getFloat(std::numeric_limits<float>::infinity()));
+        auto top = builder.CreateAnd(builder.CreateFCmpOEQ(dx, zero), builder.CreateFCmpOGE(dy, zero));
+        d.inclusive = builder.CreateOr(builder.CreateNot(finite), builder.CreateOr(builder.CreateFCmpOGT(dx, zero), top));
+        d.tolerance = builder.CreateSelect(finite, builder.CreateFMul(slope, air.getFloat(snap / (2 * step))), zero);
+      }
+    }
     auto head = builder.GetInsertBlock(), test = llvm::BasicBlock::Create(context, "clip", function, epilogue_bb),
          loop = llvm::BasicBlock::Create(context, "clip_sample", function, epilogue_bb);
     auto clipped = llvm::BasicBlock::Create(context, "clipped", function, epilogue_bb);
@@ -1147,9 +1204,13 @@ llvm::Error convert_dxbc_pixel_shader(
     );
     auto at = builder.CreateCall(ctz, {rest, builder.getFalse()});
     llvm::Value *in = builder.getTrue();
-    for (auto d : distances)
-      in = builder.CreateAnd(in, builder.CreateFCmpOGE(air.CreateInterpolateAtSample(function->getArg(d), at, true),
-                                                       llvm::ConstantFP::get(types._float, 0.0)));
+    for (const auto &d : distances) {
+      auto value = air.CreateInterpolateAtSample(function->getArg(d.input), at, true);
+      auto inside = builder.CreateFCmpOGE(value, forced ? builder.CreateFNeg(d.tolerance) : zero);
+      if (forced)
+        inside = builder.CreateSelect(d.inclusive, inside, builder.CreateFCmpOGT(value, d.tolerance));
+      in = builder.CreateAnd(in, inside);
+    }
     rest->addIncoming(function->getArg(input_coverage), head);
     rest->addIncoming(builder.CreateAnd(rest, builder.CreateSub(rest, builder.getInt32(1))), loop);
     mask->addIncoming(builder.getInt32(0), head);
@@ -1184,10 +1245,7 @@ llvm::Error convert_dxbc_pixel_shader(
     builder.CreateCondBr(enabled, test, tested);
     builder.SetInsertPoint(test);
     auto at = builder.CreateAdd(builder.CreateMul(y, builder.CreateExtractElement(words, uint64_t(1))), x);
-    auto bytes = builder.CreateBitCast(
-        function->getArg(bounds_mask),
-        builder.getInt8Ty()->getPointerTo(function->getArg(bounds_mask)->getType()->getPointerAddressSpace())
-    );
+    auto bytes = function->getArg(bounds_mask);
     auto samples = builder.CreateZExt(
         builder.CreateLoad(builder.getInt8Ty(), builder.CreateGEP(builder.getInt8Ty(), bytes, {at})), builder.getInt32Ty()
     );
@@ -1237,39 +1295,60 @@ llvm::Error convert_dxbc_pixel_shader(
       counts = builder.CreateAnd(counts, builder.CreateTrunc(builder.CreateLShr(samples, function->getArg(sample)), builder.getInt1Ty()));
     return counts;
   };
-  // a run counts for a kept sample only
-  llvm::Value *counts = first(kept);
-  if (writes) {
-    air.Live = builder.CreateAlloca(builder.getInt1Ty());
-    builder.CreateStore(counts, air.Live);
-  }
-  // and the statistics leave out a run the tests before it discarded (DepthBoundsTest)
+  // a run counts and writes for a kept sample only
+  llvm::Value *samples = kept;
+  // of the sample mask's, which Metal applies only after the run; a target-independent rasterizer's was applied above
+  if (pso_sample_mask != 0xffffffff && !forced && !pso_data->single_raster_sample)
+    samples = builder.CreateAnd(kept ? kept : function->getArg(input_coverage), pso_sample_mask);
+  // and one in the depth bounds, where they are tested before it (DepthBoundsTest)
   if (bounded && early_tests) {
-    llvm::Value *covered = kept ? kept : coverage != ~0u ? function->getArg(coverage) : nullptr;
-    counts = first(covered ? builder.CreateAnd(covered, bounded) : bounded);
+    llvm::Value *covered = samples ? samples : coverage != ~0u ? function->getArg(coverage) : nullptr;
+    samples = covered ? builder.CreateAnd(covered, bounded) : bounded;
+  }
+  llvm::Value *counts = first(samples);
+  if (writes) {
+    counts = builder.CreateAnd(counts, builder.CreateLoad(builder.getInt1Ty(), air.Live));
+    builder.CreateStore(counts, air.Live);
   }
   // a coarse pixel's leader alone counts and writes (CoarseShading)
   if (coarse)
     coarse->Enter(function, builder, air, resource_map);
-  if (statistics) {
-    // D3D11.3 20.4.7 counts executions even when an output depth fails the test.
-    auto counter = function->getArg(*statistics);
-    auto low = air.CreateAtomicRMW(llvm::AtomicRMWInst::Add, counter, builder.CreateZExt(counts, builder.getInt32Ty()));
-    air.CreateAtomicRMW(
-        llvm::AtomicRMWInst::Add, builder.CreateConstGEP1_32(builder.getInt32Ty(), counter, 1),
-        builder.CreateZExt(builder.CreateAnd(counts, builder.CreateICmpEQ(low, builder.getInt32(UINT32_MAX))),
-                           builder.getInt32Ty()));
-  }
-
   resource_map.input = alloca_registers(builder, types._int4, types._float4, max_input_register);
   resource_map.input_element_count = max_input_register;
-  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register);
+  resource_map.output = alloca_registers(builder, types._int4, types._float4, max_output_register, true);
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(
-    shader_info, resource_map, types, module, builder
-  );
+  setup_immediate_constant_buffer(shader_info, resource_map, air);
+
+  if (statistics) {
+    // D3D11.3 20.4.7 counts executions even when an output depth fails the test. one lane adds for its group
+    auto call = [&](const char *name, llvm::Type *type, llvm::ArrayRef<llvm::Value *> args) {
+      return builder.CreateCall(
+          module.getOrInsertFunction(
+              name, llvm::FunctionType::get(type, args.empty() ? llvm::ArrayRef<llvm::Type *>() : type, false),
+              llvm::AttributeList::get(context, {{~0U, llvm::Attribute::get(context, llvm::Attribute::Convergent)}})
+          ),
+          args
+      );
+    };
+    counts = builder.CreateAnd(counts, builder.CreateNot(call("air.simd_is_helper_thread", builder.getInt1Ty(), {})));
+    llvm::Value *run = builder.CreateZExt(counts, builder.getInt32Ty());
+    auto runs = call("air.simd_sum.u.i32", builder.getInt32Ty(), run);
+    auto before = call("air.simd_prefix_exclusive_sum.u.i32", builder.getInt32Ty(), run);
+    auto add = llvm::BasicBlock::Create(context, "count_runs", function, epilogue_bb);
+    auto counted = llvm::BasicBlock::Create(context, "counted_runs", function, epilogue_bb);
+    builder.CreateCondBr(builder.CreateAnd(counts, builder.CreateICmpEQ(before, builder.getInt32(0))), add, counted);
+    builder.SetInsertPoint(add);
+    auto counter = function->getArg(*statistics);
+    auto low = air.CreateAtomicRMW(llvm::AtomicRMWInst::Add, counter, runs);
+    air.CreateAtomicRMW(
+        llvm::AtomicRMWInst::Add, builder.CreateConstGEP1_32(builder.getInt32Ty(), counter, 1),
+        builder.CreateZExt(builder.CreateICmpULT(builder.CreateAdd(low, runs), runs), builder.getInt32Ty())
+    );
+    builder.CreateBr(counted);
+    builder.SetInsertPoint(counted);
+  }
 
   struct context ctx{
       .builder = builder,
@@ -1351,7 +1430,7 @@ llvm::Error convert_dxbc_pixel_shader(
     std::vector<llvm::CallInst *> evaluations;
     for (auto user : function->getArg(index)->users())
       if (auto call = llvm::dyn_cast<llvm::CallInst>(user);
-          call && call->getCalledFunction() && call->getCalledFunction()->getName().startswith("air.interpolate_"))
+          call && call->getCalledFunction() && call->getCalledFunction()->getName().starts_with("air.interpolate_"))
         evaluations.push_back(call);
     for (auto call : evaluations) {
       auto rcp_w = llvm::cast<llvm::CallInst>(call->clone());
@@ -1369,7 +1448,7 @@ llvm::Error convert_dxbc_pixel_shader(
       for (auto &instruction : llvm::make_early_inc_range(block))
         if (auto alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
             alloca && llvm::isa<llvm::ConstantInt>(alloca->getArraySize()))
-          alloca->moveBefore(&*entry_bb->getFirstInsertionPt());
+          alloca->moveBefore(entry_bb->getFirstInsertionPt());
 
   if (air.Live)
     gate_writes(*function, air.Live);
@@ -1442,9 +1521,7 @@ llvm::Error convert_dxbc_compute_shader(
 
   setup_metal_version(module, metal_version);
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(
-    shader_info, resource_map, types, module, builder
-  );
+  setup_immediate_constant_buffer(shader_info, resource_map, air);
 
   struct context ctx{
       .builder = builder,
@@ -1530,7 +1607,22 @@ llvm::Error convert_dxbc_vertex_shader(
     }
   }
   uint32_t vertex_idx = func_signature.DefineInput(air::InputVertexID{});
-  uint32_t base_vertex_idx = func_signature.DefineInput(air::InputBaseVertex{});
+  bool bound_base = shader_flags & SM50_SHADER_FLAG_BOUND_VERTEX_BASE;
+  uint32_t base_vertex_idx;
+  if (bound_base)
+    base_vertex_idx = func_signature.DefineInput(
+        air::ArgumentBindingBuffer{
+            .buffer_size = sizeof(uint32_t),
+            .location_index = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
+            .array_size = 1,
+            .memory_access = air::MemoryAccess::read,
+            .address_space = air::AddressSpace::constant,
+            .type = air::msl_uint,
+            .arg_name = "vertex_base",
+        }
+    );
+  else
+    base_vertex_idx = func_signature.DefineInput(air::InputBaseVertex{});
   uint32_t instance_idx = func_signature.DefineInput(air::InputInstanceID{});
   uint32_t base_instance_idx =
     func_signature.DefineInput(air::InputBaseInstance{});
@@ -1601,6 +1693,8 @@ llvm::Error convert_dxbc_vertex_shader(
 
   resource_map.vertex_id_with_base = function->getArg(vertex_idx);
   resource_map.base_vertex_id = function->getArg(base_vertex_idx);
+  if (bound_base)
+    resource_map.base_vertex_id = builder.CreateLoad(types._int, resource_map.base_vertex_id);
   resource_map.instance_id_with_base = function->getArg(instance_idx);
   resource_map.base_instance_id = function->getArg(base_instance_idx);
   // The direct draw proves both Metal inputs zero. Set them before lowering system values
@@ -1627,9 +1721,7 @@ llvm::Error convert_dxbc_vertex_shader(
   resource_map.output_element_count = max_output_register;
 
   setup_temp_register(shader_info, resource_map, types, module, builder);
-  setup_immediate_constant_buffer(
-    shader_info, resource_map, types, module, builder
-  );
+  setup_immediate_constant_buffer(shader_info, resource_map, air);
 
   struct context ctx{
       .builder = builder,
@@ -1944,11 +2036,15 @@ static int SM50InitializeUncached(
   auto sm50_shader = new SM50ShaderInternal();
   auto shader_info = &(sm50_shader->shader_info);
 
-  if (!library) {
+  bool position_output = false;
+  for (UINT stream = 0; stream < outputParser.NumStreams(); ++stream) {
+    auto signature = outputParser.Signature(stream);
     const D3D11_SIGNATURE_PARAMETER *parameters;
-    outputParser.RastSignature()->GetParameters(&parameters);
-    for (unsigned i = 0; i < outputParser.RastSignature()->GetNumParameters(); i++) {
-      sm50_shader->output_signature.push_back(Signature(parameters[i]));
+    auto count = signature->GetParameters(&parameters);
+    for (UINT i = 0; i < count; ++i) {
+      position_output |= parameters[i].SystemValue == D3D10_SB_NAME_POSITION;
+      if (signature == outputParser.RastSignature())
+        sm50_shader->output_signature.emplace_back(parameters[i]);
     }
   }
 
@@ -1994,6 +2090,8 @@ static int SM50InitializeUncached(
   uint64_t binding_srv_lo_mask = 0;
 
   for (auto &[range_id, cbv] : shader_info->cbufferMap) {
+    if (cbv.first_row == SM50_CONSTANT_BUFFER_ROWS)
+      cbv.first_row = 0;
     // TODO: abstract SM 5.0 binding
     cbv.arg_index = binding_table_cbuffer.DefineBuffer(
       "cb" + std::to_string(range_id), AddressSpace::constant,
@@ -2005,11 +2103,11 @@ static int SM50InitializeUncached(
       GetArgumentIndex(SM50BindingType::ConstantBuffer, range_id) + 1
     );
     sm50_shader->args_reflection_cbuffer.push_back({
-      .Type = SM50BindingType::ConstantBuffer,
-      .SM50BindingSlot = range_id,
-      .Flags =
-        MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS,
-      .StructurePtrOffset = cbv.arg_index,
+        .Type = SM50BindingType::ConstantBuffer,
+        .SM50BindingSlot = range_id,
+        .Flags = MTL_SM50_SHADER_ARGUMENT_BUFFER | MTL_SM50_SHADER_ARGUMENT_READ_ACCESS |
+                 static_cast<MTL_SM50_SHADER_ARGUMENT_FLAG>(cbv.first_row << MTL_SM50_SHADER_ARGUMENT_FIRST_ROW_SHIFT),
+        .StructurePtrOffset = cbv.arg_index,
     });
     binding_cbuffer_mask |= (1 << range_id);
   }
@@ -2150,6 +2248,9 @@ static int SM50InitializeUncached(
     if (uav.written) {
       flags |= MTL_SM50_SHADER_ARGUMENT_WRITE_ACCESS;
     }
+    if (uav.loaded && !uav.rasterizer_order) {
+      flags |= MTL_SM50_SHADER_ARGUMENT_LOAD_ACCESS;
+    }
     if (uav.with_counter) {
       flags |= MTL_SM50_SHADER_ARGUMENT_UAV_COUNTER;
     }
@@ -2188,11 +2289,14 @@ static int SM50InitializeUncached(
       sm50_shader->args_reflection.size() > 0 ? 30 : ~0u;
     pRefl->ConstantBufferSlotMask = binding_cbuffer_mask;
     pRefl->SamplerSlotMask = binding_sampler_mask;
+    pRefl->PositionOutput = position_output;
     pRefl->SRVSlotMaskHi = binding_srv_hi_mask;
     pRefl->SRVSlotMaskLo = binding_srv_lo_mask;
     pRefl->UAVSlotMask = binding_uav_mask;
     pRefl->NumConstantBuffers = sm50_shader->args_reflection_cbuffer.size();
     pRefl->NumArguments = sm50_shader->args_reflection.size();
+    if (sm50_shader->shader_type == microsoft::D3D10_SB_VERTEX_SHADER)
+      pRefl->VertexID = sm50_shader->vertex_id;
     // a compute shader's threadgroup size, as a mesh or amplification shader's
     if (sm50_shader->shader_type == microsoft::D3D11_SB_COMPUTE_SHADER ||
         sm50_shader->shader_type == microsoft::D3D12_SB_MESH_SHADER ||
@@ -2202,6 +2306,7 @@ static int SM50InitializeUncached(
       pRefl->ThreadgroupSize[2] = sm50_shader->threadgroup_size[2];
     }
     pRefl->GroupsWorkTogether = sm50_shader->groups_work_together;
+    pRefl->GroupsStateAcrossBarrier = sm50_shader->groups_meet_in_loop;
     pRefl->DeviceAtomics64 = sm50_shader->device_atomics64;
     pRefl->DeviceAtomics64Native = sm50_shader->device_atomics64_native;
     // a mesh shader's conservative triangles: its outputs wait in threadgroup memory, 16 KB of it, for a mesh of its
@@ -2224,7 +2329,8 @@ static int SM50InitializeUncached(
       while (triangles && mullion::dxbc::mesh_size(3 * triangles, vertex_size, triangles * (4 + components[1])) >
                               mullion::dxbc::mesh_size_limit)
         triangles--;
-      if (sm50_shader->writes_resources && triangles < std::max(sm50_shader->mesh_max_primitives, 1u))
+      if (triangles < std::max(sm50_shader->mesh_max_primitives, 1u) &&
+          llvm::any_of(shader_info->uavMap, [](const auto &uav) { return uav.second.written; }))
         triangles = 0;
       pRefl->MeshConservativeTriangles = triangles;
     }
@@ -2255,7 +2361,7 @@ static int SM50InitializeUncached(
 
       pRefl->ThreadsPerPatch = sm50_shader->hull_maximum_threads_per_patch;
       // an upper bound of the payload a draw's object threadgroup declares, for the draw's memory budget
-      pRefl->MeshPayloadSize = uint32_t(estimate_payload_size(sm50_shader, max_tesselation_factor, patch_per_group, true));
+      pRefl->MeshPayloadSize = uint32_t(estimate_payload_size(sm50_shader, max_tesselation_factor, patch_per_group));
       pRefl->Tessellator = {
         .Partition = sm50_shader->tessellation_partition,
         .MaxFactor = sm50_shader->max_tesselation_factor,
@@ -2403,12 +2509,12 @@ struct Compilation {
   std::unique_ptr<SM50ErrorInternal> error = std::make_unique<SM50ErrorInternal>();
   llvm::raw_svector_ostream out{error->buf};
   llvm::LLVMContext context;
+  mullion::air::typed::Scope typed_scope{context};
   std::unique_ptr<llvm::Module> module;
 
   explicit Compilation(sm50_error_t *ppError) : ppError(ppError) {
     if (ppError)
       *ppError = nullptr;
-    context.setOpaquePointers(false); // I suspect Metal uses LLVM 14...
     module = std::make_unique<llvm::Module>("shader.air", context);
     mullion::initializeModule(*module);
   }
@@ -2463,19 +2569,14 @@ AIRCONV_API int SM50CompileRayDispatcher(
 }
 
 namespace {
-// a bytecode by its length and two unrelated 64-bit hashes of it, so that the parse does not keep a copy of the
-// bytecode beside its own (a DXIL shader's parse holds its module's bitcode: the copy doubled what a shader kept)
+// the DXIL parse already holds its module. keep one digest instead of a second copy of the input.
 struct BytecodeKey {
   size_t size;
-  uint64_t xx, std;
+  llvm::XXH128_hash_t digest;
   bool operator==(const BytecodeKey &) const = default;
-  explicit BytecodeKey(std::string_view bytecode) :
-      size(bytecode.size()),
-      xx(llvm::xxHash64(llvm::StringRef(bytecode.data(), bytecode.size()))),
-      std(std::hash<std::string_view>{}(bytecode)) {}
 };
 struct BytecodeKeyHash {
-  size_t operator()(const BytecodeKey &key) const { return key.xx; }
+  size_t operator()(const BytecodeKey &key) const { return key.digest.low64; }
 };
 // what SM50Initialize made of each bytecode that pipelines still use: a pipeline made of shaders another pipeline
 // already uses shares their parse (for DXIL, the whole module parsed again for its reflection) and its reflection.
@@ -2501,7 +2602,7 @@ AIRCONV_API int SM50Initialize(
   }();
   if (!share || !pBytecode || !BytecodeSize || !ppShader)
     return SM50InitializeUncached(pBytecode, BytecodeSize, ppShader, pRefl, ppError);
-  BytecodeKey key(std::string_view(static_cast<const char *>(pBytecode), BytecodeSize));
+  BytecodeKey key{BytecodeSize, llvm::xxh3_128bits(static_cast<const uint8_t *>(pBytecode), BytecodeSize)};
   {
     std::lock_guard lock(initialized_mutex);
     if (auto found = initialized_by_bytecode.find(key); found != initialized_by_bytecode.end()) {
@@ -2810,7 +2911,12 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
                     (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName, c.context, *c.module, pGeometryShaderArgs
                 )
               : mullion::dxbc::convert_null_geometry_shader(
-                    (dxbc::SM50ShaderInternal *)pVertexShader, FunctionName, c.context, *c.module, direct
+                    FunctionName, c.context, *c.module,
+                    direct ? uint32_t(SM50_STREAM_OUTPUT_DIRECT_PAYLOAD_SIZE)
+                           : SM50GeometryPayloadSize(
+                                 pso_data ? pso_data->input_primitive : 0, pso_data && pso_data->strip_topology,
+                                 ((dxbc::SM50ShaderInternal *)pVertexShader)->max_output_register
+                             )
                 ))
     return c.Fail(std::move(err));
 

@@ -24,7 +24,7 @@
 #include "../d3d10/d3d10_blob.hpp"
 #include <cstring>
 #include <functional>
-#include <span>
+#include <initializer_list>
 
 namespace mullion {
 
@@ -62,7 +62,21 @@ public:
   }
 };
 
-HRESULT PipelineKey(const D3D12_COMPUTE_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key);
+struct FunctionShader {
+  D3D12_SHADER_BYTECODE code;
+  const ShaderIdentity &id;
+
+  FunctionShader(const PipelineShader &stage) : code(stage.code), id(stage.metal) {}
+  FunctionShader(D3D12_SHADER_BYTECODE code, const ShaderIdentity &id) : code(code), id(id) {}
+};
+
+struct ComputePipelineKey {
+  Sha1Digest pipeline;
+  PipelineShader cs;
+};
+
+HRESULT
+PipelineKey(const D3D12_COMPUTE_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key, ComputePipelineKey *metal = nullptr);
 HRESULT PipelineKey(
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC &Desc, Sha1Digest &Key, bool DepthBounds = false,
     D3D12_SHADER_BYTECODE AS = {}, D3D12_SHADER_BYTECODE MS = {},
@@ -73,7 +87,7 @@ HRESULT CreatePipelineLibrary(MTLD3D12Device *Device, const void *Blob, SIZE_T S
 // `root_signature`: the one its SM50_SHADER_ROOT_SIGNATURE arguments are of
 WMT::Reference<WMT::Function> CompileFunction(
     MTLD3D12Device *device, MTLD3D12PipelineState *pipeline, MTLD3D12RootSignature *root_signature,
-    std::span<const D3D12_SHADER_BYTECODE> shaders, SM50_SHADER_COMPILATION_ARGUMENT_DATA *arguments, const char *name,
+    std::initializer_list<FunctionShader> shaders, SM50_SHADER_COMPILATION_ARGUMENT_DATA *arguments, const char *name,
     const std::function<int(SM50_SHADER_COMPILATION_ARGUMENT_DATA *, const char *, sm50_bitcode_t *, sm50_error_t *)>
         &compile
 );
@@ -97,15 +111,15 @@ Sha1Digest SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out);
 // the sampler emulations a pipeline made now leaves out, and its description with everything it points to, which the
 // application may free once the pipeline is made (MTLD3D12PipelineState::left_out). `signature` is the one it is made
 // with, embedded or given
-void Lean(MTLD3D12PipelineState &pso, MTLD3D12Device *device, const PipelineStateStream &stream,
+void Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device, const PipelineStateStream &stream,
           const MTLD3D12RootSignature &signature);
 
 // d3d12_pipeline_replay.cpp: what a pipeline is made of, written to the shader cache, and
 // the pipelines a program made in earlier runs, made again on background threads when its first device is created
 namespace replay {
 bool Active();
-void Record(MTLD3D12Device *device, const PipelineStateStream &stream, ID3D12RootSignature *signature,
-            const Sha1Digest &key);
+void Record(MTLD3D12Device *device, const PipelineStateStream &stream, const Sha1Digest &key,
+            std::initializer_list<const PipelineShader *> stages);
 void Prebuild(MTLD3D12Device *device);
 } // namespace replay
 
@@ -136,28 +150,16 @@ public:
     return true;
   }
 
+  sm50_shader_t
+  Release() {
+    auto shader = sm50_shader_;
+    sm50_shader_ = nullptr;
+    return shader;
+  }
+
   ~SM50Shader() {
     if (sm50_shader_)
       SM50Destroy(sm50_shader_);
-  }
-};
-
-class SM50ShaderBitcode {
-  sm50_bitcode_t sm50_bitcode_{};
-
-public:
-  sm50_bitcode_t *
-  operator&() {
-    return &sm50_bitcode_;
-  }
-
-  operator sm50_bitcode_t() {
-    return sm50_bitcode_;
-  }
-
-  ~SM50ShaderBitcode() {
-    if (sm50_bitcode_)
-      SM50DestroyBitcode(sm50_bitcode_);
   }
 };
 

@@ -143,8 +143,9 @@
   X(MetalLayer_setColorSpace)                                                                                          \
   G(WMTGetPrimaryDisplayId, uint32_t, obj_ret, (), (), CGMainDisplayID())                                              \
   X(WMTGetSecondaryDisplayId)                                                                                          \
+  X(WMTGetDisplayId)                                                                                                   \
   X(WMTGetDisplayDescription)                                                                                          \
-  X(MetalLayer_getEDRValue)                                                                                            \
+  X(WMTGetDisplayGeneration)                                                                                           \
   X(MTLLibrary_newFunctionWithConstants)                                                                               \
   X(WMTQueryDisplaySetting)                                                                                            \
   X(WMTUpdateDisplaySetting)                                                                                           \
@@ -300,7 +301,50 @@
       [(id<MTLCommandBuffer>)params->handle resourceStateCommandEncoder])                                              \
   X(MTLResourceStateCommandEncoder_updateTextureMappings)                                                              \
   G(MTLTexture_isSparse, bool, obj_uint64_ret, (obj_handle_t texture), (texture),                                      \
-      [(id<MTLTexture>)params->handle isSparse])
+      [(id<MTLTexture>)params->handle isSparse])                                                                       \
+  G(DispatchData_takeBitcode, obj_handle_t, obj_obj_ret, (uint64_t bitcode), (bitcode),                               \
+      take_bitcode((sm50_bitcode_t)params->handle))                                                                    \
+  G(MTLDevice_newSharedBufferWithBytes, obj_handle_t, obj_constptr_uint64_obj_ret,                                     \
+      (obj_handle_t device, const void *bytes, uint64_t length), (device, {bytes}, length),                            \
+      [(id<MTLDevice>)params->handle newBufferWithBytes:params->bytes.ptr                                              \
+                                                  length:params->length                                                \
+                                                 options:MTLResourceStorageModeShared])                                \
+  D(WMTWaitForCPUValue, obj_uint64_noret, (const void *address, uint64_t value), (PtrToUInt64(address), value),         \
+      wait_for_cpu_value((void *)params->handle, params->arg))                                                         \
+  D(WMTWakeCPUWaiters, obj_noret, (const void *address), (PtrToUInt64(address)),                                        \
+      wake_cpu_waiters((void *)params->handle))                                                                        \
+  X(WMTGetScreenTiming)                                                                                               \
+  D(CacheWriter_indexArchive, index_archive,                                                                           \
+      (obj_handle_t writer, const void *keys, uint64_t stride, uint64_t count, uint64_t file),                         \
+      (writer, {keys}, stride, count, file),                                                                           \
+      cache_index_archive(params))                                                                                    \
+  G(MTLResource_allocatedSize, uint64_t, obj_uint64_ret, (obj_handle_t resource), (resource),                          \
+      [(id<MTLResource>)params->handle allocatedSize])                                                                \
+  D(MTLCommandBuffer_commitSignaling, obj_obj_uint64_noret,                                                            \
+      (obj_handle_t cmdbuf, obj_handle_t event, uint64_t value), (cmdbuf, event, value),                               \
+      commit_signaling(params))                                                                                       \
+  D(MTL4CommandBuffer_encodeRenderPass, metal4_render_pass,                                                            \
+      (obj_handle_t buffer, const struct WMTRenderPassInfo *render, struct WMTSampleBufferAttachmentInfo *samples,    \
+       const struct wmtcmd_render_nop *commands, obj_handle_t update),                                                \
+      (buffer, {render}, {samples}, {commands}, update), metal4_render_pass(params))                   \
+  D(MTL4CommandQueue_agePools, obj_uint64_noret, (obj_handle_t queue, bool drain), (queue, drain),                    \
+      metal4_age_pools((id)params->handle, params->arg))                                                    \
+  G(WMTDiagNow, uint64_t, uint64_ret, (void), (), clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW))                          \
+  X(CacheWriter_finish)                                                                                                \
+  D(MTLCommandBuffer_useResidencySet, obj_obj_noret, (obj_handle_t cmdbuf, obj_handle_t set), (cmdbuf, set),           \
+      [(id<MTLCommandBuffer>)params->handle useResidencySet:(id<MTLResidencySet>)params->arg])                        \
+  D(MTLCommandQueue_removeResidencySet, obj_obj_noret, (obj_handle_t queue, obj_handle_t set), (queue, set),           \
+      [(id<MTLCommandQueue>)params->handle removeResidencySet:(id<MTLResidencySet>)params->arg])                       \
+  D(MTLCommandBuffer_commitAndSignal, obj_obj_uint64_noret,                                                            \
+      (obj_handle_t cmdbuf, obj_handle_t event, uint64_t value), (cmdbuf, event, value), {                             \
+        id<MTLCommandBuffer> commands = (id<MTLCommandBuffer>)params->handle;                                          \
+        [commands encodeSignalEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1];                              \
+        [commands commit];                                                                                             \
+      })                                                                                                               \
+  D(MTL4CommandBuffer_commitAndSignal, obj_noret, (obj_handle_t buffer), (buffer),                                     \
+      metal4_commit_and_signal(params->handle))                                                                        \
+  G(MTL4CommandBuffer_commitSegment, struct WMTMetal4Segment, obj_segment_ret, (obj_handle_t buffer), (buffer),       \
+      metal4_commit_segment(params->handle))
 
 #define WMT_UNPAREN(...) __VA_ARGS__
 #define WMT_UNIX_CALL_CODE(name, ...) WMTUnix_##name,

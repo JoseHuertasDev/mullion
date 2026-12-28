@@ -51,13 +51,17 @@ TDynamicLinearTexture(
     if (pDesc->Usage != D3D11_USAGE_DYNAMIC)
       flags.set(TextureAllocationFlag::GpuManaged);
     auto allocation = this->texture_->allocate(flags);
+    if (!allocation->texture() || !allocation->mappedMemory)
+      throw std::bad_alloc();
     auto _ = this->texture_->rename(Rc(allocation));
     D3D11_ASSERT(_.ptr() == nullptr);
 
     if (pInitialData) {
       const UINT row_bytes = this->texture_->width() * MTLGetTexelSize(descriptor.pixel_format);
-      Copy2D(allocation->mappedMemory, bytes_per_row_, pInitialData->pSysMem, pInitialData->SysMemPitch,
-             row_bytes, this->texture_->height());
+      CopyTextureRows(
+          allocation->mappedMemory, bytes_per_row_, pInitialData->pSysMem, pInitialData->SysMemPitch, row_bytes,
+          this->texture_->height()
+      );
     }
     dynamic_ = new DynamicLinearTexture(this->texture_.ptr(), flags);
   }

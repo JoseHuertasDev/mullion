@@ -2,7 +2,9 @@
 #include <cstring>
 #include "Metal.hpp"
 #include "dxgi.h"
+#include "mullion_buffer.hpp"
 #include "mullion_command.hpp"
+#include "mullion_gamma_ramp.hpp"
 #include "rc/util_rc.hpp"
 #include "thread.hpp"
 #include "winemetal.h"
@@ -47,15 +49,6 @@ struct MullionPresentMetadata {
   MullionPresentation presentation;
 };
 
-constexpr uint32_t MULLION_GAMMA_CP_COUNT = 1024;
-
-struct MullionGammaRamp {
-  float red[MULLION_GAMMA_CP_COUNT];
-  float green[MULLION_GAMMA_CP_COUNT];
-  float blue[MULLION_GAMMA_CP_COUNT];
-  uint64_t version;
-};
-
 class Presenter final : public RcObject<Presenter> {
 public:
   // without a layer (a Wine whose winemac.drv hides the Metal view exports), frames reach `window` through GDI; with
@@ -71,12 +64,19 @@ public:
 
   bool changeLayerColorSpace(WMTColorSpace colorspace);
 
-  void changeHDRMetadata(const WMTHDRMetadata *metadata);
-
   void changeGammaRamp(const MullionGammaRamp *gamma_ramp);
+
+  // whether the back buffer holds linear values, which its format does not say
+  void
+  changeLinearContent(bool linear) {
+    if (linear_content_ != linear)
+      pso_valid.clear();
+    linear_content_ = linear;
+  }
 
   class PresentState {
   public:
+    uint64_t present_id;
     MullionPresentMetadata metadata;
     WMTLayerProps layer_props;
     WMTColorSpace colorspace;
@@ -84,15 +84,32 @@ public:
     WMT::Reference<WMT::RenderPipelineState> blit, scale;
   };
 
-  PresentState synchronizeLayerProperties();
+  PresentState synchronizeLayerProperties(uint64_t present_id);
+
+  bool
+  hasLayer() const {
+    return bool(layer_);
+  }
+
+  // borrowed from the caller's autorelease pool. a timeout skips this frame
+  WMT::MetalDrawable acquireDrawable(const PresentState &state);
+
+  void countPresent(WMT::MetalDrawable drawable, uint64_t number);
+
+  InternalCommandLibrary &
+  library() {
+    return lib_;
+  }
+
+  WMT::Device
+  device() const {
+    return device_;
+  }
 
   // where a MetalFX scaler upscales `input` to: the layer's size on screen, in pixels, so a frame is shown at the
   // display's (in fullscreen) or the window's resolution. false while the layer has no size, or one smaller than the
   // input (the caller upscales by its factor then)
   bool upscaleOutputSize(uint32_t input_width, uint32_t input_height, uint32_t &width, uint32_t &height);
-
-  // the refresh rate of the primary display or the other one (WMTGetDisplayDescription); 0 where unknown
-  static double screenRefreshRate(bool primary);
 
   // how later frames are put on the target (the swap chain's settings)
   void
@@ -108,8 +125,19 @@ public:
   WMT::MetalDrawable encodeCommands(
       CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
       std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
-      std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id = 0,
-      unsigned *encoder_count = nullptr
+      std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count,
+      WMT::MetalDrawable drawable
+  );
+
+  template <
+      typename CommandBuffer,
+      typename Encoder =
+          decltype(std::declval<CommandBuffer>().renderCommandEncoder(std::declval<WMTRenderPassInfo &>()))>
+  void encodeCommandsToTarget(
+      CommandBuffer cmdbuf, WMT::Texture backbuffer, const PresentState &state,
+      std::type_identity_t<std::function<void(Encoder)>> &&wait_fences,
+      std::type_identity_t<std::function<void(Encoder)>> &&update_fences, uint64_t seq_id, unsigned *encoder_count,
+      WMT::Texture target
   );
 
   // draws the oldest frame encoded without a layer, at least `after` seconds after the previous one (as
@@ -131,11 +159,10 @@ private:
   double native_contents_scale_ = 1.0;
   uint32_t sample_count_;
   WMTColorSpace colorspace_ = WMTColorSpaceSRGB;
-  WMTHDRMetadata hdr_metadata_;
-  bool has_hdr_metadata_ = false;
   DXGI_FORMAT source_format_ = DXGI_FORMAT_UNKNOWN;
   uint64_t display_setting_version_ = 0;
   WMTColorSpace display_colorspace_ = WMTColorSpaceSRGB;
+  WMTColorSpace presented_colorspace_ = WMTColorSpaceSRGB;
   WMTHDRMetadata display_hdr_metadata_;
   WMTEDRValue display_edr_value_{0.0, 1.0};
   float hdr_logged_headroom_ = 0;
@@ -144,6 +171,7 @@ private:
   WMTColorSpace hdr_logged_colorspace_ = WMTColorSpaceInvalid;
   MullionPresentation presentation_;
   uint64_t gamma_version_ = 0;
+  bool linear_content_ = false;
   std::array<float, MULLION_GAMMA_CP_COUNT * 4> gamma_lut_rgba_;
   WMT::Reference<WMT::Texture> gamma_lut_texture_;
   WMT::Reference<WMT::RenderPipelineState> present_blit_;
@@ -151,18 +179,18 @@ private:
   std::atomic_flag pso_valid = 0;
   HWND window_;
   WMT::Reference<WMT::Texture> window_target_;
+  WMT::Reference<WMT::Fence> window_fence_;
   struct WindowFrame {
     // placed here: a 32-bit process reads no memory Metal allocates
-    std::unique_ptr<void, void (*)(void *)> pixels{nullptr, wsi::aligned_free};
+    BufferPages pixels;
     WMT::Reference<WMT::Buffer> buffer;
     uint32_t width, height;
     uint64_t number;
   };
   WMT::Reference<WMT::PresentStatistics> statistics_ = WMT::MakePresentStatistics();
   // the frames encoded
-  uint64_t frames_ = 0;
   std::deque<WindowFrame> window_frames_;
-  std::chrono::steady_clock::time_point window_last_draw_;
+  std::chrono::steady_clock::time_point window_due_;
   mullion::mutex window_mutex_;
 };
 } // namespace mullion

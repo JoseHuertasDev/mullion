@@ -1,14 +1,17 @@
 #pragma once
 
-#include "com/com_guid.hpp"
+#include "d3d11_context_interface.hpp"
 #include "com/com_pointer.hpp"
 #include "d3d11_3.h"
 #include "d3d11_multithread.hpp"
 #include "dxgi_interfaces.h"
 #include "mullion_device.hpp"
 #include "mullion_format.hpp"
+#include "mullion_heartbeat.hpp"
+#include "mullion_memory.hpp"
 #include "mullion_texture.hpp"
 #include "thread.hpp"
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <utility>
@@ -17,21 +20,6 @@
 struct MTL_GRAPHICS_PIPELINE_DESC;
 struct MTL_COMPUTE_PIPELINE_DESC;
 struct IMTLD3D11RasterizerState;
-
-DEFINE_COM_INTERFACE("3a3f085a-d0fe-4324-b0ae-fe04de18571c",
-                     IMTLD3D11DeviceContext)
-    : public ID3D11DeviceContext4 {
-  virtual void WaitUntilGPUIdle() = 0;
-  virtual void PrepareFlush() = 0;
-  virtual void UnbindResource(ID3D11Resource *pResource) = 0;
-  virtual void Commit() = 0;
-  virtual HRESULT WaitEvent(WMT::SharedEvent event, UINT64 value, ID3D12Fence *fence) = 0;
-  virtual HRESULT SignalFence(ID3D12Fence *fence, UINT64 value) = 0;
-  virtual HRESULT ReturnResource(ID3D11Resource *resource, std::function<void(mullion::ArgumentEncodingContext &)> &&before) = 0;
-  virtual void SOGetTargetsWithOffsets(UINT NumBuffers, REFIID riid, void ** ppSOTargets, UINT *pOffsets) = 0;
-  virtual HRESULT AcquireSync(ID3D11Resource *pResource, UINT64 Key, DWORD dwMilliseconds) = 0;
-  virtual HRESULT ReleaseSync(ID3D11Resource *pResource, UINT64 Key) = 0;
-};
 
 namespace mullion {
 
@@ -51,18 +39,35 @@ public:
   bool recycle(TextureAllocation *allocation) override;
   // the latest given back of this description, or none
   Rc<TextureAllocation> take(const WMTTextureInfo &info);
-  // gives back what was pooled before `age` milliseconds ago, everything with 0
-  void age(uint64_t age);
+  // the working set counts pooled targets too. retry only after releasing some
+  template <typename Make>
+  HRESULT retryWithoutPool(Make &&make) {
+    auto attempt = [&]() -> HRESULT {
+      try {
+        return make();
+      } catch (const std::bad_alloc &) {
+        return E_OUTOFMEMORY;
+      }
+    };
+    HRESULT hr = attempt();
+    if (hr != E_OUTOFMEMORY)
+      return hr;
+    // pressure may already have emptied the pool while Metal still holds its removals
+    const bool drained = drain();
+    if (!heartbeat::CommitRemovals() && !drained)
+      return hr;
+    return attempt();
+  }
   void
   age() {
     uint64_t oldest = oldest_.load(std::memory_order_relaxed);
-    if (oldest && GetTickCount64() - oldest > kAge)
-      age(kAge);
+    if (oldest && memory::Governing())
+      drain();
+    else if (oldest && GetTickCount64() - oldest > memory::kTexturePoolAge)
+      expire();
   }
   // the device goes: nothing more is pooled
   void close();
-  static constexpr uint64_t kAge = 2000;
-  static constexpr uint64_t kLeast = 256 << 10;
 
 private:
   struct Entry {
@@ -74,13 +79,27 @@ private:
   mullion::mutex mutex_;
   std::vector<Entry> entries_;
   uint64_t bytes_ = 0;
+  uint64_t limit_ = 0;
   bool closed_ = false;
   std::atomic<uint64_t> oldest_ = 0;
-  void evict(std::vector<Rc<TextureAllocation>> &freed, size_t index);
+  bool drain();
+  void expire();
+  void evict(std::vector<Rc<TextureAllocation>> &freed, uint64_t before);
 };
 
 class MTLD3D11Device : public ID3D11Device5 {
 public:
+  struct VertexInputLimits {
+    UINT slots, elements;
+
+    UINT
+    BoundCount(UINT first, UINT count) const {
+      return first < slots ? std::min(count, slots - first) : 0;
+    }
+  };
+
+  explicit MTLD3D11Device(VertexInputLimits limits) : vertex_inputs(limits) {}
+  const VertexInputLimits vertex_inputs;
 
   virtual WMT::Device STDMETHODCALLTYPE GetMTLDevice() = 0;
 
@@ -112,6 +131,8 @@ public:
 
   d3d11_device_mutex mutex;
   bool shares_with_d3d12 = false;
+  // the device has made a resource whose uses by draws and dispatches are recorded (WrappedResourceState)
+  std::atomic<bool> records_uses = false;
 
   // a view of `texture` in `format` that casts it without Metal's format view (Texture::deferFormatView) makes the
   // allocation with it the immediate context moves the texture to at its next operation, before the view's first use

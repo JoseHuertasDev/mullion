@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Sets a release archive against main's: fails when a file main's has is missing, or when a name a Windows library
-of main's exports is not exported any more, and lists what is new. The exports are the names in a library's PE
+"""Sets a release archive against main's: fails when a retained file from main is missing, or when a name a Windows library
+of main's exports is not exported any more, but for winemetal.dll's, and lists what is new. The exports are the names in a library's PE
 export table (an ARM64X library's native one). Prints Markdown.
 
   archive-diff.py <main's archive> <this archive>
@@ -54,20 +54,24 @@ def main():
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
     base, new = contents(sys.argv[1]), contents(sys.argv[2])
-    gone = sorted(base.keys() - new.keys())
+    # ARM64X replaced the separate x86_64 libraries only
+    removed = base.keys() - new.keys()
+    retired = sorted(f for f in removed if f.startswith(("x86_64-windows/", "x86_64-unix/")))
+    gone = sorted(removed.difference(retired))
     lost = {f: sorted(base[f] - (new[f] or set())) for f in sorted(base.keys() & new.keys()) if base[f]}
     gained = {f: sorted((new[f] or set()) - (base[f] or set())) for f in sorted(base.keys() & new.keys()) if new[f]}
     lost, gained = {f: n for f, n in lost.items() if n}, {f: n for f, n in gained.items() if n}
     print("### Release archive against main\n")
     print(f"{len(new)} files ({len(base)} on main): {len(gone)} missing, {len(new.keys() - base.keys())} new; "
           f"{sum(map(len, lost.values()))} exports lost, {sum(map(len, gained.values()))} new.\n")
-    for title, items in (("Missing", gone), ("New", sorted(new.keys() - base.keys()))):
+    for title, items in (("Retired", retired), ("Missing", gone), ("New", sorted(new.keys() - base.keys()))):
         if items:
             print(f"{title} files:\n\n```\n" + "\n".join(items) + "\n```\n")
     for title, table in (("Exports lost", lost), ("New exports", gained)):
         if table:
             print(f"{title}:\n\n```\n" + "\n".join(f"{f}: {' '.join(n)}" for f, n in table.items()) + "\n```\n")
-    if gone or lost:
+    # only the archive's own libraries import winemetal.dll, and they were linked against this one
+    if gone or any(not f.endswith("/winemetal.dll") for f in lost):
         sys.exit(1)
 
 

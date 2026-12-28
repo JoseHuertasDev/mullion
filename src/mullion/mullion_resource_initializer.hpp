@@ -22,6 +22,7 @@
 #include "mullion_context.hpp"
 #include "mullion_ring_bump_allocator.hpp"
 #include "mullion_texture.hpp"
+#include <new>
 
 namespace mullion {
 
@@ -56,11 +57,9 @@ public:
    */
   uint64_t flushToWait();
 
-  void
-  wait(uint64_t seq_id, uint64_t timeout = -1) {
-    if (cached_coherent_seq_id >= seq_id)
-      return;
-    upload_queue_event_.waitUntilSignaledValue(seq_id, timeout);
+  bool
+  wait(uint64_t seq_id) {
+    return !seq_id || upload_queue_event_.waitUntilSignaledValue(seq_id, ~0ull);
   }
 
   WMT::Event
@@ -80,6 +79,47 @@ private:
     WMTRenderPassInfo info;
     ClearRenderPassInfo *next;
   };
+
+  class CommandTransaction {
+  public:
+    explicit CommandTransaction(ResourceInitializer &owner) :
+        owner_(owner),
+        saved_blit_tail_(owner.blit_cmd_tail),
+        saved_clear_tail_(owner.clear_render_pass_tail) {}
+
+    ~CommandTransaction() {
+      if (!committed_) {
+        saved_blit_tail_->next.set(nullptr);
+        owner_.blit_cmd_tail = saved_blit_tail_;
+        saved_clear_tail_->next = nullptr;
+        owner_.clear_render_pass_tail = saved_clear_tail_;
+      }
+    }
+
+    CommandTransaction(const CommandTransaction &) = delete;
+    CommandTransaction &operator=(const CommandTransaction &) = delete;
+
+    void commit() noexcept { committed_ = true; }
+
+  private:
+    ResourceInitializer &owner_;
+    wmtcmd_base *saved_blit_tail_;
+    ClearRenderPassInfo *saved_clear_tail_;
+    bool committed_ = false;
+  };
+
+  template <typename Fn>
+  uint64_t retryWithFlush(Fn &&fn) {
+    std::lock_guard<mullion::mutex> lock(mutex_);
+    if (!cpu_command_heap || !upload_queue_ || !upload_queue_event_)
+      throw std::bad_alloc();
+    if (!fn()) {
+      flushInternal();
+      if (!fn())
+        throw std::bad_alloc();
+    }
+    return current_seq_id_;
+  }
 
   bool
   idle() {
@@ -111,6 +151,7 @@ private:
   bool
   allocateBlit(T **p) {
     if (auto ptr = (wmtcmd_base *)allocateCpuHeap<T>()) {
+      ptr->type = WMTBlitCommandNop;
       blit_cmd_tail->next.set(ptr);
       blit_cmd_tail = ptr;
       ptr->next.set(nullptr);
@@ -133,7 +174,7 @@ private:
     return false;
   }
 
-  WMT::Buffer allocateGpuHeap(size_t size, size_t &offset);
+  void *allocateUpload(wmtcmd_blit_copy_from_buffer_to_texture &copy, size_t size);
 
   WMT::Buffer allocateZeroBuffer(size_t size);
 
@@ -149,10 +190,9 @@ private:
   mullion::mutex mutex_;
 
   void *cpu_command_heap;
-  size_t cpu_command_heap_size;
   size_t cpu_command_heap_offset;
 
-  RingBumpState<StagingBufferBlockAllocator, kResourceInitializerGpuUploadHeapSize> gpu_command_heap_allocator;
+  RingBumpState<StagingBufferBlockAllocator, kResourceInitializerGpuUploadHeapSize, null_mutex> uploads_;
 
   wmtcmd_blit_nop blit_cmd_head;
   wmtcmd_base *blit_cmd_tail;

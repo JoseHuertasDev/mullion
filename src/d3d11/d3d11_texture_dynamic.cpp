@@ -1,6 +1,5 @@
 #include "com/com_pointer.hpp"
 #include "d3d11_device.hpp"
-#include "d3d11_texture.hpp"
 #include "mullion_buffer.hpp"
 #include "mullion_dynamic.hpp"
 #include "mullion_staging.hpp"
@@ -55,13 +54,13 @@ public:
       subresources_(std::move(subresources)) {
     this->texture_ = std::move(u_texture);
   }
-  Rc<DynamicBuffer> dynamicTexture(UINT subresource, UINT *bytes_per_row,
+  DynamicBuffer *dynamicTexture(UINT subresource, UINT *bytes_per_row,
                                    UINT *bytes_per_depth) final {
     if (subresource < subresources_.size()) {
       auto &sub = subresources_[subresource];
       *bytes_per_row = sub.bytes_per_row;
       *bytes_per_depth = sub.bytes_per_depth;
-      return sub.dynamic;
+      return sub.dynamic.ptr();
     }
     return {};
   };
@@ -107,7 +106,7 @@ template <typename tag>
 HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
                                     const typename tag::DESC1 *pDesc,
                                     const D3D11_SUBRESOURCE_DATA *pInitialData,
-                                    typename tag::COM_IMPL **ppTexture) {
+                                    typename tag::COM_IMPL **ppTexture) try {
   WMTTextureInfo info{};
   typename tag::DESC1 finalDesc;
   if (FAILED(CreateMTLTextureDescriptor(pDevice, pDesc, &finalDesc, &info))) {
@@ -122,12 +121,11 @@ HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
     }
     Flags<BufferAllocationFlag> buffer_flags;
     buffer_flags.set(BufferAllocationFlag::CpuWriteCombined, BufferAllocationFlag::SuballocateFromOnePage);
-#ifdef __i386__
-    buffer_flags.set(BufferAllocationFlag::CpuPlaced);
-#endif
     Subresource subresource;
     subresource.buffer = new Buffer(buf_len, pDevice->GetMTLDevice());
     subresource.buffer->rename(subresource.buffer->allocate(buffer_flags));
+    if (!subresource.buffer->current()->buffer() || !subresource.buffer->current()->mappedMemory(0))
+      return E_OUTOFMEMORY;
     subresource.dynamic = new DynamicBuffer(subresource.buffer.ptr(), buffer_flags);
     subresource.bytes_per_row = bpr;
     subresource.bytes_per_depth = bpi;
@@ -153,6 +151,9 @@ HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
   Flags<TextureAllocationFlag> flags;
   flags.set(TextureAllocationFlag::GpuManaged);
   flags.set(TextureAllocationFlag::ShaderReadonly);
+  auto default_allocation = texture->allocate(flags);
+  if (!default_allocation->texture())
+    return E_OUTOFMEMORY;
   if (texture->chroma) {
     texture->chroma->rename(texture->chroma->allocate(flags));
     if (!texture->chroma->current()->texture())
@@ -166,29 +167,20 @@ HRESULT CreateDynamicTexture(MTLD3D11Device *pDevice,
         );
       }
   }
-  if (pInitialData) {
-    auto default_allocation = texture->allocate(flags);
-    if (format.Flag & MTL_DXGI_FORMAT_EMULATED_RGB32) {
-      for (auto sub : EnumerateSubresources(finalDesc)) {
-        auto &data = pInitialData[sub.SubresourceId];
-        pDevice->GetMullionDevice().queue().initializer.initWithData(
-            texture.ptr(), default_allocation.ptr(), sub.ArraySlice, sub.MipLevel, data.pSysMem,
-            data.SysMemPitch, data.SysMemSlicePitch, format.Flag
-        );
-      }
-    } else {
-      InitializeTextureData(pDevice, default_allocation->texture(), finalDesc, pInitialData);
+  if (pInitialData)
+    for (auto sub : EnumerateSubresources(finalDesc)) {
+      auto &data = pInitialData[sub.SubresourceId];
+      pDevice->GetMullionDevice().queue().initializer.initWithData(
+          texture.ptr(), default_allocation.ptr(), sub.ArraySlice, sub.MipLevel, data.pSysMem, data.SysMemPitch,
+          data.SysMemSlicePitch, format.Flag
+      );
     }
-    texture->rename(std::move(default_allocation));
-    *ppTexture =
-        reinterpret_cast<typename tag::COM_IMPL *>(
-          ref(new DynamicTexture<tag>(&finalDesc, std::move(texture), pDevice, std::move(subresources))));
-  } else {
-    texture->rename(texture->allocate(flags));
-    *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+  texture->rename(std::move(default_allocation));
+  *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
       ref(new DynamicTexture<tag>(&finalDesc, std::move(texture), pDevice, std::move(subresources))));
-  }
   return S_OK;
+} catch (const std::bad_alloc &) {
+  return E_OUTOFMEMORY;
 }
 
 template HRESULT CreateDynamicTexture<tag_texture_1d>(

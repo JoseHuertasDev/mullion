@@ -1,4 +1,6 @@
 # tests of source that also builds for the host, run without a GPU or Wine: the suite 'host', which CI runs whole
+test('host_async_present_ring', executable('host_async_present_ring', 'async_present_ring.cpp',
+                                          override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_colorspace', executable('host_colorspace', 'colorspace.cpp',
                                  override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # a display mode's frames paced on the screen's refreshes (mullion_pacing.hpp)
@@ -37,12 +39,22 @@ test('host_budget', executable('host_budget', 'budget.cpp', override_options : [
 # GMLake-inspired free-range coalescing pool for GPU buffers (mullion_buffer_pool.hpp)
 test('host_buffer_pool', executable('host_buffer_pool', 'buffer_pool.cpp', override_options : ['cpp_std=c++20'], native : true),
      suite : 'host')
+test('host_compute_groups', executable('host_compute_groups', 'compute_groups.cpp',
+                                      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_heap_retry', executable('host_heap_retry', 'heap_retry.cpp',
+                                  override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_recording_arena',
+     executable('host_recording_arena', 'recording_arena.cpp',
+                include_directories : [mullion_native_include_path, include_directories('../../src/util')],
+                override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_rc_self_move', executable('host_rc_self_move', 'rc.cpp',
                                     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_metal_reference', executable('host_metal_reference', 'metal_reference.cpp',
                                        override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_packed_variant_list', executable('host_packed_variant_list', 'packed_variant_list.cpp',
                                            override_options : ['cpp_std=c++20'], native : true), suite : 'host')
+test('host_command_list', executable('host_command_list', 'command_list.cpp',
+                                     override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 test('host_private_data', executable('host_private_data', ['private_data.cpp', '../../src/util/com/com_private_data.cpp'],
      include_directories : [mullion_native_include_path, include_directories('../../src/util')],
      override_options : ['cpp_std=c++20'], native : true), suite : 'host')
@@ -67,10 +79,10 @@ test('host_tessellation_templates',
 # the converter's own functions, built for the host as the bridge links them, in one library the tests share: macOS
 # scans a new executable for malware at its first launch, about 15 s for each that carried its own copy of LLVM
 airconv_host_lib = shared_library('airconv_host', link_whole : [airconv_lib_darwin, dxbc_parser_native_lib],
-                                  link_args : [llvm_ld_flags_darwin, llvm_deps], native : true)
+                                  link_args : [llvm_ld_flags_darwin, llvm_deps_darwin], native : true)
 airconv_host_dep = declare_dependency(link_with : airconv_host_lib,
                                       # Static LLVM builds hide their symbols in the converter dylib.
-                                      link_args : [llvm_ld_flags_darwin, llvm_deps],
+                                      link_args : [llvm_ld_flags_darwin, llvm_deps_darwin],
                                       include_directories : [mullion_include_path, mullion_native_include_path,
                                                              include_directories('../../src/airconv')])
 test('host_ray_dispatchers',
@@ -79,6 +91,12 @@ test('host_ray_dispatchers',
      suite : 'host', timeout : 120)
 test('host_parse_shared',
      executable('host_parse_shared', 'parse_shared.cpp', dependencies : airconv_host_dep,
+                cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host', timeout : 120)
+test('host_parse_cache',
+     executable('host_parse_cache', ['parse_cache.cpp', '../../src/util/sha1/sha1_util.cpp', '../../src/util/sha1/sha1.c'],
+                include_directories : [include_directories('../../src/d3d12'), include_directories('../../src/util')],
+                dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 120)
 test('host_coherent_version',
@@ -138,17 +156,11 @@ test('host_metallib_header',
      suite : 'host', timeout : 120)
 # which DXIL operations shaders use, for tests/coverage.py; it reads DXIL with the LLVM the converter is built with
 executable('dxilops', ['dxilops.cpp'], include_directories : llvm_include_path_darwin,
-           link_args : [ llvm_ld_flags_darwin, llvm_deps ], cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true)
-# the tests' own container hash against the hashes real shaders carry; it wants directories of them (MULLION_HASHED)
+           link_args : [ llvm_ld_flags_darwin, llvm_deps_darwin ], cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true)
+# the pixel shaders need the other block ending from raster_vs.dxbc50. MULLION_HASHED adds more directories
+# reproduce with tests/compare/compare.exe --compile DIR (compare.cpp raster_vs, main, vs_5_0, SDK 10.0.28000.2705)
 test('host_dxbc_hash', executable('host_dxbc_hash', ['dxbchash.cpp'], override_options : ['cpp_std=c++20'], native : true),
-     suite : 'host')
-test('metal_render_pass_descriptor',
-     executable('metal_render_pass_descriptor', 'render_pass_descriptor.cpp',
-                include_directories : include_directories('../../src/winemetal'),
-                cpp_args : ['-x', 'objective-c++', '-fobjc-arc', '-UNDEBUG'],
-                link_args : ['-framework', 'Foundation', '-framework', 'Metal'],
-                override_options : ['cpp_std=c++20'], native : true),
-     suite : 'native-metal')
+     args : [meson.project_source_root() / 'tests/corpus'], suite : 'host')
 test('metal_sparse_streaming',
      executable('metal_sparse_streaming', 'sparse_streaming.cpp',
                 include_directories : include_directories('../../src/winemetal'),
@@ -177,6 +189,11 @@ test('host_texel_forms',
      executable('host_texel_forms', 'texel_forms.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
      suite : 'host', timeout : 300)
+test('host_simdgroup_barrier',
+     executable('host_simdgroup_barrier', 'simdgroup_barrier.cpp',
+                include_directories : llvm_include_path_darwin, dependencies : airconv_dep_darwin,
+                cpp_args : ['-w', '-fno-rtti'], override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host', timeout : 120)
 test('host_air_opt',
      executable('host_air_opt', 'air_opt.cpp', dependencies : airconv_host_dep,
                 cpp_args : ['-w'], override_options : ['cpp_std=c++20'], native : true),
@@ -225,4 +242,11 @@ test('host_olla', executable('host_olla', 'olla.cpp', override_options : ['cpp_s
 test('host_s3fifo', executable('host_s3fifo', 's3fifo.cpp', override_options : ['cpp_std=c++20'], native : true), suite : 'host')
 # virtual-texture tile page table: partial residency, differential UpdateTileMappings and CopyTileMappings
 test('host_tile_table', executable('host_tile_table', 'tile_table.cpp', override_options : ['cpp_std=c++20'], native : true),
+     suite : 'host')
+test('host_render_pass_descriptor',
+     executable('host_render_pass_descriptor', 'render_pass_descriptor.cpp',
+                include_directories : include_directories('../../src/winemetal'),
+                cpp_args : ['-x', 'objective-c++'],
+                link_args : ['-framework', 'Foundation', '-framework', 'Metal'],
+                override_options : ['cpp_std=c++20'], native : true),
      suite : 'host')

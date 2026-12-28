@@ -5,12 +5,15 @@ With --since <revision>, a pull request's run, only the tests that read a file c
 every input ninja has for its targets, the headers its compilers recorded for each object, and the files and
 directories its command names; a Python test also reads every Python file, and none reads documentation. A changed
 file no test reads leaves the tests out only when it is source a compiler reads (the compilers' records name every
-one a built test includes); any other, and every build definition, runs them all, since nothing says what reads it.
+one a built test includes) or a fault patch checked separately by check-faults.py. Any other input and every
+build definition runs them all, since nothing says what reads it.
 """
 import argparse
 import json
 import os
 import subprocess
+from collections import Counter
+from functools import cache
 
 COMPILED = (".c", ".cc", ".cpp", ".h", ".hpp", ".inc", ".m", ".mm", ".metal")
 
@@ -43,6 +46,7 @@ def selected(build, tests, outputs, changed):
     source = source_of(build)
 
     # a path's place in the source tree: "" for the tree itself, None outside it
+    @cache
     def in_tree(path):
         p = os.path.realpath(os.path.join(build, path))
         return "" if p == source else os.path.relpath(p, source) if p.startswith(source + os.sep) else None
@@ -70,7 +74,10 @@ def selected(build, tests, outputs, changed):
 
     changed = {c for c in changed if not c.endswith(".md") and not c.startswith("docs/")}
     unread = sorted(c for c in changed if not named(c))
-    everything = sorted(c for c in changed if c in definitions or (c in unread and not c.endswith(COMPILED)))
+    # host_mutate uses its own temporary faults. keep explicit readers of the real ones
+    everything = sorted(c for c in changed if c in definitions or
+                        (c in unread and not c.endswith(COMPILED) and
+                         not (os.path.dirname(c) == "tests/breaks" and c.endswith(".patch"))))
     if everything:
         print(f"all host tests: {', '.join(everything[:5])} may change any of them", flush=True)
         return tests
@@ -79,6 +86,37 @@ def selected(build, tests, outputs, changed):
     print(f"{len(chosen)} host tests read the {len(changed)} changed files; not run: {' '.join(left) or 'none'}",
           flush=True)
     return chosen
+
+
+def report(build, host, tests, skip, status):
+    expected = Counter(t["name"] for t in tests)
+    results = []
+    if tests:
+        # meson logs include the full environment. read only the names and outcomes here
+        with open(os.path.join(build, "meson-logs", "testlog.json")) as f:
+            for line in f:
+                row = json.loads(line)
+                results.append((row["name"].rsplit(":", 1)[-1], row["result"]))
+    ran = Counter(name for name, result in results)
+    omitted = sorted(t["name"] for t in host if t["name"] not in expected and t["name"] not in skip)
+    counts = Counter(result for name, result in results)
+    lines = [f"### {os.path.basename(build)}",
+             f"Selected {len(tests)} of {len(host)} host tests. " +
+             (", ".join(f"{n} {result}" for result, n in sorted(counts.items())) or "No results.")]
+    for label, names in (("Excluded by configuration", skip), ("Unaffected by this change", omitted),
+                         ("Missing results", expected - ran), ("Unexpected results", ran - expected)):
+        if names:
+            lines.append(f"* {label} " + ", ".join(sorted(names)))
+    for name, result in results:
+        if result != "OK":
+            lines.append(f"* {result} {name}")
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a") as summary:
+            print(*lines, "", sep="\n", file=summary)
+    if status:
+        raise SystemExit(status)
+    if ran != expected or counts["OK"] != len(tests):
+        raise SystemExit("\n".join(lines))
 
 
 def main():
@@ -104,18 +142,18 @@ def main():
     # that call it, so it starts once beside the build
     verifier = subprocess.Popen(["xcrun", "-sdk", "macosx", "metal-opt", "--version"],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    status = subprocess.run(["ninja", "-C", build, *every]).returncode
+    status = subprocess.run(["ninja", "-C", build, *every], check=False).returncode if every else 0
     verifier.wait()
     if status:
         raise SystemExit(status)
     if a.since:
-        diff = ["git", "-C", source_of(build), "diff", "--name-only", a.since, "HEAD"]
-        tests = selected(build, tests, outputs, set(subprocess.check_output(diff, text=True).splitlines()))
+        diff = ["git", "-C", source_of(build), "diff", "--no-renames", "--name-only", "-z", a.since, "HEAD"]
+        changed = {os.fsdecode(p) for p in subprocess.check_output(diff).split(b"\0") if p}
+        tests = selected(build, tests, outputs, changed)
     if tests:
         status = subprocess.run(["meson", "test", "-C", build, "--no-rebuild", "--print-errorlogs",
-                                 *(t["name"] for t in tests)]).returncode
-    if status:
-        raise SystemExit(status)
+                                 *(t["name"] for t in tests)], check=False).returncode
+    report(build, host, tests, a.skip, status)
 
 
 if __name__ == "__main__":

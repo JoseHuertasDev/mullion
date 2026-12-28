@@ -1,0 +1,12 @@
+# a queue retires what is behind a GPU wait without the queue it waited for, so it can resolve a timestamp that one has yet to store
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -396,8 +396,6 @@
+     void
+     Retire() {
+       wait_while(closed, true);
+-      if (signal.retired)
+-        signal.retired->Wait(signal.seq);
+     }
+ 
+     template <typename Wait>
