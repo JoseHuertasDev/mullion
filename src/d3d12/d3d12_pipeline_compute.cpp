@@ -32,6 +32,7 @@ namespace mullion {
 class MTLD3D12ComputePipelineStateImpl : public MTLD3D12PipelineObject<MTLD3D12ComputePipelineState> {
 
   MTL_SHADER_REFLECTION ref_cs;
+  std::shared_ptr<SharedPipeline<WMT::ComputePipelineState>> primary_;
   // lazily compiled variant with support_indirect_command_buffers = true for ExecuteIndirect ICBs
   WMT::Reference<WMT::Function> cs_func_;
   WMTComputePipelineInfo icb_info_{};
@@ -52,7 +53,9 @@ public:
   }
 
   HRESULT
-  Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, const PipelineShader &cs) {
+  Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, const ComputePipelineKey &ids,
+             const D3D12_COMPUTE_PIPELINE_STATE_DESC &original) {
+    const auto &cs = ids.cs;
     auto start = device_->NamesPasses() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig{};
     rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
@@ -60,7 +63,6 @@ public:
     rootsig.next = nullptr;
 
     SM50_SHADER_COMMON_DATA common;
-    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out);
     common.type = SM50_SHADER_COMMON;
     common.metal_version = device_->GetMetalVersion();
     common.simd_width = device_->GetSIMDWidth();
@@ -81,6 +83,9 @@ public:
     auto &shader_cs = cached_cs.shader;
     if (HRESULT hr = InitializeShader(device_, cs, &shader_cs, &ref_cs); FAILED(hr))
       return hr;
+    auto omitted = Lean(*this, ids.pipeline, device_, {.desc_cs = original},
+                        *static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature));
+    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | omitted);
 
     threadgroup_size = {ref_cs.ThreadgroupSize[0], ref_cs.ThreadgroupSize[1], ref_cs.ThreadgroupSize[2]};
     bool locks = ref_cs.DeviceAtomics64 &&
@@ -89,7 +94,6 @@ public:
     if (groups_work_together)
       Logger::info(str::format("compute pipeline ", name, ": its threadgroups work together, it is dispatched in parts"));
 
-    auto metal = device_->GetMTLDevice();
     auto args = (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common;
     HRESULT status = E_FAIL;
     bool bounds = device_->ShaderVariantFlags() & SM50_SHADER_FLAG_SIMD_SPHERE_BOUNDS;
@@ -144,21 +148,24 @@ public:
       icb_info_ = info;
       icb_info_.support_indirect_command_buffers = true;
 
+      auto make = [this, info](WMT::Reference<WMT::Error> &error) {
+        primary_ = device_->compute_pipelines.Keep(archive_key);
+        return primary_->Get([&] {
+          return device_->Archived(info, error, [&](auto &info, auto &error) {
+            return device_->GetMTLDevice().newComputePipelineState(info, error);
+          }, archive_key);
+        });
+      };
       // a pipeline whose threadgroups work together is measured below (GroupsAtOnce), so it is made here
       if (DeferredPipeline::Enabled() && !groups_work_together) {
         // the pipeline's destructor cancels or finishes the job before releasing its target.
-        deferred = std::make_shared<DeferredPipeline>([self = this, info, cs_func]() {
+        deferred = std::make_shared<DeferredPipeline>([self = this, make]() {
           WMT::Reference<WMT::Error> error;
-          auto device = self->device_;
-          if (!(self->pso = device->Archived(info, error, [&](auto &info, auto &error) {
-                  return device->GetMTLDevice().newComputePipelineState(info, error);
-                }, self->archive_key)))
+          if (!(self->pso = make(error)))
             ERR("Failed to create compute PSO of shader ", self->name, ": ", error.description().getUTF8String());
         });
-        device_->Defer(deferred, archive_key);
-      } else if (!(pso = device_->Archived(info, err, [&](auto &info, auto &error) {
-                     return metal.newComputePipelineState(info, error);
-                   }, archive_key))) {
+        device_->Defer(deferred, *this);
+      } else if (!(pso = make(err))) {
         ERR("Failed to create compute PSO of shader ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->CS});
         return E_FAIL;
@@ -235,13 +242,9 @@ CreateComputePipelineState(
     return hr;
   if (HRESULT hr = CheckCachedPipeline(pDesc->CachedPSO, pso->library_key); FAILED(hr))
     return hr;
-  Lean(
-      *pso.ptr(), metal.pipeline, pDevice, {.desc_cs = *pDesc},
-      *static_cast<MTLD3D12RootSignature *>(desc.pRootSignature)
-  );
   if (cached)
     pso->cached_shaders = *cached;
-  HRESULT hr = pso->Initialize(&desc, metal.cs);
+  HRESULT hr = pso->Initialize(&desc, metal, *pDesc);
   // with d3d12.ignoreFailedPipelines, a pipeline that could not be made is one of nothing, whose dispatches are dropped
   if (FAILED(hr) && hr != E_OUTOFMEMORY && pDevice->ignore_failed_pipelines) {
     WARN("CreateComputePipelineState: the pipeline could not be made; its dispatches are dropped (d3d12.ignoreFailedPipelines)");

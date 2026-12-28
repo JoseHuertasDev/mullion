@@ -769,6 +769,21 @@ struct SharedFunction {
   WMT::Reference<WMT::DispatchData> data;
 };
 
+// Only the primary Metal state of a description is common to its D3D12 objects. Keep the lock local to
+// one key, and let another creation retry if Metal failed. LiveShaders forgets it with its last owner.
+template <typename State> struct SharedPipeline {
+  mullion::mutex compilation;
+  WMT::Reference<State> state;
+
+  WMT::Reference<State>
+  Get(auto make) {
+    std::lock_guard lock(compilation);
+    if (!state)
+      state = make();
+    return state;
+  }
+};
+
 using PipelineShaderCache = std::unordered_map<Sha1Digest, WMT::Reference<WMT::DispatchData>>;
 struct PipelineStateStream;
 
@@ -792,9 +807,9 @@ public:
   PipelineShaderCache cached_shaders;
   // what of the device's it is made of: functions (MTLD3D12Device::functions)
   std::vector<std::shared_ptr<const SharedFunction>> functions;
-  // the sampler emulations its shaders leave out, as no sampler of the device needed them when it was made
-  // (MTLD3D12Device::sampler_emulations), and what it is made of, to make it again with them once a draw or dispatch
-  // can read a sampler that does
+  // Which emulations any stage can read (InitializeShader), and which of those it was made without.
+  // Only the latter can require a new pipeline for a later draw or dispatch (Fuller).
+  unsigned emulation_inputs = 0;
   unsigned left_out = 0;
   // what names its Metal pipelines in the program's archive: the description without embedded debug data and
   // the sampler emulations it leaves out (Lean)
@@ -834,7 +849,7 @@ public:
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
 
-  static HRESULT
+  HRESULT
   InitializeShader(
       MTLD3D12Device *Device, const PipelineShader &shader, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl
   );
@@ -1094,21 +1109,18 @@ public:
   // (PopulateWMTSamplerInfo), a minimum or maximum filter Metal's sampler does not apply (mullion::Sampler), or a
   // placement-sparse typed texel buffer view (AddShaderResourceView/AddUnorderedAccessView). pipelines made from now on
   // emulate it (MTLD3D12PipelineState::left_out)
-  // Persist all sampler and shader-visible view emulation flags per executable
-  // and versioned shader store so pipeline replay warms the exact variants the
-  // title binds, avoiding boot-time shard duplication and mid-frame TakeFuller stalls.
-  static constexpr unsigned kSamplerEmulations = SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
-                                                 SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
-                                                 SM50_SHADER_FLAG_NO_BIASED_ANISO |
-                                                 SM50_SHADER_FLAG_NO_SAMPLER_LOD_BIAS |
-                                                 SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER |
-                                                 SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP |
-                                                 SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER |
-                                                 SM50_SHADER_FLAG_NO_UNBOUND_TEXTURE;
-  // it starts with what the program's samplers needed in the runs before (replay::Prebuild): a game makes
-  // most pipelines after its samplers, and those the replay makes before them have to be the same ones. a pipeline
-  // made before the sampler that needs more is also made twice (MTLD3D12PipelineState::Fuller)
+  static constexpr unsigned kViewEmulations =
+      SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER | SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP |
+      SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER | SM50_SHADER_FLAG_NO_UNBOUND_TEXTURE;
+  static constexpr unsigned kFilterEmulations =
+      SM50_SHADER_FLAG_NO_CUSTOM_BORDER | SM50_SHADER_FLAG_NO_MINMAX_FILTER |
+      SM50_SHADER_FLAG_NO_COMPARE_POINT_ZERO | SM50_SHADER_FLAG_NO_ANISO_BIAS |
+      SM50_SHADER_FLAG_NO_BIASED_ANISO | SM50_SHADER_FLAG_NO_SAMPLER_LOD_BIAS;
+  static constexpr unsigned kSamplerEmulations = kFilterEmulations | kViewEmulations;
+  // only this device's samplers can require a draw to switch variants (Fuller). what an earlier run saw is
+  // a prediction for compilation, fixed before the first pipeline or replay worker sees this device.
   std::atomic<unsigned> sampler_emulations{0};
+  unsigned prior_sampler_emulations = 0;
   void NeedSamplerEmulations(unsigned emulations);
   uint32_t
   UnusedSamplerEmulations() const {
@@ -1132,6 +1144,8 @@ public:
   // (CompileFunction): made once while any pipeline holds them
   LiveShaders<SharedFunction> functions;
   LiveShaders<RayFunction> ray_functions;
+  LiveShaders<SharedPipeline<WMT::RenderPipelineState>> render_pipelines;
+  LiveShaders<SharedPipeline<WMT::ComputePipelineState>> compute_pipelines;
   // the program's pipelines kept across launches as their GPU binaries (MTLBinaryArchive): a pipeline is looked up
   // there before Metal compiles it, and one that is not there is handed back once it is compiled and added by the
   // archive's thread after that (ArchivePipeline): Metal takes as long to add a pipeline as to compile it, and adds
@@ -1203,12 +1217,14 @@ public:
   // or not (macOS 27.3). during pipeline replay, the replay thread waits immediately anyway, so keep it lazy to avoid
   // contending with draw-critical jobs on DeferredPipeline::Pool
   void
-  Defer(std::shared_ptr<DeferredPipeline> pipeline, const Sha1Digest &key) {
+  Defer(std::shared_ptr<DeferredPipeline> pipeline, const MTLD3D12PipelineState &state) {
     // a replay worker takes its own job after the last archive lookup
     if (replay::expected)
       return;
-    if (!InArchive(key))
-      DeferredPipeline::Queue(std::move(pipeline));
+    if (KeepsArchive() && InArchive(state.archive_key))
+      return;
+    pipeline->Speculative(sampler_emulations, state.left_out);
+    DeferredPipeline::Queue(std::move(pipeline));
   }
 
   // ExecuteIndirect's indirect command buffers that no allocator holds: what an allocator's last use left unused, and

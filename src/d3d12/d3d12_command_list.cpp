@@ -2507,10 +2507,6 @@ public:
     });
   }
 
-  static constexpr unsigned kViewEmulations =
-      SM50_SHADER_FLAG_NO_SPARSE_TEXEL_BUFFER | SM50_SHADER_FLAG_NO_SRV_MIN_LOD_CLAMP |
-      SM50_SHADER_FLAG_NO_RGB32_TEXEL_BUFFER | SM50_SHADER_FLAG_NO_UNBOUND_TEXTURE;
-
   // Decide at Close, when every pipeline in the pass is known. Dropping slots at first draw
   // could split a long pass as soon as the next material writes another target.
   void
@@ -2597,7 +2593,7 @@ public:
       return;
     const bool late_samplers = pso_graphics_->instance_kernel ||
                                (rootsig_graphics_ && rootsig_graphics_->LateSamplers);
-    if (!late_samplers && !(pso_graphics_->left_out & kViewEmulations))
+    if (!late_samplers && !(pso_graphics_->left_out & MTLD3D12Device::kViewEmulations))
       return;
     auto pass = static_cast<const RenderEncoderData *>(allocator_->encoder_current);
     uint32_t mask = 0;
@@ -2631,7 +2627,7 @@ public:
     if (!pso_compute_ || !pso_compute_->left_out)
       return;
     const bool late_samplers = rootsig_compute_ && rootsig_compute_->LateSamplers;
-    if (!late_samplers && !(pso_compute_->left_out & kViewEmulations))
+    if (!late_samplers && !(pso_compute_->left_out & MTLD3D12Device::kViewEmulations))
       return;
     late_left_out |= pso_compute_->left_out;
     late_compute_patches_.push_back({pso_compute_, command, icb});

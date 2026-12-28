@@ -9,6 +9,9 @@
 //   does (MULLION_PIPELINE_REPLAY), then the sampler: its draw makes one Metal pipeline, the archive's;
 // - `cold` does what `replay` does on a cache of its own that nothing wrote: no sampler is known when its pipeline is
 //   made, so its draw makes more than one: the pipeline without the path is not the one the sampler needs.
+// - a sampler created after the last draw must not cause the next process to rebuild an archived pipeline for
+//   the earlier draw. once the sampler actually appears, that same pipeline must still upgrade before it draws.
+// - a shader that loads the view without a sampler never needs a new pipeline for a change of sampler.
 // the creations are the bridge's call counts (WMTDiagTakeCalls)
 #include "d3d12_test.hpp"
 #include "../../src/winemetal/winemetal.h"
@@ -20,6 +23,7 @@ float4 vs(uint id : SV_VertexID) : SV_Position { return float4(id == 1 ? 3 : -1,
 Texture2D<float> t : register(t0);
 SamplerState s : register(s0);
 uint ps() : SV_Target { return 7 + uint(t.Sample(s, float2(0.5, 0.5))); }
+uint fetch() : SV_Target { return 9 + uint(t.Load(int3(0, 0, 0))); }
 )hlsl";
 
 int
@@ -64,6 +68,13 @@ main(int argc, char **argv) {
     expect(!run("replay", "warm"), "the replaying process");
     step("a process on a cache nothing wrote does the same");
     expect(!run("cold", "cold"), "the process on a cold cache");
+    step("a sampler first needed after an earlier pipeline was archived");
+    if (expect(!run("late", "mixed"), "the process with a late sampler"))
+      expect(!run("reuse", "mixed"), "the process reusing the earlier variant");
+    if (expect(!run("fetch", "fetch"), "a sampler change with no sampler in the shader"))
+      expect(!run("fetch_again", "fetch"), "the same load after the new sampler was created");
+    if (expect(!run("middle", "batch"), "a view and a biased filter before the first draw"))
+      expect(!run("middle_again", "batch"), "the pipeline before both descriptors are created");
     return verdict();
   }
 
@@ -81,6 +92,12 @@ main(int argc, char **argv) {
   D3D12_RESOURCE_DESC target_desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 2, 1, 1, 1, DXGI_FORMAT_R32_UINT, {1, 0},
                                   D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT row;
+  auto null_view = [&] {
+    D3D12_SHADER_RESOURCE_VIEW_DESC none{DXGI_FORMAT_R32_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D,
+                                         D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+    none.Texture2D.MipLevels = 1;
+    device->CreateShaderResourceView(nullptr, &none, views->GetCPUDescriptorHandleForHeapStart());
+  };
   // a device and what the draws need of it
   auto start = [&] {
     if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))))
@@ -98,10 +115,8 @@ main(int argc, char **argv) {
         FAILED(device->CreateDescriptorHeap(&sampler_desc, IID_PPV_ARGS(&samplers))))
       return false;
     // no texture: it reads 0
-    D3D12_SHADER_RESOURCE_VIEW_DESC none{DXGI_FORMAT_R32_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D,
-                                         D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
-    none.Texture2D.MipLevels = 1;
-    device->CreateShaderResourceView(nullptr, &none, views->GetCPUDescriptorHandleForHeapStart());
+    if (role != "middle_again")
+      null_view();
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
     D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
     if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &target_desc,
@@ -119,9 +134,13 @@ main(int argc, char **argv) {
                                                IID_PPV_ARGS(&list))) &&
            SUCCEEDED(list->Close());
   };
-  auto sampler = [&] {
+  auto sampler = [&](bool biased = true, bool anisotropic = true) {
     D3D12_SAMPLER_DESC desc{D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
                             D3D12_TEXTURE_ADDRESS_MODE_WRAP, -1, 16, D3D12_COMPARISON_FUNC_NEVER, {}, 0, D3D12_FLOAT32_MAX};
+    if (!biased)
+      desc.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT, desc.MipLODBias = 0;
+    else if (!anisotropic)
+      desc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     device->CreateSampler(&desc, samplers->GetCPUDescriptorHandleForHeapStart());
   };
   auto pipeline = [&] {
@@ -170,6 +189,45 @@ main(int argc, char **argv) {
 
   if (!start())
     return printf("failed: no device\n"), 1;
+  const bool load_only = role == "fetch" || role == "fetch_again";
+  const bool middle = role == "middle" || role == "middle_again";
+  if (role == "late" || role == "reuse" || load_only || middle) {
+    if (load_only)
+      ps = compiler.compile(hlsl, "fetch", "ps");
+    if (role != "middle_again")
+      sampler(role == "fetch_again" || middle, !middle);
+    auto wm = GetModuleHandleA("winemetal.dll");
+    ((decltype(&WMTDiagTimeCalls))GetProcAddress(wm, "WMTDiagTimeCalls"))();
+    auto take = (decltype(&WMTDiagTakeCalls))GetProcAddress(wm, "WMTDiagTakeCalls");
+    auto conversions = [&] {
+      WMTDiagCall calls[WMTUnixCallCount]{};
+      take(calls, WMTUnixCallCount);
+      for (auto &[count, ticks, name] : calls)
+        if (name && !strcmp(name, "SM50Compile"))
+          return count;
+      return uint64_t(0);
+    };
+    conversions();
+    auto held = pipeline();
+    if (role == "middle_again") {
+      null_view();
+      sampler(true, false);
+    }
+    unsigned expected = load_only ? 9 : 7;
+    expect(draw(held.Get()) == expected, "draw with the original sampler");
+    auto count = conversions();
+    if (role == "reuse" || role == "fetch_again" || role == "middle_again")
+      expect(!count, "%llu shader conversions for an archived variant", (unsigned long long)count);
+    sampler();
+    if (role == "reuse" || role == "fetch") {
+      expect(draw(held.Get()) == expected, "draw after the new sampler");
+      if (role == "reuse")
+        expect(conversions() > 0, "the new sampler requires the wider variant");
+      else
+        expect(!conversions(), "a texture load without a sampler was recompiled");
+    }
+    return verdict();
+  }
   if (role == "record") {
     sampler();
     auto held = pipeline();

@@ -1,5 +1,6 @@
 // contract: a pipeline made of what a held pipeline already has (shaders, depth stencil state) makes no Metal
-// library and no depth stencil state, and asks the system nothing (the bridge's call counts); another depth test does
+// library and no depth stencil state, and asks the system nothing (the bridge's call counts). concurrent creations
+// of the same description share the Metal pipeline but keep distinct D3D12 objects. another depth test does
 // make one, which shows the counts see the calls. a device made after the first one ended finds its pipelines in the
 // program's archive (MULLION_SHADER_CACHE_PATH): one Metal pipeline creation each, and none added to the archive, where
 // one it lacks is added once it is compiled. the archive is kept in files of a bounded count of pipelines, so more pipelines than one file holds are in several, and
@@ -15,6 +16,7 @@
 static const char hlsl[] = R"hlsl(
 float4 vs(uint id : SV_VertexID) : SV_Position { return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0.5, 1); }
 float4 ps() : SV_Target { return 1; }
+[numthreads(1, 1, 1)] void cs() {}
 )hlsl";
 // a pixel shader of pair OWN
 static const char own_hlsl[] = "float4 ps() : SV_Target { return OWN / 64.0; }";
@@ -24,7 +26,8 @@ main(int argc, char **argv) {
   Compiler compiler;
   if (!front_end(argc, argv, compiler))
     return printf("skipped: dxcompiler.dll not found\n"), 77;
-  auto vs = compiler.compile(hlsl, "vs", "vs"), ps = compiler.compile(hlsl, "ps", "ps");
+  auto vs = compiler.compile(hlsl, "vs", "vs"), ps = compiler.compile(hlsl, "ps", "ps"),
+       cs = compiler.compile(hlsl, "cs", "cs");
   char temporary[MAX_PATH], directory[MAX_PATH];
   WCHAR wide[MAX_PATH];
   GetTempPathA(sizeof(temporary), temporary);
@@ -84,10 +87,39 @@ main(int argc, char **argv) {
     expect(SUCCEEDED(device->CreateGraphicsPipelineState(&made, IID_PPV_ARGS(&held.emplace_back()))), "created");
     return counted();
   };
-  make(desc);
+  step("the same graphics and compute pipelines from several threads");
+  {
+    D3D12_COMPUTE_PIPELINE_STATE_DESC compute{rs.Get(), bytecode(cs)};
+    constexpr size_t threads = 8;
+    ComPtr<ID3D12PipelineState> graphics[threads], computed[threads];
+    std::atomic<size_t> ready{0};
+    std::vector<std::thread> pool;
+    counted();
+    for (size_t i = 0; i < threads; ++i)
+      pool.emplace_back([&, i] {
+        ++ready;
+        while (ready < threads)
+          std::this_thread::yield();
+        device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&graphics[i]));
+        device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&computed[i]));
+      });
+    for (auto &thread : pool)
+      thread.join();
+    auto calls = counted();
+    for (auto name : {"MTLDevice_newRenderPipelineState", "MTLDevice_newComputePipelineState"})
+      expect(calls[name] == 1, "%llu calls to %s for identical descriptions", (unsigned long long)calls[name], name);
+    for (size_t i = 0; i < threads; ++i) {
+      expect(graphics[i] && computed[i], "thread %zu created both pipelines", i);
+      if (i)
+        expect(graphics[i].Get() != graphics[0].Get() && computed[i].Get() != computed[0].Get(),
+               "thread %zu got its own D3D12 states", i);
+    }
+    held.emplace_back(std::move(graphics[0]));
+  }
   for (auto *again : {&desc, &blended}) {
     step(again == &desc ? "the same pipeline again" : "blended");
     auto calls = make(*again);
+    expect(calls["MTLDevice_newRenderPipelineState"] == (again == &blended), "only a different blend compiles");
     for (auto name : {"MTLDevice_newLibrary", "MTLDevice_newDepthStencilState", "WMTGetOSVersion"})
       expect(!calls[name], "%llu %s", (unsigned long long)calls[name], name);
   }

@@ -302,17 +302,27 @@ MTLD3D12PipelineState::InitializeShader(
   // the reflection of a shader seen before, in this process or an earlier one, leaves its bytecode unparsed
   auto &cache = ShaderCache::getInstance(WMTMetalVersion(Device->GetMetalVersion()));
   auto &digest = shader.exact;
-  if (ShaderReflection stored; cache.getReflection(digest, stored)) {
+  ShaderReflection stored;
+  if (cache.getReflection(digest, stored)) {
     *pRefl = stored.reflection;
-    return S_OK;
+  } else {
+    SM50Error error;
+    if (SM50Initialize(Bytecode.pShaderBytecode, Bytecode.BytecodeLength, ppShader, pRefl, &error)) {
+      ERR("Failed to initialize shader ", digest.string(), ": ", SM50GetErrorMessageString(error));
+      DumpShaders({Bytecode});
+      return FAIL(E_INVALIDARG);
+    }
+    stored = ReadShaderReflection(*ppShader, *pRefl);
+    cache.setReflection(digest, stored);
   }
-  SM50Error error;
-  if (SM50Initialize(Bytecode.pShaderBytecode, Bytecode.BytecodeLength, ppShader, pRefl, &error)) {
-    ERR("Failed to initialize shader ", digest.string(), ": ", SM50GetErrorMessageString(error));
-    DumpShaders({Bytecode});
-    return FAIL(E_INVALIDARG);
+  // The slot masks can't represent every DXIL range. Use the full binding list, including on a cache hit.
+  for (const auto &arg : stored.arguments) {
+    if (arg.Type == SM50BindingType::Sampler)
+      emulation_inputs |= MTLD3D12Device::kFilterEmulations;
+    // Typed texel buffers are textures too. Raw and structured buffers never use view emulations.
+    else if (arg.Flags & MTL_SM50_SHADER_ARGUMENT_TEXTURE)
+      emulation_inputs |= MTLD3D12Device::kViewEmulations;
   }
-  cache.setReflection(digest, ReadShaderReflection(*ppShader, *pRefl));
   return S_OK;
 }
 
@@ -643,6 +653,7 @@ protected:
     WMT::Reference<WMT::Function> statistics_gs;
   };
   std::unordered_map<obj_handle_t, PipelineDescriptor> pipeline_descriptors_;
+  std::shared_ptr<SharedPipeline<WMT::RenderPipelineState>> primary_;
   mullion::mutex render_targets_mutex_;
   // the pixel shader made again when first needed: counting pipeline statistics, with its depth and stencil tests
   // after it (an occlusion query and the depth bounds test of a GPU without one), of coarse pixels (variable rate
@@ -681,8 +692,10 @@ protected:
   template <typename Info>
   WMT::Reference<WMT::RenderPipelineState>
   CreatePipeline(const Info &info, WMT::Reference<WMT::Error> &error,
-                 std::function<WMT::Reference<WMT::Function>()> statistics_geometry_shader = {}) {
-    auto pipeline = MetalPipeline(info, error);
+                 std::function<WMT::Reference<WMT::Function>()> statistics_geometry_shader = {},
+                 SharedPipeline<WMT::RenderPipelineState> *shared = nullptr) {
+    auto make = [&] { return MetalPipeline(info, error); };
+    auto pipeline = shared ? shared->Get(make) : make();
     if (!pipeline || replay::expected || (!rtv_mask && !dsv_mask && !pixel_shader && !statistics_geometry_shader))
       return pipeline;
     std::lock_guard<mullion::mutex> lock(render_targets_mutex_);
@@ -697,6 +710,16 @@ protected:
       descriptor.mesh = WMT::Function(info.mesh_function);
     }
     return pipeline;
+  }
+
+  // The archive key includes the sampler variant, but several other Metal states can live under it.
+  // Keep specializations, topology, counting and attachment variants out of this lookup.
+  template <typename Info>
+  WMT::Reference<WMT::RenderPipelineState>
+  CreatePrimaryPipeline(const Info &info, WMT::Reference<WMT::Error> &error) {
+    if (!specialized_on)
+      primary_ = device_->render_pipelines.Keep(archive_key);
+    return CreatePipeline(info, error, {}, primary_.get());
   }
 
   struct DepthStates {
@@ -1593,8 +1616,8 @@ public:
       specialized_on = *creating_specialized;
     else if (ref_ps.NumConstantBuffers && stream.desc_graphics.pRootSignature && root->PixelConstantsSlot != ~0u)
       specialize_signature = root;
-    Lean(*this, ids.pipeline, device_, stream, *root);
-    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | left_out | (view_count ? SM50_SHADER_FLAG_VIEW_INSTANCING : 0));
+    auto omitted = Lean(*this, ids.pipeline, device_, stream, *root);
+    common.flags = SM50_SHADER_FLAG(device_->GetShaderFlags() | omitted | (view_count ? SM50_SHADER_FLAG_VIEW_INSTANCING : 0));
     common.type = SM50_SHADER_COMMON;
     common.metal_version = device_->GetMetalVersion();
     common.simd_width = device_->GetSIMDWidth();
@@ -2031,13 +2054,13 @@ public:
         // Metal's compile of it on a compile thread, with its functions, as a plain pipeline's below
         deferred = std::make_shared<DeferredPipeline>([self = this, mesh_info, as_func, ms_func, ps_func]() {
           WMT::Reference<WMT::Error> error;
-          if (!(self->pso = self->CreatePipeline(mesh_info, error)))
+          if (!(self->pso = self->CreatePrimaryPipeline(mesh_info, error)))
             ERR("Failed to create mesh shader PSO of shaders ", self->name, ": ", error.description().getUTF8String());
           else
             self->mesh_grid_limit = self->pso.maxTotalThreadgroupsPerMeshGrid();
         });
-        device_->Defer(deferred, archive_key);
-      } else if (!(pso = CreatePipeline(mesh_info, err))) {
+        device_->Defer(deferred, *this);
+      } else if (!(pso = CreatePrimaryPipeline(mesh_info, err))) {
         ERR("Failed to create mesh shader PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({AS, MS, pDesc->PS});
         return E_FAIL;
@@ -2092,7 +2115,7 @@ public:
           for (auto &job : jobs)
             job();
         });
-        device_->Defer(deferred, archive_key);
+        device_->Defer(deferred, *this);
       }
     } else if (!tessellation) {
       if (prepass) {
@@ -2146,11 +2169,11 @@ public:
         // and the pipeline's destructor cancels or finishes the job before releasing its target.
         deferred = std::make_shared<DeferredPipeline>([self = this, info, vs_func, ps_func]() {
           WMT::Reference<WMT::Error> error;
-          if (!(self->pso = self->CreatePipeline(info, error)))
+          if (!(self->pso = self->CreatePrimaryPipeline(info, error)))
             ERR("Failed to create PSO of shaders ", self->name, ": ", error.description().getUTF8String());
         });
-        device_->Defer(deferred, archive_key);
-      } else if (!(pso = CreatePipeline(info, err))) {
+        device_->Defer(deferred, *this);
+      } else if (!(pso = CreatePrimaryPipeline(info, err))) {
         ERR("Failed to create PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->VS, pDesc->PS});
         return E_FAIL;
@@ -2274,7 +2297,7 @@ public:
       // every tessellated draw takes the mesh pipeline: its object stage runs the vertex and hull shaders, its mesh
       // stage tessellates and runs the domain shader
       auto make = [self = this, mesh_info, counting_info, drawn, counted](WMT::Reference<WMT::Error> &error) mutable {
-        if (!(self->pso = self->CreatePipeline(mesh_info, error)))
+        if (!(self->pso = self->CreatePrimaryPipeline(mesh_info, error)))
           return false;
         return !self->stream_output || bool(self->tessellation_counting = self->CreatePipeline(counting_info, error));
       };
@@ -2285,7 +2308,7 @@ public:
           if (!make(error))
             ERR("Failed to create tessellation PSO of shaders ", self->name, ": ", error.description().getUTF8String());
         });
-        device_->Defer(deferred, archive_key);
+        device_->Defer(deferred, *this);
       } else if (!make(err)) {
         ERR("Failed to create tessellation PSO of shaders ", name, ": ", err.description().getUTF8String());
         DumpShaders({pDesc->VS, pDesc->HS, pDesc->DS, pDesc->GS, pDesc->PS});
@@ -2551,12 +2574,51 @@ CreateGraphicsPipelineState(
   return E_OUTOFMEMORY;
 }
 
-Sha1Digest
+static Sha1Digest
 SamplerVariantKey(const Sha1Digest &pipeline, uint32_t left_out) {
+  if (!left_out)
+    return pipeline;
   Sha1HashState key;
   key.update(pipeline);
   key.update(left_out);
   return key.final();
+}
+
+SamplerVariant
+ChooseSamplerVariant(MTLD3D12Device *device, const Sha1Digest &pipeline, uint32_t inputs) {
+  auto variant = [&](uint32_t left_out) { return SamplerVariant{left_out, SamplerVariantKey(pipeline, left_out)}; };
+  const auto unused = device->UnusedSamplerEmulations();
+  const auto predicted = variant(unused & ~device->prior_sampler_emulations);
+  const auto eligible = unused | (MTLD3D12Device::kSamplerEmulations & ~inputs);
+  // prefer the known wider binary. on a miss, an earlier batch can still cover every sampler made so far.
+  // a cold compile keeps the prediction so later draws won't have to ask for another variant.
+  if (!device->prior_sampler_emulations || eligible == predicted.left_out || !device->KeepsArchive() ||
+      device->InArchive(predicted.key))
+    return predicted;
+  if (unused != predicted.left_out) {
+    auto current = variant(unused);
+    if (device->InArchive(current.key))
+      return current;
+  }
+  if (eligible != unused) {
+    auto compatible = variant(eligible);
+    if (device->InArchive(compatible.key))
+      return compatible;
+  }
+  // Replay can precede both the views and the samplers of an earlier batch. Each intermediate variant
+  // still covers the current bindings. Bound the number of index reads on a cold miss to 14 more:
+  // for larger histories only probe variants with a single extra emulation.
+  const auto pending = eligible ^ predicted.left_out;
+  const bool small = std::popcount(pending) <= 4;
+  for (auto bits = pending; bits; bits = small ? (bits - 1) & pending : bits & (bits - 1)) {
+    auto omitted = eligible & ~(small ? bits : 1u << std::countr_zero(bits));
+    if (omitted == predicted.left_out || omitted == unused)
+      continue;
+    auto next = variant(omitted);
+    if (device->InArchive(next.key))
+      return next;
+  }
+  return predicted;
 }
 
 bool
@@ -2594,14 +2656,21 @@ SingleInstanceCandidate(const PipelineStateStream &stream) {
   return index != DXBC_BLOB_NOT_FOUND && parser.GetBlobSize(index) >= 2048;
 }
 
-void
+uint32_t
 Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device, const PipelineStateStream &stream,
      const MTLD3D12RootSignature &signature) {
   // Even LateSamplers (volatile/bindless sampler heap) pipelines leave out unused sampler emulations;
   // command lists record late-sampler PSO patches and ResolveLateSamplers upgrades them at ExecuteCommandLists
   // if a sampler requiring an omitted emulation is created after recording.
-  pso.left_out = device->UnusedSamplerEmulations();
-  pso.archive_key = metal;
+  // Direct heap indexing needs no declared argument. Keep all its paths. The compiler and the archive
+  // still see the original variant flags, only the decision to rebuild on a new descriptor is narrower.
+  if (signature.ResourceHeapQword != ~0u)
+    pso.emulation_inputs |= MTLD3D12Device::kViewEmulations;
+  if (signature.SamplerHeapQword != ~0u)
+    pso.emulation_inputs |= MTLD3D12Device::kFilterEmulations;
+  auto variant = ChooseSamplerVariant(device, metal, pso.emulation_inputs);
+  pso.left_out = variant.left_out & pso.emulation_inputs;
+  pso.archive_key = variant.key;
   if (creating_specialized)
     pso.specialized_on = *creating_specialized;
   // a graphics pipeline whose pixel shader can read root constants may be specialized on them,
@@ -2611,12 +2680,10 @@ Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device
                                           : SingleInstanceCandidate(stream)))
     pso.specialize_signature = const_cast<MTLD3D12RootSignature *>(&signature);
   if (!pso.left_out && !pso.specialize_signature)
-    return;
-  if (pso.left_out)
-    pso.archive_key = SamplerVariantKey(metal, pso.left_out);
+    return variant.left_out;
   // only a draw or dispatch can request a different variant
   if (replay::expected)
-    return;
+    return variant.left_out;
   struct Owned : PipelineStateStream {
     std::deque<std::string> bytes;
     std::vector<std::shared_ptr<const std::string>> shaders;
@@ -2654,6 +2721,7 @@ Lean(MTLD3D12PipelineState &pso, const Sha1Digest &metal, MTLD3D12Device *device
   owned->locations.assign(views.pViewInstanceLocations, views.pViewInstanceLocations + views.ViewInstanceCount);
   views.pViewInstanceLocations = owned->locations.data();
   pso.lean = owned;
+  return variant.left_out;
 }
 
 std::shared_ptr<const std::string>

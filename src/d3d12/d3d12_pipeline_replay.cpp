@@ -423,7 +423,7 @@ struct Batch {
     for (size_t at; (at = next.fetch_add(1)) < keys.size();) {
       auto &key = keys[at];
       // a mark saves replay work only. the first draw still asks Metal and compiles on a miss
-      if (device->InArchive(key) || device->InArchive(SamplerVariantKey(key, device->UnusedSamplerEmulations()))) {
+      if (device->InArchive(key) || device->InArchive(ChooseSamplerVariant(device.ptr(), key).key)) {
         kept++;
         continue;
       }
@@ -499,7 +499,7 @@ Prebuild(MTLD3D12Device *device) try {
           stored.getBytes(&known, sizeof(known)) == sizeof(known))
         recorder.sampler_emulations = known & MTLD3D12Device::kSamplerEmulations;
     }
-    device->sampler_emulations |= recorder.sampler_emulations;
+    device->prior_sampler_emulations = recorder.sampler_emulations;
   }
   if (!first) {
     if (recorder.writer)
