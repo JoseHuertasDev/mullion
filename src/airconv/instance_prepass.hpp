@@ -1,5 +1,6 @@
 #pragma once
 
+#include "air_typed.hpp"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/VectorUtils.h"
@@ -260,16 +261,21 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
                             s("air.arg_type_align_size"), md(bytes), s("air.arg_type_name"), s(type),
                             s("air.arg_name"), s(name)});
   };
+  // AIR uses the pointed-to type to interpret air.struct_type_info. The vertex's LLVM arguments
+  // are opaque pointers, so rebuilding the signature from them loses its argument-buffer structs.
   SmallVector<Type *> types;
-  for (auto &a : fn->args())
-    types.push_back(a.getType());
   auto i32 = b.getInt32Ty(), i64 = b.getInt64Ty();
   if (producer)
-    types = {i64->getPointerTo(1), i32};
-  else
-    types.push_back(i32->getPointerTo(2));
+    types = {air::typed::Pointer(i64, 1), i32};
+  else {
+    auto signature = air::typed::Signature(fn);
+    if (!signature || air::typed::Lower(signature) != fn->getFunctionType())
+      return false;
+    types.append(signature->param_begin(), signature->param_end());
+    types.push_back(air::typed::Pointer(i32, 2));
+  }
   auto type = FunctionType::get(producer ? b.getVoidTy() : fn->getReturnType(), types, false);
-  auto next = Function::Create(type, fn->getLinkage(), "split", module);
+  auto next = air::typed::CreateFunction(type, fn->getLinkage(), "split", module);
   next->takeName(fn);
   next->splice(next->begin(), fn);
   b.SetInsertPoint(&*next->getEntryBlock().getFirstInsertionPt());

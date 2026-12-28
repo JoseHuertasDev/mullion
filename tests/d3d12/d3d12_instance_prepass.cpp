@@ -1,7 +1,8 @@
 // Draws read a stepped instance stream and a changing root argument. A closed list
-// must recompute them after a change of the stream and after a late sampler makes a
-// fuller pipeline necessary. Include direct draws on both sides of generic ones.
+// must recompute them after a change of the stream and a late sampler the shaders
+// don't use. Include direct draws on both sides of generic ones.
 #include "d3d12_test.hpp"
+#include "../../src/winemetal/winemetal.h"
 
 static const char hlsl[] = R"hlsl(
 cbuffer Constants : register(b0) { uint row, seed; };
@@ -116,8 +117,35 @@ main(int argc, char **argv) {
   for (unsigned i = 0; i < 80; i++)
     list->DrawIndexedInstanced(count, 1, 0, 0, 0);
   CHECK(submit(device.Get(), queue.Get(), list.Get()));
-  // Background compilation is optional. Allow the compiler to publish the pair.
-  Sleep(250);
+  // Correct pixels alone can come from the unsplit vertex shader even when the compiler rejects
+  // its argument buffer. In prepass mode wait for the producer to actually run before testing reuse.
+  char mode[16] = {};
+  GetEnvironmentVariableA("MULLION_D3D12_SINGLE_INSTANCE", mode, sizeof(mode));
+  auto winemetal = GetModuleHandleA("winemetal.dll");
+  if (sizeof(void *) == 8 && winemetal && !strcmp(mode, "prepass")) {
+    ((decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls"))();
+    auto totals = (decltype(&WMTDiagTakeCalls))GetProcAddress(winemetal, "WMTDiagTakeCalls");
+    WMTDiagCall calls[WMTUnixCallCount] = {};
+    totals(calls, WMTUnixCallCount);
+    bool ran = false;
+    const auto deadline = GetTickCount64() + 5000;
+    do {
+      Sleep(10);
+      CHECK(allocator->Reset());
+      CHECK(list->Reset(allocator.Get(), pso.Get()));
+      bind();
+      list->SetGraphicsRoot32BitConstants(0, 2, first, 0);
+      list->DrawIndexedInstanced(count, 1, 0, 0, 0);
+      CHECK(submit(device.Get(), queue.Get(), list.Get()));
+      totals(calls, WMTUnixCallCount);
+      for (auto &[number, ticks, name] : calls)
+        if (number && name && !strcmp(name, "MTLComputeCommandEncoder_encodeCommands"))
+          ran = true;
+    } while (!ran && GetTickCount64() < deadline);
+    expect(ran, "the instance kernel ran before testing the closed list");
+  } else {
+    Sleep(250);
+  }
   CHECK(allocator->Reset());
   CHECK(list->Reset(allocator.Get(), pso.Get()));
   bind();
