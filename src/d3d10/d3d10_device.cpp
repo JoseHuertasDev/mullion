@@ -157,12 +157,9 @@ MTLD3D10Device::IASetVertexBuffers(
     UINT StartSlot, UINT NumBuffers, ID3D10Buffer *const *ppVertexBuffers, const UINT *pStrides, const UINT *pOffsets
 ) {
   ID3D11Buffer *d3d11_buffers[D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
-  const UINT slots = GetFeatureLevel() >= D3D10_FEATURE_LEVEL_10_1 ? D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT
-                                                                : D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
-  // as Wine: a range that starts past the slots is dropped, and one that runs past them keeps what fits
-  if (StartSlot >= slots)
+  NumBuffers = d3d11_device_->vertex_inputs.BoundCount(StartSlot, NumBuffers);
+  if (!NumBuffers)
     return;
-  NumBuffers = std::min(NumBuffers, slots - StartSlot);
 
   for (unsigned i = 0; i < NumBuffers; i++)
     d3d11_buffers[i] = ppVertexBuffers ? GetD3D11Interface<MTLD3D10Buffer>(ppVertexBuffers[i]) : nullptr;
@@ -380,10 +377,8 @@ void STDMETHODCALLTYPE
 MTLD3D10Device::IAGetVertexBuffers(
     UINT StartSlot, UINT NumBuffers, ID3D10Buffer **ppVertexBuffers, UINT *pStrides, UINT *pOffsets
 ) {
-  // D3D11 answers its slots, and those past them are null with stride and offset 0, as D3D11 answers them
-  constexpr UINT slots = D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
-  const UINT there = StartSlot < slots ? std::min(NumBuffers, slots - StartSlot) : 0;
-  ID3D11Buffer *d3d11_buffers[slots];
+  const UINT there = d3d11_device_->vertex_inputs.BoundCount(StartSlot, NumBuffers);
+  ID3D11Buffer *d3d11_buffers[D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
   d3d11_context_->IAGetVertexBuffers(StartSlot, there, ppVertexBuffers ? d3d11_buffers : nullptr, pStrides, pOffsets);
   for (UINT i = 0; i < NumBuffers; i++) {
     if (ppVertexBuffers) {
@@ -665,7 +660,7 @@ MTLD3D10Device::CreateGeometryShaderWithStreamOutput(
     UINT NumEntries, UINT OutputStreamStride, ID3D10GeometryShader **ppGeometryShader
 ) {
   InitReturnPtr(ppGeometryShader);
-  if (NumEntries && !pSODeclaration)
+  if (!pSODeclaration != !NumEntries)
     return E_INVALIDARG;
   // a declaration whose entries are all on slot 0, the one case that takes the stride: "only used when the output slot
   // is 0 for all entries", and Windows refuses one otherwise (Wine's test_stream_output)
@@ -684,8 +679,8 @@ MTLD3D10Device::CreateGeometryShaderWithStreamOutput(
         // Direct3D 10 has one stream, which is rasterized while a pixel shader or the depth test takes it
         // ("Stream-Output Stage"). the stride is "only used when the output slot is 0 for all entries"; each of several
         // slots has its one element's
-        pShaderBytecode, BytecodeLength, entries.data(), entries.size(), &OutputStreamStride, one_slot, 0, nullptr,
-        shader
+        pShaderBytecode, BytecodeLength, entries.data(), entries.size(), one_slot ? &OutputStreamStride : nullptr,
+        one_slot ? 1u : 0u, 0, nullptr, shader
     );
   });
 }

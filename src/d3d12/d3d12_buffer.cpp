@@ -38,7 +38,6 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
   bool reserved_ = false;
   // a Metal buffer of its own over the application's memory (MTLD3D12Device::ImportedBuffer)
   bool imported_ = false;
-  // the heap a placed buffer is on, which it keeps: the heap's residency is the buffer's
   // ("A placed resource object holds a reference on the heap it is created on", ID3D12Device::CreateHeap)
   Com<MTLD3D12Heap, false> heap_;
   MTLD3D12Device::PooledBufferLease pool_lease_;
@@ -48,6 +47,11 @@ class MTLD3D12Buffer : public MTLD3D12Pageable<MTLD3D12Resource> {
 
 public:
   MTLD3D12Buffer(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
+
+  uint64_t
+  EvictedBytes() const override {
+    return residency_bytes_ && residency_ref_.load(std::memory_order_acquire) == 0 ? residency_bytes_ : 0;
+  }
 
   void
   SetResidencyState(bool resident) override {
@@ -122,8 +126,6 @@ public:
 
     const bool create_not_resident = !pHeap && !Reserved && (HeapFlags & D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT);
     Flags<BufferAllocationFlag> flags;
-    if (create_not_resident)
-      flags.set(BufferAllocationFlag::CreateNotResident);
     if (Reserved)
       buffer->rename(buffer->allocate(flags, device_->GetSparsePageSize()));
     else if (memory)
@@ -171,7 +173,7 @@ public:
         device_->resource_stats.evicted_bytes.fetch_add(int64_t(residency_bytes_), std::memory_order_relaxed);
       }
     }
-    device_->RegisterResidencyAndVA(buffer->current());
+    device_->RegisterResidencyAndVA(buffer->current(), !create_not_resident && !pool_lease_);
     if ((imported_ = pHeap && pHeap->memory))
       device_->ImportedBuffer(true);
 
@@ -207,7 +209,7 @@ public:
             device->ReleasePooledBuffer(std::move(lease));
             return;
           }
-          if (!was_evicted && !buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap))
+          if (!was_evicted)
             device->UnregisterResidency(buffer->current()->buffer());
         }
     );
@@ -538,7 +540,7 @@ MTLD3D12Device::AcquirePooledBuffer(
   uint64_t created_slab_size = 0;
 
   if (!range) {
-    if (!slab_size_to_create || memory::Short(GetMTLDevice()))
+    if (!slab_size_to_create || memory::Governing())
       return nullptr;
     if (memory::LimitApplies() && !memory::AdmitBytes(GetMTLDevice(), slab_size_to_create))
       return nullptr;

@@ -1,9 +1,7 @@
 # a scalar constant-buffer load has no lowering
 --- a/src/airconv/dxil_converter.cpp
 +++ b/src/airconv/dxil_converter.cpp
-@@ -2752,26 +2752,6 @@
-           break;
-         }
+@@ -3437,36 +3437,2 @@
        });
 -      break;
 -    }
@@ -12,19 +10,31 @@
 -      // bound size it reads 0 (D3D11.3 7.5): from a row of zeros instead, as LoadConstantBuffer does
 -      auto &buffer = *handles[a(1)].cbuffer;
 -      auto offset = ir.CreateZExt(a(2), ir.getInt64Ty());
--      auto space = buffer.Pointer->getType()->getPointerAddressSpace();
--      Value *pointer = ir.CreateGEP(
--          ir.getInt8Ty(), ir.CreatePointerCast(buffer.Pointer, ir.getInt8Ty()->getPointerTo(space)), offset
--      );
+-      auto *invariant = MDNode::get(ctx.llvm, {});
+-      if (buffer.Fields) {
+-        // root constants are read through their whole 64-bit fields, as LoadConstantBuffer reads them
+-        auto at = ir.CreateGEP(
+-            ir.getInt8Ty(), buffer.Pointer,
+-            ir.CreateAnd(offset, ir.getInt64(~7ull))
+-        );
+-        auto *field_load = ir.CreateLoad(ir.getInt64Ty(), at);
+-        field_load->setMetadata(LLVMContext::MD_invariant_load, invariant);
+-        Value *field = field_load;
+-        auto bits = ty->getPrimitiveSizeInBits().getFixedValue();
+-        field = ir.CreateTrunc(ir.CreateLShr(field, ir.CreateShl(ir.CreateAnd(offset, ir.getInt64(7)), 3)), ir.getIntNTy(bits));
+-        ret = ir.CreateBitCast(field, ty);
+-        break;
+-      }
+-      Value *pointer = ir.CreateGEP(ir.getInt8Ty(), buffer.Pointer, offset);
 -      if (buffer.Metadata) {
--        auto end = ir.CreateAdd(offset, ir.getInt64(ctx.module.getDataLayout().getTypeStoreSize(ty).getFixedSize()));
--        auto zero = ir.CreatePointerCast(dxbc.ZeroRow(), ir.getInt8Ty()->getPointerTo(space));
+-        auto end = ir.CreateAdd(offset, ir.getInt64(ctx.module.getDataLayout().getTypeStoreSize(ty).getFixedValue()));
+-        auto zero = ir.CreatePointerCast(dxbc.ZeroRow(), buffer.Pointer->getType());
 -        pointer = ir.CreateSelect(ir.CreateICmpULE(end, buffer.Metadata), pointer, zero);
 -      }
--      ret = ir.CreateAlignedLoad(
--          ty, ir.CreatePointerCast(pointer, ty->getPointerTo(space)),
+-      auto *cb_load = ir.CreateAlignedLoad(
+-          ty, pointer,
 -          std::min(Align(constant(a(3))), getKnownAlignment(buffer.Pointer, ctx.module.getDataLayout()))
 -      );
+-      cb_load->setMetadata(LLVMContext::MD_invariant_load, invariant);
+-      ret = cb_load;
        break;
-     }
-     case CBufferLoadLegacy: {

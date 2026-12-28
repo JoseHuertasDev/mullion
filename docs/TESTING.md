@@ -43,6 +43,33 @@ type.
 **2.3 Build first, then run.** Building and installing finish before tests run, and nothing replaces the libraries under
 test while they run. A test that loads a library from a build in progress shows nothing about either build.
 
+**2.4 Build a pull request for local draws.** For an open pull request from this repository to `main`, CI can
+build the exact head and the result of merging it into the current `main`. Both use the same Mac and Clang 23,
+with assertions, NVAPI and NGX enabled. Set `pr` and fetch both commits before running these commands.
+
+```sh
+repo=dttdrv/mullion
+head=$(gh pr view "$pr" --repo "$repo" --json headRefOid --jq .headRefOid) || exit 1
+base=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha) || exit 1
+tree=$(git merge-tree --write-tree "$base" "$head") || exit 1
+request="$pr $head $base $tree"
+gh workflow run ci.yml --repo "$repo" --ref main -f smoke="$request"
+```
+
+Check that the dispatch succeeded at `$base`. Set `run` and `attempt` to its run ID and attempt number.
+Download its `smoke-<run>-<attempt>` archive, compare its SHA-256 with GitHub's artifact digest and
+extract it to an empty `$directory`. From the reviewed workflow checkout verify both builds before using either.
+
+```sh
+bash .github/smoke.sh verify "$directory" "$request" "$base $run $attempt"
+```
+
+Each `source` file lists the commit, tree and parents. The integration commit exists only in this run.
+Use `--build "$directory/head" --build "$programs"` with `tests/run.py`, then repeat with
+`"$directory/integration"` first. The second build supplies separately verified test programs.
+Run the same cases with `--fresh` on both GPU families. Check both tips again before reporting the result.
+This dispatch builds the libraries only. Leave the input empty for normal CI.
+
 ## 3. A clean environment
 
 Tests run in a Wine installation and a Wine prefix used for nothing else. Both start without other graphics libraries or
@@ -51,18 +78,20 @@ installed into the Wine installation as well as the prefix, so a fresh prefix al
 `tests/run.py` installs the build's libraries into the Wine it is given before it runs anything (`--no-install` leaves
 that Wine as it is), and makes the prefix when it is missing (`--prefix`, by default `tests-prefix` in the build).
 
-An arm64 Wine runs Windows programs on macOS only with the 4KB-page entitlement, which a Wine built and signed ad hoc
-cannot have: macOS ends such a Wine's processes. The tests then run in a signed Wine of another product, such as
-CrossOver's or MetalSharp's, without changing its files: `tests/run.py --clone` copies the Wine once, with the whole app
-bundle it is in (macOS honours the entitlement only in the bundle whose provisioning profile grants it) and each of its
-binaries' signatures, and installs the build into the copy (in `tests-wine` of the first build, or the directory
-`--clone` names). A Wine that keeps its Direct3D libraries apart from `lib/wine` (MetalSharp's
-`lib/mullion`, CrossOver's `lib/dxmt`) has the build installed there too, since it loads them from there.
+Use [stock ARM64 Wine](../README.md) with its signed loader and matching provisioning profile. Building the DLLs
+and running host checks do not require a working Wine loader. A successful build alone says nothing about whether
+Wine starts or which DLLs it loads. Use `tests/run.py --clone` to install into a separate copy.
 
-What needs no such Wine still runs without one. An x86_64 Wine runs under Rosetta with no entitlement, and runs an
-x86_64 build's tests (`build-win64.txt`). A test program of an architecture the Wine does not run (an arm64 build's in
-an x86_64 Wine, x86_64 programs in an arm64 Wine without FEX) is not run, and the tests of the host's own still run when
-macOS ends the Wine: the run lists each test it did not run, with why, apart from its results.
+Build with [build-arm64ec.txt](../build-arm64ec.txt). Native ARM64 programs load the ARM64 view of the DLLs.
+For an x64 program, Wine needs an emulator such as FEX and loads the ARM64EC view of those same DLLs.
+
+For x86, build the [32-bit DLLs](../README.md#building) with `-Denable_tests=true` as well. Install both architectures
+from the same revision into one archive. Run `install.sh` on an isolated Wine and prefix with an x86 emulator.
+Use `tests/run.py --build build-win32 --wine "$WINE_ROOT" --prefix "$WINEPREFIX" --no-install --fresh` with
+the desired test names. The i386 build relies on the existing ARM64 Unix bridge in that Wine.
+The runner reads emulators from `HKLM\Software\Microsoft\Wow64` in the 64-bit registry. Check the loaded
+modules with `WINEDEBUG=-all,+loaddll` and report which path ran.
+A host check cannot cover a Windows test the runner skipped.
 
 A result is traced to the source that produced it by what the pull request states, since the runner does not record what
 it loaded yet: the source revision and any local changes, the build options, the Wine version, and for each test
@@ -83,6 +112,10 @@ the machines the Wine runs into the prefix: from `--compilers <directory>` when 
 or else from the first build's `tests-compilers` and a Wine's own `share/wine/shadercompilers`, for what the prefix
 lacks. A test whose compiler the prefix lacks for its architecture is listed as not run, with the compiler it needs;
 Wine's own `d3dcompiler_47` does not count, as it compiles fewer of the tests' shaders.
+
+Run arm64 and x64 tests separately. They share `system32`. The ARM64X `d3dcompiler_47.dll` works for both, but
+`dxcompiler.dll` and its validator `dxil.dll` must match the test program. With `--compilers`, each run installs
+the pair it needs.
 
 The LLVM IR Mullion generates passes the LLVM verifier before it is optimized or compiled for Metal ([CODE.md
 4.1](CODE.md#4-shaders)): the converter runs the verifier itself on every module it makes. A failure that follows
@@ -156,6 +189,31 @@ lacks is a skip. Support that the API version, feature level or reported tier re
 missing, the test fails. A capability Mullion reports and then fails to provide is a failure as well, and a support
 check does not hide it.
 
+### Checking a shared draw
+
+For a change to [`AppendDirectDraw`](ARCHITECTURE.md#following-a-draw), start with one run that reaches the
+shared code through both recorders. Use an ARM64X build with all four APIs and their tests built.
+
+```sh
+tests/run.py --build build --wine "$WINE_ROOT" --clone --exact \
+    d3d9_draw_contract d3d10_draw d3d11_default_updates d3d12_instances d3d12_steady
+```
+
+The [Direct3D 9 test](../tests/d3d9/d3d9_draw_contract.cpp) checks what a draw accepts and the state it leaves
+behind. [Direct3D 10](../tests/d3d10/d3d10_draw.cpp) checks which vertices and instances reach the shader.
+[`d3d11_default_updates`](../tests/d3d11/d3d11_default_updates.cpp) reads the pixels drawn after a buffer
+changes. [`d3d12_instances`](../tests/d3d12/d3d12_instances.cpp) checks direct, bundled and indirect draws
+against the expected inputs. [`d3d12_steady`](../tests/d3d12/d3d12_steady.cpp) checks frame zero against
+the scene and later frames against frame zero. A stable wrong picture fails too.
+
+These are starting cases. For a change to how offsets and draws share a record, also exercise the last allocation
+in a block and a draw that crosses into the next block. Check the bound data and the pixels in both cases.
+An input test alone can miss this path. [`d3d11_ia_draws`](../tests/d3d11/d3d11_ia_draws.cpp) checks the
+values by stream output and disables rasterization on Direct3D 11.
+Use a [failing control](#7-failing-controls-and-repeats) to show that a wrong offset is detected. Cover the
+[affected ABIs](#2-building-the-tests), [queues](#8-gpu-families) and validation runs separately. The
+`ExecuteIndirect` caveat in 6.1 applies to the Direct3D 12 cases here.
+
 ## 7. Failing controls and repeats
 
 **7.1 A control fails for the defect.** A failing control runs the same test with the same expectations on the code
@@ -181,10 +239,14 @@ on that GPU.
 
 ## 9. Conformance, coverage and faults
 
-**9.1 Known failures stay failures.** A known failure is listed with its test and case, its configuration, what it
-reported, its cause and the issue that tracks it: `tests/known.txt` has a line for each, `<family> <test> <what it said>
--- <cause>`, where a failure says how many results were wrong and gives a digest of them. `--known` names another list,
-and `--record` writes a run's own in that form. A run compares its results with that list. A changed report from a
+**9.1 Known failures stay failures.** The [runner](../tests/run.py) compares ordinary runs with
+[`tests/known.txt`](../tests/known.txt). With `--validate` or `--validate-shaders` it looks for
+`tests/known-validated.txt`. A missing default list counts as empty, so every failure or skip is new. Use
+`--known` to select another existing list.
+
+List each known failure with its test and case, configuration, diagnostic, cause and tracking issue. Each line
+has the form `<family> <test> <what it said> -- <cause>`. A failure gives the number of wrong results and a digest
+of them. `--record` writes a complete run's results in this form. A changed report from a
 listed test, a new failure, an unexpected pass and a missing result each show as a difference. A change that fixes a
 listed failure removes it. A crash, a timeout or a test that stopped early is never a known failure, since it hides the
 cases after it. The list compared against is an identified, reviewed baseline, and a change to it, or to an expected
@@ -198,6 +260,8 @@ its build (`--wine-source`, `--wine-build`) and vkd3d-proton's from a checkout (
 function in a process of its own, and prints every verdict that differs from the one `tests/conformance` records.
 `--update` records the run, and `--conformance-family` runs the suites as an older GPU family. Each upstream check keeps
 its own result, a test that ran only partly is reported as partial, and an absent or empty suite fails the run.
+Wine splits Direct3D 9 across several files. Include the entry point when selecting a function, for example
+`--only wine-d3d9:device/test_reset` or `--only wine-d3d9:d3d9ex/test_reset`. They exercise different devices.
 
 **9.3 Coverage and fault scores are measurements, not proof.** Coverage states what was counted and what it was counted
 against. A deliberate fault is caught only when a test gives the wrong answer the fault causes. Faults that survive, do
@@ -221,39 +285,43 @@ count of wrong results (`d3d11_fullscreen` aside), which puts those failures in 
 or what both share, not Mullion's D3D11. That DXVK reaches Metal through `winemetal.dll` as Mullion does, so a fault
 of the bridge would show in both; D3D12 needs a lane of its own (VKD3D-Proton, D3DMetal).
 
-**9.6 D3DMetal, case by case.** `tests/compare/compare.py` runs the cases of `tests/compare/compare.cpp` on Mullion in
-a Wine and on Apple's D3DMetal, which [d3dmetal-native](https://github.com/utmapp/d3dmetal-native) loads into an
-ordinary macOS process, and prints what differs: the HRESULT of a step, a value the case asked for (a feature, a
-format's support) and the bytes it read back, located to the texel. The program is one source built twice, for Windows
-and, when `-Dd3dmetal_native` names a d3dmetal-native source tree, for macOS with that project's headers, as D3DMetal's
-COM methods take the Microsoft x64 calling convention and a 16-bit `WCHAR`. D3DMetal is x86_64 only, so the comparison
-needs an x86_64 build and Wine. `--d3dmetal` names the Game Porting Toolkit's `D3DMetal.framework`, loaded as it ships.
-The cases' shaders are compiled once, by Microsoft's compilers in the Wine (`--compilers`, as for `run.py`), and both
-sides run the same bytes through each front end.
-D3DMetal answers no timestamp query, so the GPU time of both sides comes from Metal: `tests/compare/metal_spy.c`, loaded
-into both processes, records when the GPU started and finished each command buffer they commit, how many encoders the
-process ended and how much memory Metal had allocated for it. Neither side is the
-reference; the specification is. Where a case can, it judges each texel it read back by the specification's rules
-(`tests/compare/judge.hpp` for arithmetic, the suite's `clear_values.hpp` for clears), and the run sorts each difference
-by that verdict: Mullion outside the specification where D3DMetal is within it, both outside it (a shared bug, or a
-wrong reference), D3DMetal outside it, both within it with different bytes, or open, where the specification does not
-decide or the case has no reference. Generated cases take their domains from the same references: every format each
-implementation offers for a render-target or UAV clear, against every value `clear_values.hpp` tries. A difference read
-and found allowed goes in `tests/compare/settled.json` with the rule that allows it. The run fails on any other Mullion
-deviation, shared deviation, open difference, failed step or value, and on a law, such as a round trip that returns its
-input, that does not hold on Mullion; D3DMetal's own deviations, differences the specification allows and
-capabilities are reported and pass.
+**9.6 Historical D3DMetal comparisons.** The comparison in `tests/compare` required an x86_64 macOS executable
+for D3DMetal's calling convention. The ARM64X build does not produce that executable. Keep those results separate
+from measurements on ARM64 Wine.
 
 ## 10. Performance
 
-A performance run starts from the work the change removes ([CODE.md 5.1](CODE.md#5-performance)) and compares the same
-source with and without the change, after both have shown correct output: `tests/perf/perf_probe.py run` measures a
-build's scenes into a file, `compare` sets two such files side by side, and `tests/run.py --benchmark` runs the
-benchmarks the tests declare. Inputs, build options, the machine's load, shader compilers, cache state and warm-up match
-between the two, and runs alternate between them. Timed runs have validation off, record any other diagnostics that were
-on, and last long enough to measure the effect claimed. Every repetition is kept, with CPU submission time, GPU time and
-total time reported separately, along with the number of runs, their spread and their slowest cases. Shader compilation
-and steady execution are measured separately. A run excluded from the result stays in the report with its reason.
+Start with the work the change removes ([CODE.md 5.1](CODE.md#5-performance)) and the time the player waits for.
+A faster draw call can leave a frame unchanged. For example, reducing a frame from 10 ms to 9 ms gives a
+speedup of 10 / 9 or about 1.11×. A tenfold speedup of that frame would have to save 9 ms. Work that
+overlaps the GPU may save less elapsed time than it saves CPU time.
+
+**Measure the same work.** Compare release builds from the same source with and without the change. Verify the
+loaded DLLs and native bridge. Match the Wine build, emulator settings, Mac, power source, resolution, frame
+limit, upscaling and frame generation. Keep other GPU jobs and builds out of timed runs. Alternate builds and
+start each repetition in a fresh process. Separate cold launches, shader compilation and steady play.
+
+**Check the output first.** Match the scene and camera route, shader compilers, cache state and warm-up.
+Check the draw counts or scene markers at both ends, read back the result and inspect errors in the log.
+For flicker, check consecutive frames, including a change in the expected picture. For a claim about what the
+player sees, capture the [actual window](../CONTRIBUTING.md#1-reporting-a-problem). A
+[Metal capture](DEBUGGING.md#5-capture-a-metal-frame) shows the commands and resources. Run validation and
+[profiling](DEBUGGING.md#7-read-a-hang-or-a-slow-frame) separately. On Direct3D 12, `MULLION_DIAG=profile`,
+GPU record checks and encoder tracing each disable parallel encoding in the
+[queue](../src/d3d12/d3d12_command_queue.cpp).
+
+**Time the complete run.** For a fixed number of frames, finish the warm-up before starting the clock.
+Keep the usual number of frames in flight and time through completion of the last frame. Adding a wait after
+every frame serializes a pipeline that would otherwise overlap frames. Divide the baseline elapsed time by
+the changed build's elapsed time for the same work. Keep CPU recording time, process CPU time, GPU time and
+elapsed time separate. They can overlap. A fence confirms completion of work on a queue. Use presentation
+timestamps for the times frames reached the screen.
+
+`tests/run.py --benchmark` runs the registered benchmarks. `tests/perf/perf_probe.py run` measures individual
+scenes and `compare` reads the saved results. Keep each launch's output, the median and range, the slowest
+stretch and the reason for any exclusion. Compare repeated runs of the unchanged build first. A difference
+within that spread is inconclusive. Report a result for the workload measured. For a shared change, include
+the other callers and a scene that leaves the changed path idle.
 
 ## 11. What a pull request reports
 

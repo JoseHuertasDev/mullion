@@ -44,35 +44,37 @@ struct ShaderResourceViewInfo {
   bool compared = false; // therefore we use depth texture!
 
   uint32_t structure_stride = 0;
-  uint32_t arg_index;
-  uint32_t arg_metadata_index;
+  uint32_t arg_index = 0;
+  uint32_t arg_metadata_index = 0;
 };
 struct UnorderedAccessViewInfo {
   ResourceRange range;
   shader::common::ScalerDataType scaler_type;
   shader::common::ResourceType resource_type;
   bool read = false;
+  bool loaded = false; // read by other than an atomic
   bool written = false;
   bool global_coherent = false;
   bool rasterizer_order = false;
   bool with_counter = false;
 
   uint32_t structure_stride = 0;
-  uint32_t arg_index;
-  uint32_t arg_metadata_index;
-  uint32_t arg_counter_index;
+  uint32_t arg_index = 0;
+  uint32_t arg_metadata_index = 0;
+  uint32_t arg_counter_index = 0;
 };
 struct ConstantBufferInfo {
   ResourceRange range;
   uint32_t size_in_vec4;
-  uint32_t arg_index;
-  uint32_t arg_metadata_index;
+  uint32_t first_row = SM50_CONSTANT_BUFFER_ROWS;
+  uint32_t arg_index = 0;
+  uint32_t arg_metadata_index = 0;
 };
 struct SamplerInfo {
   ResourceRange range;
-  uint32_t arg_index;
-  uint32_t arg_cube_index;
-  uint32_t arg_metadata_index;
+  uint32_t arg_index = 0;
+  uint32_t arg_cube_index = 0;
+  uint32_t arg_metadata_index = 0;
 };
 
 struct ThreadgroupBufferInfo {
@@ -157,7 +159,7 @@ alloca_registers(llvm::IRBuilder<> &builder, llvm::Type *ints, llvm::Type *float
   file.ptr_int4 = builder.CreateAlloca(file.type_int4);
   if (zero)
     builder.CreateStore(llvm::ConstantAggregateZero::get(file.type_int4), file.ptr_int4);
-  file.ptr_float4 = builder.CreateBitCast(file.ptr_int4, file.type_float4->getPointerTo());
+  file.ptr_float4 = file.ptr_int4;
   return file;
 }
 
@@ -197,8 +199,8 @@ struct barycentrics_descriptor {
 };
 
 struct io_binding_map {
-  llvm::GlobalVariable *icb = nullptr;
-  llvm::Value *icb_float = nullptr;
+  llvm::Value *icb = nullptr;
+  llvm::ArrayType *icb_type = nullptr;
   std::unordered_map<uint32_t, std::pair<uint32_t, llvm::GlobalVariable *>>
     tgsm_map{};
   std::unordered_map<uint32_t, interpolant_descriptor> interpolant_map{};
@@ -263,7 +265,6 @@ struct io_binding_map {
   llvm::Value *instance_id_with_base = nullptr;
   llvm::Value *base_vertex_id = nullptr;
   llvm::Value *base_instance_id = nullptr;
-  llvm::Value *vertex_buffer_table = nullptr;
   // Input elements in the same slot share the binding, even with different offsets or step rates.
   struct VertexBufferEntry {
     llvm::Value *base, *stride, *length;
@@ -334,9 +335,13 @@ void store_at_vec4_array_masked(
   context ctx, llvm::ArrayType *array_type, llvm::Value *array, pvalue index, pvalue maybe_vec4, uint32_t mask
 );
 
+// where in the pixel a position is, which Metal gives at the center alone: the sample of the index, or the centroid of
+// the coverage, that the function's argument `place_at` has
+enum class PositionPlace { center, sample, centroid };
+
 IREffect init_input_reg(
   uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask,
-  bool fix_w_component = false, uint32_t sample_index_at = ~0u
+  bool fix_w_component = false, PositionPlace place = PositionPlace::center, uint32_t place_at = ~0u
 );
 
 IREffect init_input_reg_with_interpolation(
@@ -362,9 +367,6 @@ pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element, std::array
 
 IRStep
 pop_output_view_index(uint32_t from_reg, uint32_t mask, uint32_t to_element, bool viewport);
-
-IRStep
-pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element);
 
 IRStep
 pop_output_reg_sanitize_pos(uint32_t from_reg, uint32_t mask, uint32_t to_element);
@@ -460,7 +462,6 @@ struct SignatureContext {
   bool pull_centroids;
   // barycentrics come in SM50_BARYCENTRIC_ROWS
   bool barycentric_rows = false;
-  uint32_t unorm_output_reg_mask;
   // it is considered optional (as a hint)
   air::MTLPixelFormat pixel_formats[8];
 
@@ -477,8 +478,7 @@ struct SignatureContext {
       disable_depth_output(false),
       skip_vertex_output(false),
       pull_mode_reg_mask(0),
-      pull_centroids(false),
-      unorm_output_reg_mask(0) {
+      pull_centroids(false) {
     memset(pixel_formats, 0, sizeof(pixel_formats));
   };
 };
@@ -557,6 +557,7 @@ public:
   /* for domain shader, it refers to patch constant input count */
   uint32_t max_input_register = 0;
   uint32_t max_output_register = 0;
+  bool vertex_id = false;
   uint32_t pso_valid_output_reg_mask = 0;
   uint32_t max_patch_constant_output_register = 0;
   std::vector<MTL_SM50_SHADER_ARGUMENT> args_reflection_cbuffer;
@@ -566,6 +567,8 @@ public:
   // dispatch comes in parts (MTL_SHADER_REFLECTION::GroupsWorkTogether), each part's groups numbered from the
   // stage-in grid's origin
   bool groups_work_together = false;
+  // one of them whose loop also has a group barrier (MTL_SHADER_REFLECTION::GroupsStateAcrossBarrier)
+  bool groups_meet_in_loop = false;
   // a shader with 64-bit atomics on resources that take locks, which wait for the threadgroups that hold them: its
   // dispatch comes in parts too (MTL_SHADER_REFLECTION::DeviceAtomics64), but where each is a `native_extreme`
   // (device_atomics64_native) on a GPU that has those
@@ -666,8 +669,6 @@ public:
   // its vertex and primitive limits, whether it outputs lines, and the payload's size (an amplification shader's too)
   uint32_t mesh_max_vertices = 0, mesh_max_primitives = 0, payload_size = 0;
   bool mesh_lines = false;
-  // whether it writes resources (UAVs), which a group run more than once would write again
-  bool writes_resources = false;
 
   BasicBlock *entry() const {
     return bbs.front().get();
@@ -713,7 +714,7 @@ private:
   llvm::Value *lane_ = nullptr, *leader_ = nullptr, *leads_ = nullptr, *wide_ = nullptr, *high_ = nullptr;
   llvm::AllocaInst *discarded_ = nullptr, *pixel_discarded_ = nullptr;
   llvm::Instruction *discard_ = nullptr;
-  llvm::BranchInst *discard_branch_ = nullptr;
+  llvm::CondBrInst *discard_branch_ = nullptr;
   llvm::IRBuilder<> *builder_ = nullptr;
   llvm::Value *fine_index(llvm::Value *x, llvm::Value *y);
 };
@@ -762,8 +763,8 @@ std::vector<std::unique_ptr<BasicBlock>> read_control_flow(
 
 uint32_t next_pow2(uint32_t x);
 
-// the payload a hull shader's object threadgroup leaves: with `groups`, with the groups of workloads too
-size_t estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group, bool groups = false);
+// the payload a hull shader's object threadgroup leaves, at most
+size_t estimate_payload_size(SM50ShaderInternal *pHullStage, float factor, uint32_t patch_per_group);
 // what stream output adds to a tessellated draw's payload (tessellation_payload_type): the object threadgroup's group
 // and a qword a stream
 constexpr size_t stream_output_payload_size = sizeof(uint32_t) * 9;
@@ -786,24 +787,15 @@ bool tessellation_geometry(SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs);
 std::pair<uint32_t, uint32_t>
 mesh_threadgroups_per_workload(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int);
 
-// the most vertices and primitives of a group of workloads that one mesh threadgroup takes (tessellation_group_size),
-// or 0 where each workload takes its own (air_tessellation.metal's tess_output)
-uint32_t tessellation_group_limit(
-    SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
-);
+// whether each mesh threadgroup makes a part of a patch from the patch's factors (air_tessellation.metal's tess_part),
+// not a workload the object stage wrote
+bool tessellation_parts(SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int);
 
-// whether a pipeline's patches whose factors all have the same points are drawn from the device's templates, whose
-// meshlets have at most these vertices and triangles (air_tessellation.metal's tess_template)
-constexpr uint32_t tessellation_template_vertices = 128, tessellation_template_primitives = 256;
-bool tessellation_templates(
-    SM50ShaderInternal *pHullStage, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t factor_int
-);
-
-// the payload's fields where stream output keeps its own (tessellation_payload_type's `so`): there are no groups then
+// the payload's fields where stream output keeps its own (tessellation_payload_type's `so`): there are no parts then
 enum { kTessellationPayloadGroup = 6, kTessellationPayloadBefore = 7 };
 llvm::StructType *tessellation_payload_type(
     SM50ShaderInternal *pHullStage, uint32_t factor_int, air::AirType &types, llvm::LLVMContext &context,
-    uint32_t group_limit = 0, bool so = false
+    bool parts = false, bool so = false
 );
 
 // a geometry shader that passes each primitive the tessellator makes on as the domain shader outputs it, for stream
@@ -822,7 +814,7 @@ uint32_t stream_output_input(air::FunctionSignatureBuilder &signature, llvm::LLV
 
 llvm::Value *setup_domain_stage(
     SM50ShaderInternal *pDomainStage, SM50ShaderInternal *pHullStage, llvm::StructType *payload_type,
-    llvm::Value *payload_argument, llvm::Value *workload_index, struct context &ctx
+    llvm::Value *payload, llvm::Value *workload_index, struct context &ctx
 );
 
 llvm::Value *domain_location(llvm::Value *location, llvm::IRBuilder<> &builder, llvm::air::AIRBuilder &air);
@@ -883,14 +875,17 @@ void setup_temp_register(
   air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
 );
 
+llvm::Value *
+shader_variable(
+    llvm::air::AIRBuilder &air, llvm::Function &entry, llvm::Constant *initial, llvm::StringRef name, bool constant
+);
+
 void setup_immediate_constant_buffer(
-  const ShaderInfo *shader_info, io_binding_map &resource_map,
-  air::AirType &types, llvm::Module &module, llvm::IRBuilder<> &builder
+  const ShaderInfo *shader_info, io_binding_map &resource_map, llvm::air::AIRBuilder &air
 );
 
 llvm::Error convert_null_geometry_shader(
-  const SM50ShaderInternal *pVertexStage, const char *name, llvm::LLVMContext &context, llvm::Module &module,
-  bool direct
+  const char *name, llvm::LLVMContext &context, llvm::Module &module, uint32_t payload_size
 );
 llvm::Error convert_pass_through_geometry_shader(
   const SM50ShaderInternal *pVertexStage, const char *name, llvm::LLVMContext &context, llvm::Module &module,
@@ -998,7 +993,7 @@ struct ConservativeTriangle {
   pvalue culled;                               // nothing of it is drawn
   // a hull's points in the window, and what weighs a point (conservative_weigh)
   std::vector<std::array<pvalue, 2>> hull_points;
-  pvalue corners[3], row[3][3], det, degenerate, first_depth, viewport;
+  pvalue corners[3], row[3][3], degenerate, first_depth, viewport;
   // diamond_lines' quadrilateral: whether its triangles (0, 1, 2) and (1, 3, 2) run clockwise in the window, and
   // whether its edge's triangle faces front
   pvalue clockwise = nullptr, front = nullptr;

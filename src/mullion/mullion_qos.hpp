@@ -1,6 +1,7 @@
 #pragma once
 #include "log/log.hpp"
 #include "util_env.hpp"
+#include "thread.hpp"
 #include "winemetal.h"
 #include <atomic>
 
@@ -17,6 +18,13 @@ Set(uint32_t level) {
   static std::atomic<bool> told{false};
   if (!WMTSetThreadQoS(level) && !told.exchange(true))
     DEBUG("thread QoS: Wine sets this process's thread scheduling, its priorities stand");
+}
+
+// leave the submitting thread a core
+inline uint32_t
+CompileLimit() {
+  const auto cores = thread::hardware_concurrency();
+  return cores > 1 ? cores - 1 : 1;
 }
 
 inline void
@@ -72,14 +80,11 @@ Waited(std::chrono::steady_clock::duration took) {
   }
 }
 
-// times `wait` when it is not done yet (`done`), as one pipeline wait
-template <typename Done, typename Wait>
+template <typename Wait>
 inline void
-Time(Done &&done, Wait &&wait) {
-  if (!Enabled() || done()) {
-    wait();
-    return;
-  }
+Time(Wait &&wait) {
+  if (!Enabled())
+    return wait();
   auto start = std::chrono::steady_clock::now();
   wait();
   Waited(std::chrono::steady_clock::now() - start);

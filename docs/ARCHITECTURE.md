@@ -7,29 +7,43 @@ crosses each boundary, and the invariants each layer keeps. How a change is prep
 
 ## 1. The overall shape
 
-Mullion is a set of Windows DLLs that a game loads through Wine in place of Direct3D, and a native macOS library
-that talks to Metal. Each API records work in its own form before the GPU runs it:
+Wine loads Mullion's Windows DLLs in place of Direct3D. A native macOS library calls Metal. Direct3D 9 and 10 draw
+through Direct3D 11. Direct3D 12 records its own command lists. All four use the same render pass and draw records
+on their way to Metal.
 
-```
-Direct3D 11 call -> captured operation -> encoding thread --+
-                                                            +-> bridge command records -> Metal command buffer
-Direct3D 12 call -> bridge command records in the allocator +
-                                    ^
-shader bytecode (DXBC or DXIL) -> airconv -> Metal library
-```
+### Following a draw
 
-Direct3D 11 and Direct3D 12 record and submit work in two separate ways
-([section 2](#2-recording-submission-and-completion)). They share resources, shader conversion, the bridge to Metal
-and presentation. Direct3D 10 is implemented on Direct3D 11
-([`d3d10_device.cpp`](../src/d3d10/d3d10_device.cpp)), and its device is created through Direct3D 11
-([`d3d10core.cpp`](../src/d3d10/d3d10core.cpp)).
+Take a triangle list with three vertices, one instance and no index buffer. There is no predication, geometry
+shader or tessellation in this example.
+
+| What the game calls | Where to follow it |
+|---|---|
+| Direct3D 9 `DrawPrimitive(D3DPT_TRIANGLELIST, 0, 1)` | [`draw_vertices`](../src/d3d9/d3d9_device_draw.cpp) sets the topology and calls `Draw(3, 0)` on the Direct3D 11 context. The 1 counts primitives. A triangle fan takes the indexed path instead. |
+| Direct3D 10 `Draw(3, 0)` | [`MTLD3D10Device::Draw`](../src/d3d10/d3d10_device.cpp) forwards the vertex count and first vertex to the Direct3D 11 context. [`d3d10core.cpp`](../src/d3d10/d3d10core.cpp) creates the device. |
+| Direct3D 11 `Draw(3, 0)` | [`DrawDirect`](../src/d3d11/d3d11_context_impl.cpp) records an operation. On the encoding thread it resolves the render pass barrier and calls `ArgumentEncodingContext::drawPrimitives`. |
+| Direct3D 12 `DrawInstanced(3, 1, 0, 0)` | [`DrawInstanced`](../src/d3d12/d3d12_command_list.cpp) prepares the draw and appends it to the pass in the command allocator as the game records the list. |
+
+Both recording paths call [`AppendDirectDraw`](../src/mullion/mullion_context.hpp) with a `RenderEncoderData` and
+the same four draw arguments. The caller supplies the storage. If the preceding buffer offsets are still the last
+allocation in the current block and the draw fits, the two become one `WMTRenderCommandDrawWithOffsets`. Otherwise
+the draw gets its own `WMTRenderCommandDraw`. A pass can span blocks, so a pointer to its last command alone cannot
+tell us whether that command can grow.
+
+The [bridge](#6-the-bridge) reads both forms in [`winemetal_unix.c`](../src/winemetal/unix/winemetal_unix.c).
+The Metal 3 and Metal 4 encoders each apply the offsets before drawing. Even when a missing pipeline suppresses
+the draw, later draws still inherit the offsets. A change to the
+[record layout](../src/winemetal/winemetal.h) has to reach both readers and
+[both recording paths](TESTING.md#checking-a-shared-draw).
+
+### Ownership
 
 | Directory | Owns |
 |---|---|
 | [`src/dxgi`](../src/dxgi) | adapters, outputs, factories and swap chain creation |
 | [`src/d3d11`](../src/d3d11), [`src/d3d10`](../src/d3d10) | the Direct3D 11 and 10 interfaces, their contexts and D3D11On12 |
+| [`src/d3d9`](../src/d3d9) | Direct3D 9 on Direct3D 11: its device, state, fixed function and shader translator |
 | [`src/d3d12`](../src/d3d12) | the Direct3D 12 device, command lists, queues, descriptors, pipelines and resources |
-| [`src/mullion`](../src/mullion) | what the APIs share: the device, Direct3D 11's command encoding, buffers and textures, presentation, the shader cache |
+| [`src/mullion`](../src/mullion) | shared pass and command records, buffers and textures, presentation and shader cache. The Direct3D 9 to 11 device and queue also live here. |
 | [`src/airconv`](../src/airconv) | shader conversion from DXBC and DXIL to Metal IR |
 | [`src/winemetal`](../src/winemetal) | the bridge: Metal objects on the Windows side, and their native implementation in [`unix/`](../src/winemetal/unix) |
 
@@ -41,10 +55,45 @@ D3D11On12 joins the two paths. It creates a Direct3D 11 device with its own queu
 Direct3D 12 device, and orders the two queues through fences and shared events
 ([`d3d11_on12.cpp`](../src/d3d11/d3d11_on12.cpp)).
 
+**Processes.** The native library is always arm64. An ARM64 game calls it through the ARM64 half of the ARM64X DLLs and
+an x64 game through the ARM64EC half, so an emulator such as FEX translates the game's own code and Mullion's runs
+natively. A 32-bit game loads separate i386 DLLs, which the emulator translates along with the game, and which call
+the same native library. When [comparing timings](TESTING.md#10-performance), record the game's architecture
+and emulator separately from Wine's architecture.
+
 ## 2. Recording, submission and completion
 
 Recording, submission to Metal, completion on the GPU and the moment the CPU can see the result are four separate
 events, and a change keeps them apart.
+
+**Recording a command.** Follow an ordinary indexed draw from
+[Direct3D 11](../src/d3d11/d3d11_context_impl.cpp) or [Direct3D 12](../src/d3d12/d3d12_command_list.cpp).
+Both call [`RecordCommand<wmtcmd_render_draw_indexed>`](../src/mullion/mullion_pass.hpp). The command's
+type selects the render, compute or blit list at compile time. `AppendCommand` allocates the record from
+the caller's storage and links it at the tail. The caller fills in the draw arguments.
+
+The [Direct3D 11 encoding context](../src/mullion/mullion_context.hpp) consumes the pass once. The
+[Direct3D 12 allocator](../src/d3d12/d3d12_command_allocator.hpp) holds a recording that can run again.
+Only the latter counts commands for the queue's scheduling decisions. A non-indexed draw can extend a
+buffer offset record (`AppendDirectDraw`). Compute work that prepares an indirect draw goes on the
+render pass's separate list of commands to run first (`EncodeBeforeRender`).
+
+[`PassRecorder`](../src/mullion/mullion_command_context.hpp) records operations such as
+[clears](../src/mullion/mullion_command_clear.hpp) for both APIs. Binding a texture on Direct3D 11 tracks its
+access on the encoding thread. Direct3D 12 records the view in the list and keeps its own barrier rules.
+
+**Describing the pass.** [`BuildRenderPassInfo`](../src/mullion/mullion_render_pass.hpp) copies the
+attachments, load and store actions, clear values, resolve targets, sample count and dimensions into the
+bridge description. [Direct3D 11](../src/mullion/mullion_context.cpp) selects a visibility window for
+readback. [Direct3D 12](../src/d3d12/d3d12_command_queue.cpp) takes the visibility buffer and sample
+positions from the recorded pass. Both use the same overload for a standalone resolve. It keeps the
+multisample source unless the pass marks it for discard.
+
+**Sending a render pass to Metal.** [`RenderPassCommands`](../src/mullion/mullion_render_pass.hpp) puts fence waits and
+initial buffer bindings before the draws. An ordinary Metal 4 pass crosses the Wine bridge once. A Direct3D 11
+context consumes the pass and can append fence updates to its tail. A Direct3D 12 list can execute on two queues
+at once. Its recorded commands stay unchanged and each execution supplies its own fences. Draws that need
+argument preparation, labeled passes and passes that continue into the next list can keep the encoder open.
 
 **Direct3D 11.** A context call validates the state it needs and records an operation, which captures that state
 ([`d3d11_context_impl.cpp`](../src/d3d11/d3d11_context_impl.cpp)). Draws with geometry shaders or tessellation choose
@@ -52,29 +101,63 @@ their own paths here. The immediate context appends operations to its current co
 ([`d3d11_context_imm.cpp`](../src/d3d11/d3d11_context_imm.cpp)). A deferred context records the same operations into a
 command list that the immediate context later executes ([`d3d11_context_def.cpp`](../src/d3d11/d3d11_context_def.cpp)).
 
-The queue's encoding thread runs a chunk's operations against `ArgumentEncodingContext`, which encodes them into a
-command buffer that the queue then commits ([`mullion_context.cpp`](../src/mullion/mullion_context.cpp),
-[`mullion_command_queue.cpp`](../src/mullion/mullion_command_queue.cpp)). A second thread waits for each command buffer
-to complete, performs the readbacks and callbacks the chunk asked for, resets the chunk, and advances the coherent
-sequence number from which buffer allocations are reused.
+The [queue](../src/mullion/mullion_command_queue.cpp) selects its Metal version when it starts the two worker threads.
+One runs each chunk's operations against [`ArgumentEncodingContext`](../src/mullion/mullion_context.cpp).
+Metal 4 can split a chunk into several command buffers to put an event between them. A queue signal covers
+earlier GPU work. A buffer's feedback covers only its own commit. The [bridge](../src/winemetal/unix/winemetal_unix.c)
+keeps one completion group per chunk. Every accepted segment enters before submission and leaves after writing
+its feedback. The encoder publishes the chunk to the completion thread after the final submission.
+
+The completion thread normally waits for the queue signal. Counters and profiling need feedback from every
+segment. If the last buffer fails before the signal, the thread still waits for the accepted work. It then
+runs readbacks and callbacks, resets the chunk and advances the sequence number that permits allocation reuse.
+
+**Finding the render passes.** An Apple GPU draws in tile memory, and each pass boundary can cost a store to main memory
+and a load back. Direct3D 11 has no passes, so Mullion finds them. While a chunk's operations run, the context keeps a
+list of what each Metal encoder would hold. At the flush, `checkEncoderRelation` compares neighbours and joins what it
+can: a clear becomes the load action of the pass that draws next, a resolve the store action of the pass that drew, and
+two passes on the same targets become one ([`mullion_context.cpp`](../src/mullion/mullion_context.cpp)). A target is not
+stored when a clear or a discard follows and a single encoder has used it since its last write. If several have, the
+store stays, because an earlier reader may still move into a later pass.
+
+**Order between encoders.** Metal does not track hazards for most of these resources. A tracker for each buffer slice
+and texture subresource remembers the last encoder that wrote and those that have read since
+([`mullion_deptrack.hpp`](../src/mullion/mullion_deptrack.hpp)). An access that depends on another encoder waits for its
+fence, and one that depends on its own encoder adds a barrier. The same record decides which passes may be joined, so an
+access that bypasses the tracker is a bug even when the picture looks right. Within a render pass a barrier orders
+pixels only in the same tile, so a Direct3D 11 draw whose pixel shader loads what an earlier draw stored starts a new
+pass.
+
+**What a command keeps alive.** A command runs later on the encoding thread, so what it points at has to live until then.
+A reference count per command would make two threads write the same number at every draw, so one reference serves many
+commands: a vertex or constant buffer is held once a pass, and the memory behind a dynamic buffer once a chunk. Sampler,
+depth stencil and rasterizer states need none, because the device keeps each one until its queue has stopped. A change
+that replaces an object behind such a pointer records a new reference first.
 
 **Direct3D 12.** A command list records its commands into memory its allocator owns, and `Close` ends the list
 ([`d3d12_command_list.cpp`](../src/d3d12/d3d12_command_list.cpp),
 [`d3d12_command_allocator.hpp`](../src/d3d12/d3d12_command_allocator.hpp)). A bundle keeps its calls and replays them
 against the state of the list that executes it.
 
-`ExecuteCommandLists` takes what the lists recorded, keeps their allocators alive, and hands the encoding to the queue's
-own thread, so that the application's thread goes on recording
-([`d3d12_command_queue.cpp`](../src/d3d12/d3d12_command_queue.cpp)). That thread creates Metal encoders, applies the
-barriers, and passes the recorded commands to the bridge. A queue that waits on a fence holds its later work back until
-the fence is signalled. Destroying the queue can cancel held work instead: its allocators are then released without the
-completion callbacks, and that work never retires. Another thread waits for completion, resolves results the CPU reads,
-releases the allocators, and signals the fences that follow.
+`ExecuteCommandLists` saves the start of each recording and a reference to its allocator in
+[`RecordedList`](../src/d3d12/d3d12_command_queue.cpp). The application can [reset the list][list-reset] while
+those commands are still executing. Looking up the recording on the list later could run the next frame's commands.
+
+The queue decides which passes can share an encoder across lists (`PlanJoins`) and which fences each pass needs
+(`NextSync`). `EncodePass` sends the recorded commands to the bridge. `EncodeParallel` can distribute eligible
+passes across several encoding threads. The completion thread resolves results the CPU reads and releases the
+references held for that work.
+
+A fence wait can hold later work on the queue. Once the queue knows which committed signal will reach the
+value, it can let the GPU wait on a shared event (`Follow`). The CPU need not wait for the signal to complete.
+Destroying the queue can cancel work still held on it. Its allocators are then released without completion
+callbacks.
 
 Waiting for its lists before an allocator is reset is the application's duty, as
 [`ID3D12CommandAllocator::Reset`][allocator-reset] specifies. An allocator reset earlier logs an error and leaves what
 its lists recorded to the queues, which keep it until the work they were given has completed.
 
+[list-reset]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-reset
 [allocator-reset]: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandallocator-reset
 
 **Threads.** Direct3D 11's queue owns an encoding thread, a completion thread and a thread that listens for shared
@@ -96,6 +179,10 @@ with the other operations. An operation resolves the buffer's current allocation
 replacements recorded before it, and the chunk keeps that allocation alive until the GPU has completed it
 ([`mullion_context.hpp`](../src/mullion/mullion_context.hpp)).
 
+A full clear of a depth buffer also takes a new allocation, but only if something read the old one since it was drawn, as
+with a shadow map that is sampled and then drawn again. Otherwise it is cleared in place, which costs no memory and lets
+the pass before it skip its store.
+
 Direct3D 12 creates committed, placed and reserved resources ([`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp)).
 A placed resource is checked against its heap's bounds and alignment, and a reserved resource needs Metal's
 placement sparse support, which sets the tiled resources tier. A buffer registers its GPU address and residency
@@ -103,7 +190,21 @@ when it is created and removes them when it is destroyed ([`d3d12_buffer.cpp`](.
 Whether it can be mapped depends on its heap's CPU access, not on the Mac's shared memory.
 
 Residency changes collect at the device and are committed before each command buffer is submitted, held ones
-included. Sparse mappings run on a separate Metal 4 queue, ordered explicitly against the work around them.
+included. Direct3D 11 has one residency set for the process, which holds its untracked allocations
+([`mullion_heartbeat.hpp`](../src/mullion/mullion_heartbeat.hpp)). A command buffer uses it while the allocated memory
+is within the budget. Past that, and for an allocation not in the set, each encoder names the resources it uses.
+Sparse mappings run on a separate Metal 4 queue, ordered explicitly against the work around them.
+
+**Default texture views.** When an application asks for a texture view without supplying a description,
+[`WholeTextureView`](../src/mullion/mullion_whole_view.hpp) fills the dimensions the APIs have in common.
+For example, a 3D shader resource view needs the mip count. A 3D render target view needs the depth at
+the first mip instead.
+
+[Direct3D 11](../src/d3d11/d3d11_resource_helper.cpp) handles cube textures and rejects a multisampled
+unordered access view. [Direct3D 12](../src/d3d12/d3d12_resource_helper.cpp) sets the default component
+mapping for a shader resource view and handles multisampled unordered access separately. Both reject a
+3D depth stencil view. Passing a [null resource](../src/d3d12/d3d12_device.cpp) with a shader resource
+view description takes a different path from omitting the description for a texture.
 
 ## 4. Descriptors and root arguments
 
@@ -123,6 +224,17 @@ The converter builds the shader side of the same layout on its own
 metadata and how addresses are read, so a change to one is followed to the other. Direct3D 11 binds by slot instead,
 and conversion chooses between the two layouts ([`dxbc_converter.cpp`](../src/airconv/dxbc_converter.cpp)).
 
+**Vertex inputs.** [Direct3D 9](../src/d3d9/d3d9_shader.cpp) and [Direct3D 10](../src/d3d10/d3d10_device.cpp)
+create input layouts through Direct3D 11. The [Direct3D 11 cache](../src/d3d11/d3d11_pipeline_cache.cpp) and
+the [Direct3D 12 graphics pipeline](../src/d3d12/d3d12_pipeline_graphics.cpp) call
+[`ExtractInputLayout`](../src/mullion/mullion_input_layout.hpp). It matches elements to the shader signature
+and computes offsets separately for each slot. Even an element the shader never reads affects where the
+next appended element starts.
+
+The [Direct3D 11 device](../src/d3d11/d3d11_device.cpp) picks the slot and element limits from the feature
+level. Elements in one slot must agree on classification and step rate. Direct3D 12 supplies its own slot
+limit and skips the input assembler for a mesh pipeline.
+
 ## 5. Shader conversion and caches
 
 [`airconv_public.h`](../src/airconv/airconv_public.h) is the converter's interface. `SM50Initialize` reads a DirectX
@@ -134,6 +246,29 @@ is verified, optimized and written as a Metal library ([`airconv_context.cpp`](.
 
 What crosses this boundary is the bytecode, the reflection and the compilation arguments together. Geometry,
 tessellation, mesh and ray tracing stages each have their own entry points, since Metal runs them differently.
+
+**Geometry shaders.** Metal has none, so the vertex shader runs in Metal's object stage and the geometry shader in its mesh
+stage ([`dxbc_converter_gs.cpp`](../src/airconv/dxbc_converter_gs.cpp)). The same path serves stream output, topologies
+with adjacency, and primitives that have to be culled or reshaped one by one. An object threadgroup takes a fixed run of
+the draw's vertices, a warp: up to 32 whole primitives of a list, or 32 vertices of a strip. `SM50GeometryWarp` decides
+its size for the converter, the pipelines and the draws alike, because the payload between the two stages holds exactly
+one warp.
+
+**Tessellation.** The object stage runs the vertex and hull shaders for a batch of patches and counts the parts each patch
+is drawn in. The mesh stage computes a part's points, runs the domain shader once for each vertex and joins the triangles
+([`dxbc_converter_ts.cpp`](../src/airconv/dxbc_converter_ts.cpp),
+[`air_tessellation.metal`](../src/airconv/shaders/air_tessellation.metal)). The tessellator uses the fixed-point
+arithmetic of Direct3D's reference tessellator, so points on a shared edge match exactly. A mesh threadgroup finds each
+vertex and triangle of its part by number, from the patch's factors and tables made once for the device, so its 32
+threads share the work evenly and a small patch is one part. With a geometry shader, stream output, conservative
+rasterization or very large vertices, the object stage writes out runs of edges, the workloads, instead.
+
+**Floating point.** Games often draw the same geometry twice with two shaders, first for depth and then for color, and
+expect the same depth from both. Before the rasterizer, whatever the position and the clip and cull distances depend on
+is therefore computed exactly as written, and `ContractOutsidePosition`
+([`airconv_context.cpp`](../src/airconv/airconv_context.cpp)) frees the rest. Pixel and compute shaders may be reordered,
+except for what they mark `precise`. A DXBC `mad` there becomes Metal's fused operation, and a separate `mul` and `add`
+stay separate.
 
 Converted shaders are cached by each API, and in a persistent cache both share:
 
@@ -150,6 +285,9 @@ Converted shaders are cached by each API, and in a persistent cache both share:
 - The persistent cache also holds each shader's reflection, under the shader's SHA-1. A pipeline reads it from there,
   and a shader's state is made (`SM50Initialize`) when one of its functions is first converted, so a pipeline whose
   functions are stored is made without its bytecode being parsed.
+
+Metal compiles the library once more for the GPU at hand, so the converter's own passes do only what Metal's compiler
+cannot know or is kept from doing. A general LLVM pass is added only when Metal's machine code gets better from it.
 
 [CODE.md 4](CODE.md#4-shaders) gives the rules for changing converted output and cache keys.
 
@@ -198,11 +336,67 @@ What Mullion reports is decided in four steps, which a change follows in order:
 3. **What the API reports.** Each API answers its own feature queries. Direct3D 11 selects its feature level in
    [`d3d11.cpp`](../src/d3d11/d3d11.cpp) and fills its option reports in
    [`d3d11_inspection.cpp`](../src/d3d11/d3d11_inspection.cpp). Direct3D 12 answers in
-   [`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp), and derives its maximum feature level from the options it
-   reports.
+   [`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp). Its feature level counts three
+   [emulated features](COMPATIBILITY.md#emulated-features) even when a game querying each one sees it as unsupported.
 4. **What creation accepts, and which path runs.** Resource and pipeline creation check the same capabilities, and
    choose between native and emulated paths.
 
 A GPU family, a Metal language version, a Direct3D feature level and a single feature's support are four separate
 things, and a change keeps them apart. [CODE.md 2.2](CODE.md#2-the-direct3d-contract) gives the rule they serve: a
 capability is reported only when everything it promises works.
+
+### Metal 3 and Metal 4
+
+The [native bridge's deployment target](../meson.build) sets the oldest macOS version it can load on. The
+[Wine build](../README.md#requirements) and the [features the game requests](COMPATIBILITY.md) have their own limits.
+
+On macOS 26 and later, [Apple's GPU table](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf) lists
+Metal 4 on M1 (Apple7), M2 (Apple8) and later families. For Direct3D 12, [`UsesMetal4`](../src/d3d12/d3d12_device.hpp)
+also requires Apple9 or later, starting with M3. On M1 and M2 a Metal 4 acceleration structure build could
+[complete and still miss every ray](https://github.com/dttdrv/mullion/commit/436167f7a2d4a7d319aecacdd78f2bd210276b1e).
+Mullion selects the Metal 3 [command queue](../src/d3d12/d3d12_command_queue.cpp) on those chips even for games
+that never trace a ray.
+
+`MULLION_D3D11_METAL4=1` requests the experimental Metal 4 queue for Direct3D 9, 10 and 11. It requires the
+Metal 4 GPU family and a usable timestamp frequency. Otherwise the queue uses Metal 3, the default.
+On Metal 4 the vertex and pixel shaders can bind different buffers at the same slot. Direct3D 11 gives
+each stage its own argument table. Direct3D 12 assigns disjoint slots and can share a table.
+
+`MULLION_D3D12_METAL4=0` selects the Metal 3 queue for comparison. On a newer GPU this changes how commands are
+encoded. It leaves the hardware's supported sample counts, texture layouts and ray tracing capabilities intact.
+
+### MetalFX
+
+The [NGX implementation](../src/nvngx/nvngx_d3d12.cpp) translates game requests to MetalFX. The [command list](../src/d3d12/d3d12_command_list.cpp) records inputs, sizes and history resets. The [native bridge](../src/winemetal/unix/winemetal_unix.c) creates and encodes the MetalFX objects.
+
+| Game request | MetalFX operation | Conditions to check |
+|---|---|---|
+| Super Resolution | Temporal upscaling | Device support, input and output sizes, motion vectors and depth. |
+| Ray Reconstruction | Denoised temporal upscaling | The game supplies `nvngx_dlssd.dll`. The bridge queries denoised scaler support for the selected queue on macOS 26 or later. |
+| Frame Generation | Frame interpolation | The game supplies `nvngx_dlssg.dll`. Mullion currently uses macOS 27's [internally managed previous frame](https://developer.apple.com/documentation/metalfx/mtlfxframeinterpolatordescriptor/requiresprevcolortexture). |
+
+The [MetalFX test](../tests/d3d12/d3d12_metalfx.cpp) changes input sizes and checks frame history. For a history error, compare consecutive outputs across the resize or reset. A single correct screenshot can miss a stale frame.
+
+## 9. Direct3D 9
+
+A Direct3D 9 device owns a Direct3D 11 device and draws through its immediate context
+([`d3d9_device.hpp`](../src/d3d9/d3d9_device.hpp)). Everything past that context is the path the earlier sections
+describe, so this layer holds only what Direct3D 9 does differently.
+
+- **State.** A game sets render states, texture stages, transforms and lights one value at a time. The device keeps
+  them ([`d3d9_device_state.hpp`](../src/d3d9/d3d9_device_state.hpp)) and makes the Direct3D 11 state objects at the
+  draw that needs them ([`d3d9_state.cpp`](../src/d3d9/d3d9_state.cpp)). State blocks save and restore them through
+  the device's own calls ([`d3d9_state_block.cpp`](../src/d3d9/d3d9_state_block.cpp)).
+- **Shaders.** A game's vertex or pixel program is translated into shader model 5 DXBC
+  ([`d3d9_shader_translator.cpp`](../src/d3d9/d3d9_shader_translator.cpp)), which airconv converts like any other. The
+  translation happens at the first draw that needs it, because a vertex program's inputs come from the vertex
+  declaration in use, and the result is kept.
+- **Fixed function.** A draw without a shader gets a program generated from the state
+  ([`d3d9_ff_program.cpp`](../src/d3d9/d3d9_ff_program.cpp)), written as the shader model 2 program a game could have
+  made. What only changes a value, such as a light that moves, is a constant, so the program stays the same.
+- **Resources.** A managed texture keeps its bytes in the CPU's memory, where a lock writes them, and the changed part
+  is uploaded ([`d3d9_texture.cpp`](../src/d3d9/d3d9_texture.cpp)). A buffer is either written in place or kept as a
+  copy in the CPU's memory ([`d3d9_buffer.hpp`](../src/d3d9/d3d9_buffer.hpp)). Vertices passed with the draw go through
+  a ring of upload memory.
+- **Presentation.** `Present` and `Reset` keep Direct3D 9's own rules for back buffers over the shared presenter
+  ([`d3d9_swapchain.cpp`](../src/d3d9/d3d9_swapchain.cpp)).

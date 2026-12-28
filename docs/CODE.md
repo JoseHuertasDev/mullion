@@ -14,8 +14,9 @@ rule whose reason is known can be applied to cases it does not name.
 
 Mullion runs as Windows DLLs inside Wine, which call into a native macOS library that talks to Metal.
 
-- [`src/d3d10`](../src/d3d10), [`src/d3d11`](../src/d3d11), [`src/d3d12`](../src/d3d12) and [`src/dxgi`](../src/dxgi)
-  implement the Direct3D and DXGI interfaces. Direct3D 10 is built on the Direct3D 11 implementation.
+- [`src/d3d9`](../src/d3d9), [`src/d3d10`](../src/d3d10), [`src/d3d11`](../src/d3d11), [`src/d3d12`](../src/d3d12)
+  and [`src/dxgi`](../src/dxgi) implement the Direct3D and DXGI interfaces. Direct3D 9 and 10 share the Direct3D 11
+  device. Direct3D 9On12 uses the Direct3D 11On12 device.
 - [`src/mullion`](../src/mullion) holds what the APIs share: devices, command encoding, resources, queues,
   presentation.
 - [`src/airconv`](../src/airconv) converts shaders, DXBC and DXIL, to Metal IR.
@@ -224,8 +225,9 @@ License notices and required documentation formats stay as they are.
 
 Reason: a comment that repeats the code drifts away from it, and one that explains away a fault keeps the fault.
 
-**7.4 Build every variant a change reaches.** Changes build for win64, win32 and arm64ec where they reach them
-(Direct3D 12 has no win32 build). Structures and calls that cross the bridge keep the same layout on each ABI.
+**7.4 Build both sides of the bridge.** Use the [ARM64EC cross file](../build-arm64ec.txt) to build the ARM64X
+DLLs and the native arm64 bridge. Check the DLLs in both their ARM64 and ARM64EC views. Structures and calls that
+cross the bridge keep the same layout on each ABI.
 Changes to native API use keep the supported SDK and macOS deployment target.
 
 Reason: a field that is right on one ABI can be truncated or misaligned on another.

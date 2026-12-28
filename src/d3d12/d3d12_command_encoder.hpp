@@ -22,6 +22,7 @@
 #include "mullion_scaler.hpp"
 #include "mullion_command_constants.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include "mullion_context.hpp"
@@ -82,6 +83,10 @@ struct UpscaleEncoderData : EncoderData {
   WMT::Reference<WMT::Texture> staged_color, staged_depth, staged_motion, staged_reactive;
   // keeps an OLLA placement heap registered in residency until GPU execution completes
   std::shared_ptr<void> transient_heap;
+  // the inputs copied into textures of the scaler's size (FitUpscaleInput): color, depth, motion, reactive
+  std::array<WMT::Reference<WMT::Texture>, 4> fitted;
+  // the part of `color` that `spatial` scales, from its corner; 0: all of it
+  uint32_t content_width = 0, content_height = 0;
   WMTFXTemporalScalerProps props;
   WMTFXDenoisedScaleArgs denoise;
   WMTFXFrameInterpolateArgs interpolate;
@@ -91,6 +96,7 @@ struct UpscaleEncoderData : EncoderData {
 // copy, whose source is in memory only once the work before has run, or a command on a structure that such a copy
 // makes. the queue records it when it gets there, on a list of its own
 struct LaterEncoderData : EncoderData {
+  uint64_t serial, barrier;
   enum { Copy, Information, Build } command;
   // CopyRaytracingAccelerationStructure
   D3D12_GPU_VIRTUAL_ADDRESS destination, source;
@@ -102,6 +108,37 @@ struct LaterEncoderData : EncoderData {
   UINT source_count;
   // BuildRaytracingAccelerationStructure, its geometries in an array
   D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build;
+
+  // an export reads the CPU's inputs but changes none. a fresh mesh reads no earlier structure.
+  bool
+  Independent() const {
+    switch (command) {
+    case Copy:
+      return mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_SERIALIZE ||
+             mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_VISUALIZATION_DECODE_FOR_TOOLS;
+    case Build:
+      return build.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL &&
+             !(build.Inputs.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE) &&
+             !information_count;
+    case Information:
+      return false;
+    }
+  }
+
+  void
+  Record(ID3D12GraphicsCommandList4 *list) const {
+    switch (command) {
+    case Copy:
+      list->CopyRaytracingAccelerationStructure(destination, source, mode);
+      break;
+    case Build:
+      list->BuildRaytracingAccelerationStructure(&build, information_count, information);
+      break;
+    case Information:
+      list->EmitRaytracingAccelerationStructurePostbuildInfo(information, source_count, sources);
+      break;
+    }
+  }
 };
 
 // timestamp queries' samples, copied to a buffer: Metal makes them readable only once their command buffer completes.

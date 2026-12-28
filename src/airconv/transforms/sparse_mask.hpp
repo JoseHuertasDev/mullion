@@ -90,8 +90,8 @@ guard(llvm::Function &f, bool masks_enabled = true, bool weights_enabled = false
       auto name = callee->getName();
       if (name != "air.sample_texture_2d_array.v4f32" && name != "air.read_texture_2d_array.u.v4i32" &&
           name != "air.get_num_mip_levels_texture_2d_array" && name != "air.get_read_sampler" &&
-          !name.startswith("air.fast_") && !name.startswith("air.fma.") && !name.startswith("air.convert.") &&
-          !name.startswith("air.dot.") && !name.startswith("air.fmin.") && !name.startswith("air.fmax."))
+          !name.starts_with("air.fast_") && !name.starts_with("air.fma.") && !name.starts_with("air.convert.") &&
+          !name.starts_with("air.dot.") && !name.starts_with("air.fmin.") && !name.starts_with("air.fmax."))
         return 0;
       if (weights_enabled && weights::collect(call, checks))
         results.insert(call);
@@ -190,7 +190,7 @@ guard(llvm::Function &f, bool masks_enabled = true, bool weights_enabled = false
                                {~0U, Attribute::get(ctx, Attribute::NoUnwind)},
                                {~0U, Attribute::get(ctx, Attribute::WillReturn)}}));
   ir.CreateCondBr(ir.CreateCall(vote, {nonzero}), then, join);
-  BranchInst::Create(join, then);
+  UncondBrInst::Create(join, then);
   ir.SetInsertPoint(join, join->begin());
   for (auto *i : program) {
     if (!results.contains(i))

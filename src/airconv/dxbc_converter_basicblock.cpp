@@ -51,7 +51,7 @@ extend_to_vec4(context ctx, pvalue value) {
 static pvalue
 to_desired_type_from_int_vec4(context ctx, pvalue vec4, llvm::Type *desired, uint32_t mask) {
   assert(vec4->getType() == ctx.types._int4);
-  auto masked = [mask](int i) { return (mask & (1 << i)) ? i : llvm::UndefMaskElem; };
+  auto masked = [mask](int i) { return (mask & (1 << i)) ? i : llvm::PoisonMaskElem; };
   auto floats = [&] { return ctx.builder.CreateBitCast(vec4, ctx.types._float4); };
   if (desired == ctx.types._int4)
     return ctx.builder.CreateShuffleVector(vec4, {masked(0), masked(1), masked(2), masked(3)});
@@ -120,7 +120,9 @@ store_at_vec4_array_masked(
 }
 
 IREffect
-init_input_reg(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component, uint32_t sample_index_at) {
+init_input_reg(
+    uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_w_component, PositionPlace place, uint32_t place_at
+) {
   return [=](context ctx) {
     pvalue arg = ctx.function->getArg(with_fnarg_at);
     auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, to_reg, false});
@@ -131,10 +133,12 @@ init_input_reg(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_
       store_at_vec4_array_masked(ctx, ctx.resource.input.type_int4, ctx.resource.input.ptr_int4, const_index, arg, mask);
       return;
     }
-    if (~sample_index_at) {
+    // a shader that may run once a coarse pixel has its position at that pixel's center (VariableRateShading.md)
+    if (place == PositionPlace::sample || (place == PositionPlace::centroid && !ctx.resource.shading_rate)) {
       // Metal's position is the pixel center. x, y, z and 1/w are all affine in screen space, so one step along
-      // each derivative moves the whole position to the sample
-      auto offset = ctx.air.CreateRasterizerSamplePos(ctx.function->getArg(sample_index_at));
+      // each derivative moves the whole position to its place
+      auto at = ctx.function->getArg(place_at);
+      auto offset = place == PositionPlace::sample ? ctx.air.CreateRasterizerSamplePos(at) : ctx.air.CreateCentroidOffset(at);
       auto ddx = ctx.air.CreateDerivative(arg, false), ddy = ctx.air.CreateDerivative(arg, true);
       auto step = [&](pvalue d, uint64_t i) {
         return ctx.builder.CreateFMul(d, ctx.builder.CreateVectorSplat(4, ctx.builder.CreateExtractElement(offset, i)));
@@ -145,6 +149,8 @@ init_input_reg(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool fix_
         cast<llvm::FixedVectorType>(arg->getType())->getNumElements() == 4) {
       auto w_component = ctx.builder.CreateExtractElement(arg, 3);
       auto rcp_w = ctx.builder.CreateFDiv(llvm::ConstantFP::get(ctx.types._float, 1), w_component);
+      // the reciprocal a shader's own rcp gets, not a correctly rounded division
+      llvm::cast<llvm::Instruction>(rcp_w)->setHasAllowReciprocal(true);
       arg = ctx.builder.CreateInsertElement(arg, rcp_w, 3);
     }
     store_at_vec4_array_masked(ctx, ctx.resource.input.type_float4, ctx.resource.input.ptr_float4, const_index, arg, mask);
@@ -243,16 +249,6 @@ pop_output_view_index(uint32_t from_reg, uint32_t mask, uint32_t to_element, boo
       return value;
     auto index = ctx.builder.CreateExtractValue(value, {to_element});
     return ctx.builder.CreateInsertValue(value, ctx.builder.CreateAdd(index, offset), {to_element});
-  };
-}
-
-IRStep
-pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
-  return [=](context ctx, pvalue ret) {
-    auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
-    auto fvec4 = load_from_array_at(ctx, ctx.resource.output.type_float4, ctx.resource.output.ptr_float4, const_index);
-    auto delta = llvm::ConstantFP::get(ctx.types._float4, 1.0f / 127500.0f); /* magic delta ?! */
-    return ctx.builder.CreateInsertValue(ret, ctx.builder.CreateFSub(fvec4, delta), {to_element});
   };
 }
 
@@ -363,15 +359,8 @@ pull_vertex_input(
     } else {
       index = ctx.resource.vertex_id_with_base;
     }
-    if (!ctx.resource.vertex_buffer_table) {
-      ctx.resource.vertex_buffer_table = ctx.builder.CreateBitCast(
-        ctx.function->getArg(vbuf_table),
-        ctx.types._mullion_vertex_buffer_entry->getPointerTo((uint32_t
-        )air::AddressSpace::constant)
-      );
-    }
     // The prologue pulls elements in order. Extract the immutable slot fields
-    // before the first null check so they dominate every later use of this slot.
+    // once per slot so every element sharing a slot reuses the same entry load.
     if (element_info.slot >= ctx.resource.vertex_buffer_entries.size())
       return;
     auto &[base_addr, stride, length] = ctx.resource.vertex_buffer_entries[element_info.slot];
@@ -379,7 +368,9 @@ pull_vertex_input(
       auto packed = std::popcount(slot_mask & ((1u << element_info.slot) - 1));
       auto entry = builder.CreateLoad(
         types._mullion_vertex_buffer_entry,
-        builder.CreateConstGEP1_32(types._mullion_vertex_buffer_entry, ctx.resource.vertex_buffer_table, packed)
+        builder.CreateConstGEP1_32(
+          types._mullion_vertex_buffer_entry, ctx.function->getArg(vbuf_table), packed
+        )
       );
       base_addr = builder.CreateExtractValue(entry, {0});
       stride = builder.CreateExtractValue(entry, {1});
@@ -391,7 +382,7 @@ pull_vertex_input(
     );
     auto vec4 = air::pull_vec4_from_addr(
       {ctx.llvm, ctx.module, ctx.builder, ctx.types, ctx.air}, (air::MTLAttributeFormat)element_info.format, base_addr, byte_offset,
-      length
+      length, ctx.function->getArg(vbuf_table)
     );
     if (vec4->getType() == types._float4) {
       store_at_vec4_array_masked(
@@ -550,14 +541,9 @@ llvm::Expected<llvm::BasicBlock *> convert_basicblocks(
               );
               builder.SetInsertPoint(active);
 
-              auto src = builder.CreateBitCast(
-                  ctx.resource.hull_cp_passthrough_src,
-                  ctx.resource.hull_cp_passthrough_type->getPointerTo(
-                      ctx.resource.hull_cp_passthrough_src->getType()->getPointerAddressSpace()
-                  )
-              );
               builder.CreateStore(
-                  builder.CreateLoad(ctx.resource.hull_cp_passthrough_type, src), ctx.resource.hull_cp_passthrough_dst
+                  builder.CreateLoad(ctx.resource.hull_cp_passthrough_type, ctx.resource.hull_cp_passthrough_src),
+                  ctx.resource.hull_cp_passthrough_dst
               );
 
               builder.CreateBr(sync);

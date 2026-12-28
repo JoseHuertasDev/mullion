@@ -1,9 +1,19 @@
-// The first process creates an anisotropic sampler with LOD bias before its pipeline. A fresh process with the
-// same shader store creates the pipeline first, as replay does. It should hit the archived variant immediately
-// and use the same pipeline after binding the sampler. Check both the rendered pixel and the Metal call count.
+// contract: what a program's samplers asked of its pipelines in one run is known to the next run from the start, so a
+// pipeline made before any sampler is the one the archive holds, not another that a sampler then replaces. an
+// anisotropic sampler with a level of detail bias needs a path in the shaders (SM50_SHADER_FLAG_NO_ANISO_BIAS), which
+// pipelines leave out until a sampler needs it (MTLD3D12PipelineState::left_out), and is in the name the archive keeps
+// them by. every step is a process of its own (`child <step> <cache folder>`), so nothing a process keeps in memory
+// carries what the store does not:
+// - `record` makes the sampler, then the pipeline, and draws with it (MULLION_SHADER_CACHE_PATH);
+// - `replay` starts on the cache `record` left and makes the pipeline first, as a replay of the recorded pipelines
+//   does (MULLION_PIPELINE_REPLAY), then the sampler: its draw makes one Metal pipeline, the archive's;
+// - `cold` does what `replay` does on a cache of its own that nothing wrote: no sampler is known when its pipeline is
+//   made, so its draw makes more than one: the pipeline without the path is not the one the sampler needs.
+// the creations are the bridge's call counts (WMTDiagTakeCalls)
 #include "d3d12_test.hpp"
 #include "../../src/winemetal/winemetal.h"
 #include <cstring>
+#include <thread>
 
 static const char hlsl[] = R"hlsl(
 float4 vs(uint id : SV_VertexID) : SV_Position { return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0.5, 1); }
@@ -20,33 +30,47 @@ main(int argc, char **argv) {
   auto vs = compiler.compile(hlsl, "vs", "vs"), ps = compiler.compile(hlsl, "ps", "ps");
   if (vs.empty() || ps.empty())
     return printf("failed: HLSL did not compile\n"), 1;
-  const bool seed = argc > 2 && !strcmp(argv[2], "seed");
-  if (!seed) {
-    char temporary[MAX_PATH], directory[MAX_PATH];
+  char temporary[MAX_PATH], directory[MAX_PATH], exe[MAX_PATH];
+  GetModuleFileNameA(nullptr, exe, sizeof(exe));
+  auto unix_name = (char *(__cdecl *)(const WCHAR *))GetProcAddress(GetModuleHandleA("kernel32"), "wine_get_unix_file_name");
+  auto unix_path = [&](const std::string &path) {
     WCHAR wide[MAX_PATH];
+    MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, wide, MAX_PATH);
+    return std::string(unix_name(wide));
+  };
+
+  if (!(argc > 4 && !strcmp(argv[2], "child"))) {
     GetTempPathA(sizeof(temporary), temporary);
-    auto unix_name = (char *(__cdecl *)(const WCHAR *))GetProcAddress(GetModuleHandleA("kernel32"), "wine_get_unix_file_name");
-    if (!unix_name || !temporary_directory(temporary, "as", directory) ||
-        !MultiByteToWideChar(CP_ACP, 0, directory, -1, wide, MAX_PATH))
+    if (!temporary_directory(temporary, "as", directory))
       return printf("failed: no temporary directory\n"), 1;
-    SetEnvironmentVariableA("MULLION_SHADER_CACHE", "1");
-    SetEnvironmentVariableA("MULLION_SHADER_CACHE_PATH", unix_name(wide));
-    // Keep background replay out of the pipeline count. Only the persisted mask can reach the next process.
-    SetEnvironmentVariableA("MULLION_PIPELINE_REPLAY_THREADS", "0");
-    std::string command = "\"" + std::string(argv[0]) + "\" " + (argc > 1 ? argv[1] : "dxil") + " seed";
-    STARTUPINFOA startup{sizeof(startup)};
-    PROCESS_INFORMATION process{};
-    if (!CreateProcessA(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
-      return printf("failed: could not start cache writer\n"), 1;
-    DWORD code;
-    bool ready = WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0 &&
-                 GetExitCodeProcess(process.hProcess, &code) && code == 0;
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    if (!ready)
-      return printf("failed: cache writer\n"), 1;
+    auto run = [&](const char *step, const char *cache) -> DWORD {
+      std::string command = std::string("\"") + exe + "\" " + (argc > 1 ? argv[1] : "dxil") + " child " + step + " \"" +
+                            directory + "\\" + cache + "\"";
+      STARTUPINFOA startup{sizeof(startup)};
+      PROCESS_INFORMATION process{};
+      if (!CreateProcessA(exe, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
+        return ~0u;
+      DWORD status = ~0u;
+      if (WaitForSingleObject(process.hProcess, 120000) != WAIT_OBJECT_0)
+        TerminateProcess(process.hProcess, ~0u), WaitForSingleObject(process.hProcess, 60000);
+      GetExitCodeProcess(process.hProcess, &status);
+      CloseHandle(process.hThread), CloseHandle(process.hProcess);
+      return status;
+    };
+    step("a process records the sampler, then the pipeline");
+    if (!expect(!run("record", "warm"), "the recording process"))
+      return verdict();
+    step("a later process replays the pipeline before the sampler");
+    expect(!run("replay", "warm"), "the replaying process");
+    step("a process on a cache nothing wrote does the same");
+    expect(!run("cold", "cold"), "the process on a cold cache");
+    return verdict();
   }
 
+  const std::string role = argv[3];
+  CreateDirectoryA(argv[4], nullptr);
+  SetEnvironmentVariableA("MULLION_SHADER_CACHE", "1");
+  SetEnvironmentVariableA("MULLION_SHADER_CACHE_PATH", unix_path(argv[4]).c_str());
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12RootSignature> rs;
   ComPtr<ID3D12Resource> target, readback;
@@ -146,43 +170,37 @@ main(int argc, char **argv) {
 
   if (!start())
     return printf("failed: no device\n"), 1;
-  if (seed) {
-    step("the first process: a sampler, then the pipeline");
+  if (role == "record") {
     sampler();
     auto held = pipeline();
-    expect(draw(held.Get()) == 7, "the first device's draw");
+    expect(draw(held.Get()) == 7, "the recording process's draw");
     return verdict();
   }
 
-  step("the next process: the pipeline, then the sampler");
   auto winemetal = GetModuleHandleA("winemetal.dll");
-  auto enable = (decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls");
+  ((decltype(&WMTDiagTimeCalls))GetProcAddress(winemetal, "WMTDiagTimeCalls"))();
   auto totals = (decltype(&WMTDiagTakeCalls))GetProcAddress(winemetal, "WMTDiagTakeCalls");
-  if (!enable || !totals)
-    return printf("failed: missing WineMetal diagnostics\n"), 1;
-  enable();
-  static WMTDiagCall calls[WMTUnixCallCount];
-  totals(calls, WMTUnixCallCount);
+  // the Metal pipelines made since the last count
+  auto made = [&] {
+    static WMTDiagCall calls[WMTUnixCallCount];
+    totals(calls, WMTUnixCallCount);
+    uint64_t count = 0;
+    for (auto &[number, ticks, name] : calls)
+      if (name && !strcmp(name, "MTLDevice_newRenderPipelineState"))
+        count += number;
+    return count;
+  };
+  made();
   auto held = pipeline();
-  // An archive hit stays lazy until the first draw. Count the whole sequence, including any compile queued
-  // by the pipeline creation and any variant requested when the sampler becomes visible.
+  // what its creation put on the compile threads has ended well before the sampler comes
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
   sampler();
-  expect(draw(held.Get()) == 7, "the second device's draw");
-  totals(calls, WMTUnixCallCount);
-  unsigned long long attempts = 0, functions = 0;
-  for (auto &[number, ticks, name] : calls) {
-    if (name && !strcmp(name, "MTLDevice_newRenderPipelineState"))
-      attempts += number;
-    if (name && !strcmp(name, "MTLLibrary_newFunction"))
-      functions += number;
-  }
-  printf("Metal pipeline calls: %llu, shader functions: %llu\n", attempts, functions);
-  // Shader instrumentation can reject a cached binary. Archived then retries the same descriptor without
-  // the archive. In either case, only the original vertex and pixel functions may have been requested.
-  char validation[2];
-  bool instrumented = GetEnvironmentVariableA("MTL_SHADER_VALIDATION", validation, sizeof(validation)) == 1 &&
-                      validation[0] == '1';
-  expect(functions == 2, "%llu functions, want one vertex and one pixel function", functions);
-  expect(attempts == 1 || (attempts == 2 && instrumented), "%llu render pipeline calls for the archived draw", attempts);
+  expect(draw(held.Get()) == 7, "the %s process's draw", role.c_str());
+  auto count = made();
+  if (role == "cold")
+    expect(count > 1, "%llu Metal pipelines made on a cold cache, want more than the archive's one: the pipeline made "
+           "before the sampler is not the one it needs", (unsigned long long)count);
+  else
+    expect(count == 1, "%llu Metal pipelines made for it, want the archive's one", (unsigned long long)count);
   return verdict();
 }

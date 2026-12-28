@@ -15,6 +15,9 @@ test('dxgi_adapter_identity', executable('dxgi_adapter_identity', ['dxgi_adapter
 # times its calls against the display's refresh, so it runs alone
 test('dxgi_vblank', executable('dxgi_vblank', ['dxgi_vblank.cpp'], dependencies : dxgi_test_deps),
      suite : 'timing', is_parallel : false, timeout : 300)
+# times frames of each sync interval against each other, in a window and after full screen, so it runs alone
+test('dxgi_sync_interval', executable('dxgi_sync_interval', ['dxgi_sync_interval.cpp'], dependencies : dxgi_test_deps),
+     suite : 'timing', is_parallel : false, timeout : 300)
 # the prefix's trust in the NGX core's certificate, and where NGX finds the core (nvngx.dll where the build has it)
 test('dxgi_ngx_trust', executable('dxgi_ngx_trust', ['dxgi_ngx_trust.cpp'], dependencies : dxgi_test_deps + [cpp.find_library('crypt32')]),
      args : get_option('enable_nvngx') ? ['ngx'] : [], is_parallel : false, timeout : 300)
@@ -24,7 +27,7 @@ test('dxgi_router', executable('dxgi_router', ['dxgi_router.cpp'],
                                dependencies : dxgi_test_deps + [cpp.find_library('d3d11')]),
      is_parallel : false, timeout : 300)
 # these present to a real window
-foreach name : ['buffers', 'color_space', 'composition', 'factory', 'formats', 'gamma', 'latency', 'object', 'output', 'present', 'present_regions', 'replace', 'resize_queues', 'swapchain_flags']
+foreach name : ['buffers', 'color_space', 'composition', 'factory', 'formats', 'gamma', 'latency', 'object', 'output', 'present', 'present_regions', 'replace', 'resize_queues', 'resize_views', 'swapchain_flags']
   test('dxgi_' + name, executable('dxgi_' + name, ['dxgi_' + name + '.cpp'], dependencies : dxgi_test_deps),
        suite : 'window', timeout : 300)
 endforeach

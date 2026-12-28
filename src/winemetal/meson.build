@@ -4,7 +4,8 @@ winemetal_src = [
   'winemetal_thunks.c'
 ]
 
-winemetal_ld_args = []
+# resolve the ARM64EC dispatch pointers and helper together before winecrt0 offers its own helper
+winemetal_ld_args = wow64 ? [] : ['-lmingwex']
 
 winemetal_link_depends = []
 
@@ -49,14 +50,14 @@ winemetal_dep = declare_dependency(
   include_directories : [ include_directories('.') ],
 )
 
-custom_target('postprocess_lib',
+# linking uses the import library. a focused .postproc build must also mark the DLLs it imports.
+winemetal_builtin = custom_target('postprocess_lib',
   input : winemetal_dll,
   output: 'winemetal.dll.postproc',
   command : [ winebuild, '--builtin', '@INPUT@' ],
-  depends : winemetal_dll,
   build_by_default : true
 )
 
-if cpu_family == 'x86_64' or cpu_family == 'aarch64'
+if not wow64
   subdir('unix')
 endif

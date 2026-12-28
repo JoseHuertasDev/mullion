@@ -1,5 +1,6 @@
 
 #pragma once
+#include "../air_typed.hpp"
 
 #include "../airconv_public.h"
 #include "llvm/ADT/APFloat.h"
@@ -7,18 +8,15 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Module.h"
 
 namespace llvm::air {
 
-// a function that reads and writes no memory: ReadNone up to LLVM 15, memory(none) after, whose verifier rejects
-// ReadNone on a function
+static_assert(LLVM_VERSION_MAJOR == 23, "Mullion requires LLVM 23");
+
 inline Attribute
 ReadNoneAttribute(LLVMContext &Context) {
-#if LLVM_VERSION_MAJOR >= 16
   return Attribute::getWithMemoryEffects(Context, MemoryEffects::none());
-#else
-  return Attribute::get(Context, Attribute::AttrKind::ReadNone);
-#endif
 }
 
 struct sample_level {
@@ -284,6 +282,7 @@ public:
 
   Value *CreateSamplePos(Value *SampleCount, Value *Index);
   Value *CreateRasterizerSamplePos(Value *Index);
+  Value *CreateForcedSamplePos(Value *Index);
 
   // the raster samples as D3D numbers them where each stands for two (PairedSamples): its count, a sample index or
   // coverage mask of Metal's as D3D's, and D3D's as Metal's
@@ -343,10 +342,12 @@ public:
   // a pixel shader's render target samples all lie at the pixel center (D3D11.3 19.2.4.1)
   bool CenteredSamples = false;
   // each of a pixel shader's raster samples stands for two of D3D's (SM50_SHADER_PSO_PIXEL_SHADER_DATA paired_samples)
-  bool PairedSamples = false;
+  uint8_t PairedSamples = 0;
   // a pixel shader of a target-independent rasterizer rasterizes one sample, and evaluates its inputs at the samples
-  // of the standard pattern of this count instead (SM50_SHADER_PSO_PIXEL_SHADER_DATA forced_samples), 0 for none
+  // of the pattern of this count instead (SM50_SHADER_PSO_PIXEL_SHADER_DATA forced_samples), 0 for none
   uint32_t ForcedSamples = 0;
+  // the sample count and the positions of a programmed one (SM50_SAMPLE_PATTERN), a count of 0 for none
+  Value *ProgrammedSamples = nullptr, *ProgrammedPattern = nullptr;
   // a pixel shader's covered samples and the state's sample mask, where D3D takes a centroid among the covered samples
   // in the mask (D3D11.3 3.5.5) and Metal among all covered: null where they agree
   Value *CentroidCoverage = nullptr, *CentroidMask = nullptr;
@@ -355,6 +356,9 @@ public:
   // a view instanced draw's view (SM50_VIEW_INSTANCE), and in the stage before the rasterizer its location, which the
   // render target array index and viewport index a mesh sets add (CreateSetMeshRenderTargetArrayIndex): null for none
   Value *ViewID = nullptr, *ViewLayer = nullptr, *ViewViewport = nullptr;
+  // a stage whose primitives are made of vertices any of its threads made keeps the two, by the vertex, in threadgroup
+  // arrays instead (convert_dxbc_tesselator_domain_shader): null for a stage that sets its primitives' own
+  Value *VertexLayers = nullptr, *VertexViewports = nullptr;
   // whether the device has Metal's 64-bit atomic minimum and maximum (CreateAtomicMinMax64)
 
   /* Pull-based Interpolation */
@@ -384,9 +388,9 @@ public:
 
   /* Mesh Shader */
 
-  CallInst *CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex);
+  Instruction *CreateSetMeshRenderTargetArrayIndex(Value *Vertex, Value *ArrayIndex);
 
-  CallInst *CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex);
+  Instruction *CreateSetMeshViewportArrayIndex(Value *Vertex, Value *ArrayIndex);
   CallInst *CreateSetMeshPrimitiveID(Value *Primitive, Value *ID);
   CallInst *CreateSetMeshPrimitiveCulled(Value *Primitive, Value *Culled);
 
@@ -589,6 +593,8 @@ public:
   };
 
   Type *getTextureHandleType(Texture::ResourceKind Kind);
+  // the interpolant an interpolate_* call takes, typed (Metal does not take a plain pointer as one)
+  Type *getInterpolantType() { return mullion::air::typed::Pointer(getOrCreateStructType("struct._interpolant_t"), 1); }
   Type *
   getTextureHandleType(const Texture &Texture) {
     return getTextureHandleType(Texture.kind);
@@ -611,27 +617,27 @@ public:
 
   Type *
   getSamplerHandleType() {
-    return getOrCreateStructType("struct._sampler_t")->getPointerTo(2);
+    return mullion::air::typed::Pointer(getOrCreateStructType("struct._sampler_t"), 2);
   }
   Type *
   getMeshHandleType() {
-    return getOrCreateStructType("struct._mesh_t")->getPointerTo(7);
+    return mullion::air::typed::Pointer(getOrCreateStructType("struct._mesh_t"), 7);
   }
   Type *
   getMeshGridPropsType() {
-    return getOrCreateStructType("struct._mesh_grid_properties_t")->getPointerTo(3);
+    return mullion::air::typed::Pointer(getOrCreateStructType("struct._mesh_grid_properties_t"), 3);
   }
 
   Value *
   getMeshHandle() {
     Function *Fn = builder.GetInsertBlock()->getParent();
     if (Fn) {
+      // the argument the function's typed signature has as this handle
       Type *MeshTy = getMeshHandleType();
-      for (auto &Arg : Fn->args()) {
-        if (Arg.getType() == MeshTy) {
-          return &Arg;
-        }
-      }
+      if (auto Signature = mullion::air::typed::Signature(Fn))
+        for (auto &Arg : Fn->args())
+          if (Signature->getParamType(Arg.getArgNo()) == MeshTy)
+            return &Arg;
     }
     return nullptr;
   };
@@ -640,12 +646,12 @@ public:
   getMeshGridProps() {
     Function *Fn = builder.GetInsertBlock()->getParent();
     if (Fn) {
+      // the argument the function's typed signature has as this handle
       Type *PropsTy = getMeshGridPropsType();
-      for (auto &Arg : Fn->args()) {
-        if (Arg.getType() == PropsTy) {
-          return &Arg;
-        }
-      }
+      if (auto Signature = mullion::air::typed::Signature(Fn))
+        for (auto &Arg : Fn->args())
+          if (Signature->getParamType(Arg.getArgNo()) == PropsTy)
+            return &Arg;
     }
     return nullptr;
   };
@@ -672,33 +678,43 @@ public:
 
   std::string getTypeOverloadSuffix(Type *Ty, Signedness Sign = Signedness::DontCare, uint32_t PointerAddrSpace = ~0u);
 
-  // attributes by argument index (~0U: the function's own), beside nounwind and willreturn, which every AIR
-  // function has
   AttributeList
-  AirAttributes(std::initializer_list<std::pair<unsigned, Attribute::AttrKind>> Kinds) {
+  AirAttributes(
+      std::initializer_list<std::pair<unsigned, Attribute::AttrKind>> Kinds,
+      MemoryEffects Memory = MemoryEffects::unknown()
+  ) {
     auto &Context = getContext();
     SmallVector<std::pair<unsigned, Attribute>> Attrs;
-    for (auto [Index, Kind] : Kinds)
-      Attrs.emplace_back(
-          Index,
-          Index == ~0U && Kind == Attribute::ReadNone ? ReadNoneAttribute(Context) : Attribute::get(Context, Kind)
-      );
+    for (auto [Index, Kind] : Kinds) {
+      auto Attr = Kind == Attribute::Captures ? Attribute::getWithCaptureInfo(Context, CaptureInfo::none())
+                                             : Attribute::get(Context, Kind);
+      Attrs.emplace_back(Index, Attr);
+    }
     // in index order: the function's own (~0U) last
+    if (Memory != MemoryEffects::unknown())
+      Attrs.emplace_back(~0U, Attribute::getWithMemoryEffects(Context, Memory));
     Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::NoUnwind));
     Attrs.emplace_back(~0U, Attribute::get(Context, Attribute::WillReturn));
     return AttributeList::get(Context, Attrs);
   }
 
-  // a call to the AIR (or Mullion) function `Name`, declared from the arguments' types
+  // the first arguments may be Metal handles whose types LLVM's opaque pointers no longer distinguish.
   CallInst *
-  AirCall(StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs = {}) {
-    SmallVector<Type *> Tys;
-    for (auto Op : Ops)
+  AirCall(
+      StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs = {}, ArrayRef<Type *> Handles = {}
+  ) {
+    SmallVector<Type *> Tys(Handles);
+    for (auto Op : Ops.drop_front(Handles.size()))
       Tys.push_back(Op->getType());
-    return builder.CreateCall(
-        getModule()->getOrInsertFunction(Name, FunctionType::get(Result, Tys, false), Attrs), Ops
-    );
+    auto Ty = FunctionType::get(Result, Tys, false);
+    auto Fn = Handles.empty() ? getModule()->getOrInsertFunction(Name, Ty, Attrs)
+                              : mullion::air::typed::GetOrInsertFunction(*getModule(), Name, Ty, Attrs);
+    return builder.CreateCall(Fn, Ops);
   }
+
+  // `Cond ? Then() : Else()`, each in a block of its own
+  SmallVector<Value *, 2>
+  Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else);
 
 protected:
   raw_ostream &debug;
@@ -707,9 +723,6 @@ protected:
   // calls the AIR function `Name` of `Texture`, answering 0 where the texture stands for an unbound one
   Value *
   CreateTextureCall(const Texture &Texture, StringRef Name, Type *Result, ArrayRef<Value *> Ops, AttributeList Attrs);
-  // `Cond ? Then() : Else()`, each in a block of its own, for texture calls whose types differ by the condition
-  SmallVector<Value *, 2>
-  Branch(Value *Cond, function_ref<SmallVector<Value *, 2>()> Then, function_ref<SmallVector<Value *, 2>()> Else);
 
   // whether the module is AIR 2.8 (Metal 4) or later, whose reads and texture atomics take more arguments
   bool IsAIR28();

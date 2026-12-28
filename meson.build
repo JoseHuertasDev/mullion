@@ -15,6 +15,31 @@ clang = meson.get_compiler('c', native: true)
 clangpp = meson.get_compiler('cpp', native: true)
 
 cpu_family = host_machine.cpu_family()
+wow64 = mullion_crossbuild and cpu_family == 'x86'
+
+if build_machine.system() != 'darwin' or build_machine.cpu_family() != 'aarch64'
+  error('Mullion requires an Apple silicon Mac')
+endif
+compilers = [clang, clangpp]
+if mullion_crossbuild
+  if host_machine.system() != 'windows' or cpu_family not in ['aarch64', 'x86']
+    error('Use build-arm64ec.txt for ARM64X or build-win32.txt for WoW64')
+  endif
+  compilers += [cc, cpp]
+  if not wow64
+    foreach option : ['c_args', 'cpp_args', 'c_link_args', 'cpp_link_args']
+      if not get_option(option).contains('-marm64x')
+        error('Use build-arm64ec.txt with -marm64x for compilation and linking')
+      endif
+    endforeach
+  endif
+endif
+
+foreach compiler : compilers
+  if compiler.get_id() != 'clang' or not compiler.version().version_compare('>=23') or compiler.version().version_compare('>=24')
+    error('Use Clang 23 for macOS and LLVM-MinGW with Clang 23 for Windows')
+  endif
+endforeach
 
 mullion_include_dirs = [
   './include',
@@ -50,15 +75,6 @@ compiler_args = [
   '-fblocks',
   '-fmacro-prefix-map=' + source_prefix_path + '/=',
 ]
-
-if cpu_family == 'x86'
-  compiler_args += [
-    '-msse',
-    '-msse2',
-    '-msse3',
-    '-mfpmath=sse',
-  ]
-endif
 
 native_compiler_args = [
   '-Wimplicit-fallthrough',
@@ -166,54 +182,39 @@ case $v in *-dirty) [ -n "$2" ] || { echo "$v"; exit; }
 if mullion_crossbuild
   wine_builtin_dll = get_option('wine_builtin_dll')
 
-  if cpu_family == 'x86'
-    # Enable stdcall fixup on 32-bit
-    link_args += [
-      '-Wl,--enable-stdcall-fixup',
-      '-Wl,--kill-at',
-    ]
-    # Fix stack alignment issues with mingw on 32-bit
-    compiler_args += [
-      '-mpreferred-stack-boundary=2'
-    ]
-    if wine_builtin_dll
-      windows_native_install_dir = 'i386-windows'
-    else
-      windows_native_install_dir = 'syswow64'
-    endif
-    windows_builtin_install_dir = 'i386-windows'
-  elif cpu_family == 'x86_64'
-    if wine_builtin_dll
-      windows_native_install_dir = 'x86_64-windows'
-    else
-      windows_native_install_dir = 'system32'
-    endif
-    windows_builtin_install_dir = 'x86_64-windows'
-  elif cpu_family == 'aarch64'
-    if wine_builtin_dll
-      windows_native_install_dir = 'aarch64-windows'
-    else
-      windows_native_install_dir = 'system32'
-    endif
-    windows_builtin_install_dir = 'aarch64-windows'
-  else
-    error('invalid cpu family')
+  if wow64
+    link_args += ['-Wl,--enable-stdcall-fixup', '-Wl,--kill-at']
   endif
-
+  windows_builtin_install_dir = (wow64 ? 'i386' : cpu_family) + '-windows'
+  windows_system_dir = wow64 ? 'syswow64' : 'system32'
+  windows_native_install_dir = wine_builtin_dll ? windows_builtin_install_dir : windows_system_dir
   unix_install_dir = cpu_family + '-unix'
 else
   wine_builtin_dll = false
   windows_native_install_dir = ''
 endif
 
-native_compiler_arch = cpu_family == 'aarch64' ? 'arm64' : 'x86_64'
+native_compiler_arch = 'arm64'
 
-add_project_arguments(cpp.get_supported_arguments(compiler_args), language: 'cpp')
-add_project_arguments(clangpp.get_supported_arguments(native_compiler_args), language: 'cpp', native: true)
-add_project_arguments(cc.get_supported_arguments(compiler_args), language: 'c')
-add_project_arguments(clang.get_supported_arguments(native_compiler_args), language: 'c', native: true)
-add_project_link_arguments(cpp.get_supported_link_arguments(link_args), language: 'cpp')
-add_project_link_arguments(cc.get_supported_link_arguments(link_args), language: 'c')
+# clang 23 accepts these flags together. if a toolchain rejects the group, keep every flag it supports.
+foreach lang : ['cpp', 'c']
+  foreach for_build : [false, true]
+    probe = meson.get_compiler(lang, native: for_build)
+    flags = for_build ? native_compiler_args : compiler_args
+    if not probe.has_multi_arguments(flags)
+      flags = probe.get_supported_arguments(flags)
+    endif
+    add_project_arguments(flags, language: lang, native: for_build)
+  endforeach
+
+  probe = meson.get_compiler(lang)
+  flags = link_args
+  if not probe.has_multi_link_arguments(flags)
+    flags = probe.get_supported_link_arguments(flags)
+  endif
+  add_project_link_arguments(flags, language: lang)
+endforeach
+
 # the oldest macOS Mullion runs on: the Metal bridge uses its APIs without asking whether they are there (residency
 # sets, row-major matrices in acceleration structures) and asks for what is newer. a Metal library made for a newer
 # macOS does not load on it, and the SDK's own version is the metal compiler's default

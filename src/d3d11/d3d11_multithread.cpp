@@ -1,14 +1,11 @@
 #include "d3d11_multithread.hpp"
 #include "thread.hpp"
-#include "util_bit.hpp"
 #include "util_likely.hpp"
 #include <atomic>
 
 namespace mullion {
 
-void d3d11_device_mutex::lock() {
-  if (!protected_)
-    return;
+void d3d11_device_mutex::lock_protected() {
   uint32_t tid = mullion::this_thread::get_id();
   uint32_t expected = 0;
   while(!owner_.compare_exchange_weak(expected, tid, std::memory_order_acquire)) {
@@ -16,24 +13,16 @@ void d3d11_device_mutex::lock() {
       break;
     // better to spin here
     while (owner_.load(std::memory_order_relaxed)) {
-#if defined(MULLION_ARCH_X86)
-      _mm_pause();
-#elif defined(MULLION_ARCH_ARM64)
+#if defined(__aarch64__) || defined(__arm64ec__)
+      // YieldProcessor also adds a store barrier on ARM. the lock already supplies acquire and release
       __asm__ __volatile__("yield");
 #else
-// do nothing
+      YieldProcessor();
 #endif
     }
     expected = 0;
   }
   counter_++;
-}
-void d3d11_device_mutex::unlock() noexcept {
-  if (!protected_)
-    return;
-  counter_--;
-  if (likely(counter_ == 0))
-    owner_.store(0, std::memory_order_release);
 }
 
 bool d3d11_device_mutex::set_protected(bool Protected) {

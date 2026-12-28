@@ -108,7 +108,10 @@ static_assert(offsetof(SRVBufferGPUStorage, raw_length) == offsetof(SRVTexelBuff
 struct ShaderVisibleDescriptorGPUStorage {
   union {
     SRVTextureGPUStorage SRVTexture;
-    CBVCommonStorage ConstantBuffer;
+    struct {
+      uint64_t address;
+      uint64_t size;
+    } ConstantBuffer;
     UAVTextureGPUStorage UAVTexture;
     UAVTexelBufferGPUStorage UAVTexelBuffer;
     UAVBufferGPUStorage UAVBuffer;
@@ -221,9 +224,6 @@ public:
       buffer_ = new Buffer(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage), device_->GetMTLDevice());
 
       Flags<BufferAllocationFlag> flags;
-#ifdef __i386__
-      IMPLEMENT_ME
-#endif
       buffer_->rename(buffer_->allocate(flags));
       mapped_argument_buffer_ =
           reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(buffer_->current()->mappedMemory(0));
@@ -251,8 +251,7 @@ public:
       // buffer released in flight does (~MTLD3D12Buffer)
       device_->UnregisterVA(buffer_->current());
       EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer_)] {
-        if (!buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap))
-          device->UnregisterResidency(buffer->current()->buffer());
+        device->UnregisterResidency(buffer->current()->buffer());
       });
     } else if (mapped_argument_buffer_) {
       VirtualFree(mapped_argument_buffer_, 0, MEM_RELEASE);
@@ -293,8 +292,6 @@ public:
       return FAIL(E_INVALIDARG);
     auto &cpu_storage = descriptors_[Index];
     cpu_storage.type = ShaderVisibleDescriptorType::SRVTexture;
-    cpu_storage.SRVTexture.texture = Texture;
-    cpu_storage.SRVTexture.view = View;
     if (mapped_argument_buffer_) {
       auto &texture_view = Texture->view(View);
       auto &gpu_storage = mapped_argument_buffer_[Index];
@@ -323,7 +320,7 @@ public:
       return FAIL(E_INVALIDARG);
     auto &cpu_storage = descriptors_[Index];
     cpu_storage.type = ShaderVisibleDescriptorType::ConstantBuffer;
-    cpu_storage.ConstantBuffer.address = VA;
+    cpu_storage.ConstantBuffer.address = VA && SizeInBytes ? VA : device_->GetNullBuffer();
     cpu_storage.ConstantBuffer.size = SizeInBytes;
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
@@ -341,10 +338,7 @@ public:
       return FAIL(E_INVALIDARG);
     auto &cpu_storage = descriptors_[Index];
     cpu_storage.type = ShaderVisibleDescriptorType::UAVTexture;
-    cpu_storage.UAVTexture.texture = Texture; // 
-    cpu_storage.UAVTexture.view = View;
-    cpu_storage.UAVTexture.first_slice = FirstWSlice;
-    cpu_storage.UAVTexture.slice_count = WSize;
+    std::construct_at(&cpu_storage.UAVTexture, Texture, View, FirstWSlice, WSize);
     if (mapped_argument_buffer_) {
       auto &texture_view = Texture->view(View);
       auto &gpu_storage = mapped_argument_buffer_[Index];
@@ -368,9 +362,7 @@ public:
       return FAIL(E_INVALIDARG);
     auto &cpu_storage = descriptors_[Index];
     cpu_storage.type = ShaderVisibleDescriptorType::UAVTexelBuffer;
-    cpu_storage.UAVTexelBuffer.buffer = UAVBuffer;
-    cpu_storage.UAVTexelBuffer.slice = Slice;
-    cpu_storage.UAVTexelBuffer.view = View;
+    std::construct_at(&cpu_storage.UAVTexelBuffer, UAVBuffer, Slice.firstElement, Slice.elementCount, View.index);
     if (mapped_argument_buffer_) { 
       auto &gpu_storage = mapped_argument_buffer_[Index];
       if (UAVBuffer) {
@@ -400,8 +392,7 @@ public:
       return FAIL(E_INVALIDARG);
     auto &cpu_storage = descriptors_[Index];
     cpu_storage.type = ShaderVisibleDescriptorType::UAVBuffer;
-    cpu_storage.UAVBuffer.buffer = UAVBuffer;
-    cpu_storage.UAVBuffer.slice = Slice;
+    std::construct_at(&cpu_storage.UAVBuffer, UAVBuffer, Slice.byteOffset, Slice.byteLength, Slice.elementCount);
     if (mapped_argument_buffer_) {
       auto &gpu_storage = mapped_argument_buffer_[Index];
       if (UAVBuffer) {
@@ -423,8 +414,8 @@ public:
     auto &cpu_storage = descriptors_[Index];
     cpu_storage.type = ShaderVisibleDescriptorType::SRVTexelBuffer;
     cpu_storage.SRVTexelBuffer.buffer = Buffer;
-    cpu_storage.SRVTexelBuffer.slice = Slice;
     cpu_storage.SRVTexelBuffer.view = View;
+    cpu_storage.SRVTexelBuffer.slice = Slice;
     if (mapped_argument_buffer_) { 
       auto &gpu_storage = mapped_argument_buffer_[Index];
       if (Buffer) {
@@ -776,9 +767,6 @@ public:
       buffer_ = new Buffer(samplers_.size() * 2 * sizeof(SamplerGPUStorage), device_->GetMTLDevice());
 
       Flags<BufferAllocationFlag> flags;
-#ifdef __i386__
-      IMPLEMENT_ME
-#endif
       buffer_->rename(buffer_->allocate(flags));
       mapped_argument_buffer_ = reinterpret_cast<SamplerGPUStorage *>(buffer_->current()->mappedMemory(0));
       argument_buffer_gpu_address_ = buffer_->current()->gpuAddress();
@@ -824,8 +812,7 @@ public:
       // as the descriptor heap's (~MTLD3D12DescriptorHeapImpl)
       device_->UnregisterVA(buffer_->current());
       EndAfterWorkInFlight(device_, [device = device_, buffer = std::move(buffer_)] {
-        if (!buffer->current()->flags().test(BufferAllocationFlag::AllocatedOnHeap))
-          device->UnregisterResidency(buffer->current()->buffer());
+        device->UnregisterResidency(buffer->current()->buffer());
       });
     } else {
       free(mapped_argument_buffer_);

@@ -16,8 +16,8 @@ public:
   void recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation);
   uint32_t nextSuballocation();
 
-  Rc<BufferAllocation>
-  immediateName() {
+  const Rc<BufferAllocation> &
+  immediateName() const {
     return name_;
   }
 
@@ -50,7 +50,8 @@ private:
   mullion::mutex mutex_;
   Rc<BufferAllocation> name_;
   uint32_t name_suballocation_ = 0;
-  bool owned_by_command_list_ = false;
+  // zero while a command list can replay and rewind the cursor. its last release returns the unused slots.
+  std::atomic<uint32_t> immediate_count_;
 };
 
 class DynamicLinearTexture {
@@ -62,8 +63,8 @@ public:
   void updateImmediateName(uint64_t current_seq_id, Rc<TextureAllocation> &&allocation, bool owned_by_command_list);
   void recycle(uint64_t current_seq_id, Rc<TextureAllocation> &&allocation);
 
-  Rc<TextureAllocation>
-  immediateName() {
+  const Rc<TextureAllocation> &
+  immediateName() const {
     return name_;
   };
 

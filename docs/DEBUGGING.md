@@ -153,8 +153,8 @@ writes `shader_dump_<hash>.cso` into the working directory on selected failure p
 before any dump, and a dump file is checked before it is used as evidence. {logging: one dump format for both APIs,
 holding the bytecode, the stages, the root signature, the conversion options and the converted output}.
 
-**The converter.** With the `build_airconv_for_windows` option, the build also makes
-[`airconv`](../src/airconv/airconv_cli.cpp), a Windows program that converts a shader outside the game:
+**The converter.** The native arm64 [`airconv`](../src/airconv/airconv_cli.cpp) in the build's
+`src/airconv/darwin` directory uses the same converter objects as the Metal bridge.
 `airconv <shader> -S -o <output>` writes LLVM assembly, and `-A` a Metal library. Its conversion options are fixed,
 while a game's come from the device and the configuration, so its output is not necessarily what the game ran.
 Converted IR passes the LLVM verifier before optimization ([CODE.md 4.1](CODE.md#4-shaders)), except with `-O0`,
@@ -171,26 +171,38 @@ anisotropy. `MULLION_TRACE_SHADER=1` names the samplers that need either path.
 ([`mullion_shader_cache.cpp`](../src/mullion/mullion_shader_cache.cpp)). `MULLION_SHADER_CACHE=0` turns it off, and
 `MULLION_SHADER_CACHE_PATH` moves it to another absolute macOS directory. Metal keeps a separate cache of compiled
 pipelines, which `MULLION_USE_DEFAULT_METAL_CACHE=1` leaves at Metal's default ([`dxgi.cpp`](../src/dxgi/dxgi.cpp)).
+To put both caches and the binary archives on an external disk, export `MULLION_CACHE_ROOT` as an absolute,
+writable macOS directory before starting Wine. Mullion creates `mullion/<program>/` beneath it. A relative or
+empty value uses the system location. An explicit `MULLION_SHADER_CACHE_PATH` still takes precedence for the
+shader store and archives. Leave `MULLION_USE_DEFAULT_METAL_CACHE` unset to move the framework cache too.
 Each program's Metal cache is a folder of its own, and together they are held to `MULLION_METAL_CACHE_LIMIT` MB
 (default 8192, `0` for no limit): past it, the folders of the programs launched longest ago and not running are
 emptied, in the background at a program's start ([`cache.c`](../src/winemetal/unix/cache.c)). Metal's record of
 which archive entries a program used (`archiveUsage.db` in that folder) has a fixed size of 1 MB and is never trimmed:
 it is removed at a start that finds it nearly full, before Metal logs `MDB_MAP_FULL` at every write to it.
 
-**MetalFX.** A D3D12 temporal scaler (DLSS) is made on a thread of its own, where it also scales one frame of its
-own: MetalFX loads and compiles what a scaler needs at its first frame, which takes from a fraction of a second to
-minutes on a system short of memory, and held the game for as long. Until the scaler is ready the frames are
-upscaled by MetalFX's spatial scaler, which shows as a softer image without anti-aliasing. `MULLION_METALFX_WARM=0`
-makes the scaler where it is asked for, as before, to compare
+Metal holds that cache to about 1 GB a program and drops the rest, so compiled D3D12 pipelines are also kept in archive
+files in Mullion's own cache folder (`pipelines_*.metallib`). Metal reads a whole archive file into the program's
+memory to use it, so the cache records which file holds each pipeline, and only the files in use are open, up to 16 at
+once and 4 when macOS is short of memory ([`d3d12_device.cpp`](../src/d3d12/d3d12_device.cpp), `ArchiveShards`).
+
+**MetalFX.** D3D11 and D3D12 create temporal scalers on a worker and keep the last two configurations alongside
+the current one. D3D11 needs the first frame for motion history, so the encoder waits if the scaler is still being
+created ([`d3d11_context_impl.cpp`](../src/d3d11/d3d11_context_impl.cpp), `TemporalUpscale`).
+
+MetalFX loads and compiles more pipelines on the first frame. D3D12 warms the scaler with a frame of its own on
+the worker. Until then, the spatial scaler can show a softer image without anti-aliasing. If spatial scaling is
+unavailable, recording waits. To compare, `MULLION_METALFX_WARM=0` creates the D3D12 scaler while recording
+and skips the warm-up frame
 ([`d3d12_command_list.cpp`](../src/d3d12/d3d12_command_list.cpp), `TemporalUpscale`).
 
 **Memory.** `MULLION_LOSSY_TEXTURES=1` is a memory saver: Direct3D's private half and float textures (RGBA16F and the
 like, the large render targets of an HDR renderer) are made with Metal's lossy compression on an Apple8 GPU or later,
 and take half their memory, at a small cost in precision ([`mullion_memory.hpp`](../src/mullion/mullion_memory.hpp)).
-`MULLION_MEMORY_BUDGET=fixed` keeps the budget DXGI reports at 95% of the working set instead of following macOS's
-memory pressure. The pressure governor gives memory back while macOS is short of it: the texture pools empty at once,
+`MULLION_MEMORY_BUDGET=fixed` keeps the budget DXGI reports at the normal share regardless of macOS memory
+pressure. The pressure governor gives memory back while macOS is short of it: the texture pools empty at once,
 and the residency heartbeat ([`mullion_heartbeat.hpp`](../src/mullion/mullion_heartbeat.hpp)) leaves an idle game's
-memory to macOS. The budget at normal pressure is 0.7 of the working set;
+memory to macOS. The budget at normal pressure is 70% of the recommended working set.
 `MULLION_BUDGET_FACTOR=f` (0.25 to 0.95) sets another share
 ([`mullion_memory.hpp`](../src/mullion/mullion_memory.hpp)).
 Turning Mullion's cache off therefore does not make every compilation cold. A comparison uses a separate cache

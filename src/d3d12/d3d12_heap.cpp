@@ -17,6 +17,7 @@
  */
 
 #include "d3d12_device.hpp"
+#include "d3d12_heap_retry.hpp"
 #include "mullion_memory.hpp"
 #include "d3d12_pageable.hpp"
 #include "com/com_pointer.hpp"
@@ -28,9 +29,16 @@ class MTLD3D12HeapImpl : public MTLD3D12Pageable<MTLD3D12Heap> {
   D3D12_HEAP_DESC desc_;
   uint64_t residency_bytes_ = 0;
   std::atomic<int32_t> residency_ref_{1};
+  std::once_flag tiles_;
+  bool mapped_ = false;
 
 public:
   MTLD3D12HeapImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Heap>(pDevice) {}
+
+  uint64_t
+  EvictedBytes() const override {
+    return residency_bytes_ && residency_ref_.load(std::memory_order_acquire) == 0 ? residency_bytes_ : 0;
+  }
 
   void
   SetResidencyState(bool resident) override {
@@ -40,7 +48,6 @@ public:
     if (!resident) {
       while (cur > 0 && !residency_ref_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {}
       if (cur == 1) {
-        device_->UnregisterResidency(heap);
         device_->PooledMemory(int64_t(residency_bytes_));
         device_->resource_stats.evicted_objects.fetch_add(1, std::memory_order_relaxed);
         device_->resource_stats.evicted_bytes.fetch_add(int64_t(residency_bytes_), std::memory_order_relaxed);
@@ -48,7 +55,6 @@ public:
     } else {
       while (!residency_ref_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel)) {}
       if (cur == 0) {
-        device_->RegisterResidency(heap);
         device_->PooledMemory(-int64_t(residency_bytes_));
         device_->resource_stats.evicted_objects.fetch_sub(1, std::memory_order_relaxed);
         device_->resource_stats.evicted_bytes.fetch_sub(int64_t(residency_bytes_), std::memory_order_relaxed);
@@ -56,7 +62,15 @@ public:
     }
   }
 
-  // with what is placed on it, which work in flight may use
+  // placed resources carry their own residency. only sparse mappings reach the heap directly.
+  void
+  PrepareTiles() final {
+    if (heap)
+      std::call_once(tiles_, [this] {
+        mapped_ = device_->RegisterTileHeap(heap);
+      });
+  }
+
   ~MTLD3D12HeapImpl() {
     if (residency_bytes_) {
       device_->resource_stats.heaps.fetch_sub(1, std::memory_order_relaxed);
@@ -65,11 +79,13 @@ public:
         device_->PooledMemory(-int64_t(residency_bytes_));
         device_->resource_stats.evicted_objects.fetch_sub(1, std::memory_order_relaxed);
         device_->resource_stats.evicted_bytes.fetch_sub(int64_t(residency_bytes_), std::memory_order_relaxed);
-        return;
       }
     }
     if (heap)
-      EndAfterWorkInFlight(device_, [device = device_, heap = std::move(heap)] { device->UnregisterResidency(heap); });
+      EndAfterWorkInFlight(device_, [device = device_, heap = std::move(heap), mapped = mapped_] {
+        if (mapped)
+          device->UnregisterTileHeap(heap);
+      });
   }
 
   HRESULT STDMETHODCALLTYPE
@@ -128,16 +144,11 @@ public:
     info.sparse_page_size = device_->GetSparsePageSize();
     info.type = WMTHeapTypePlacement;
 
-    auto fits = [&] { return memory::Admit(device_->GetMTLDevice(), [&] { return uint64_t(info.size); }); };
-    if (!fits() && (device_->AgeTexturePool(0), device_->AgeBufferPool(0), device_->CommitResidency(), !fits()))
-      return FAIL(E_OUTOFMEMORY);
-    heap = device_->GetMTLDevice().newHeap(info);
-    if (!heap) {
-      device_->AgeTexturePool(0);
-      device_->AgeBufferPool(0);
-      device_->CommitResidency();
-      heap = device_->GetMTLDevice().newHeap(info);
-    }
+    auto device = device_->GetMTLDevice();
+    heap = AllocateHeap(
+        [&] { return memory::Admit(device, [&] { return uint64_t(info.size); }); },
+        [&] { return device.newHeap(info); }, [&] { device_->DrainPools(); }
+    );
     // Metal makes no heap of a size it cannot give
     if (!heap)
       return FAIL(E_OUTOFMEMORY);
@@ -150,10 +161,7 @@ public:
       device_->PooledMemory(int64_t(residency_bytes_));
       device_->resource_stats.evicted_objects.fetch_add(1, std::memory_order_relaxed);
       device_->resource_stats.evicted_bytes.fetch_add(int64_t(residency_bytes_), std::memory_order_relaxed);
-    } else {
-      device_->RegisterResidency(heap);
     }
-
     return S_OK;
   }
 

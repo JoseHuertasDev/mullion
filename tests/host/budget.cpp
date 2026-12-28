@@ -33,7 +33,7 @@ main() {
   {
     const uint64_t ws = (uint64_t(16) << 30) / 3 * 2;
     const uint64_t limit = ws / 20 * 19;
-    const uint64_t share = ws / 10000 * 3400;
+    const uint64_t share = ws / 10000 * 4500;
     const uint64_t allocated = uint64_t(3600) << 20;
     const uint64_t warning = mullion::memory::BudgetAt(limit, share, 2, allocated, 0);
     const uint64_t critical = mullion::memory::BudgetAt(limit, share, 4, allocated, 0);

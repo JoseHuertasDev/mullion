@@ -16,6 +16,7 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <cstring>
 #include "com/com_pointer.hpp"
 #include "mullion_memory.hpp"
 #include "d3d11_device.hpp"
@@ -81,6 +82,14 @@ struct BufferViewInfo {
   uint32_t viewElementWidth;
   uint32_t byteOffset;
   uint32_t byteWidth;
+
+  BufferSlice
+  slice() const {
+    return {.byteOffset = byteOffset,
+            .firstElement = viewElementOffset,
+            .byteLength = byteWidth,
+            .elementCount = viewElementWidth};
+  }
 };
 
 class D3D11Buffer : public TResourceBase<tag_buffer> {
@@ -91,6 +100,7 @@ private:
   uint64_t share_id_ = 0;
 
   Rc<DynamicBuffer> dynamic_;
+  VertexTable vertex_table_;
 
   using SRVBase = TResourceViewBase<tag_shader_resource_view<D3D11Buffer>>;
 
@@ -104,7 +114,7 @@ private:
         SRVBase(pDesc, pResource, pDevice) {
       buffer_ = pResource->buffer_.ptr();
       view_id_ = info.viewKey;
-      slice_ = {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };
+      slice_ = info.slice();
       subset_ = ResourceSubsetState(info.byteOffset, info.byteWidth);
     }
 
@@ -122,7 +132,7 @@ private:
         UAVBase(pDesc, pResource, pDevice) {
       buffer_ = pResource->buffer_.ptr();
       view_id_ = info.viewKey;
-      slice_ = {info.byteOffset, info.byteWidth, info.viewElementOffset, info.viewElementWidth };
+      slice_ = info.slice();
       counter_ = std::move(counter);
       subset_ = ResourceSubsetState(info.byteOffset, info.byteWidth);
     }
@@ -162,7 +172,6 @@ public:
       TResourceBase<tag_buffer>(*pDesc, device) {
     buffer_ = new Buffer(pDesc->ByteWidth, device->GetMTLDevice());
     Flags<BufferAllocationFlag> flags;
-    // if (pDesc->Usage != D3D11_USAGE_DEFAULT)
     if (pDesc->Usage == D3D11_USAGE_IMMUTABLE)
       flags.set(BufferAllocationFlag::GpuReadonly);
     if (pDesc->Usage == D3D11_USAGE_DEFAULT && pDesc->CPUAccessFlags) {
@@ -170,24 +179,29 @@ public:
         flags.set(BufferAllocationFlag::CpuWriteCombined);
     } else if (pDesc->Usage == D3D11_USAGE_DYNAMIC ||
         (pDesc->Usage == D3D11_USAGE_DEFAULT && !(pDesc->BindFlags & kD3D11OutputBindFlags))) {
-      if (!m_parent->IsTraced())
+      // Map exposes dynamic memory directly to the application's scalar and ordered stores.
+      if (pDesc->Usage == D3D11_USAGE_DEFAULT && !m_parent->IsTraced())
         flags.set(BufferAllocationFlag::CpuWriteCombined);
       flags.set(BufferAllocationFlag::SuballocateFromOnePage);
-#ifdef __i386__
-      flags.set(BufferAllocationFlag::CpuPlaced);
-#endif
     } else if (pInitialData || !(pDesc->BindFlags & kD3D11OutputBindFlags)) {
       flags.set(BufferAllocationFlag::GpuManaged);
     } else {
       flags.set(BufferAllocationFlag::GpuPrivate);
     }
     auto allocation = buffer_->allocate(flags);
+    if (!allocation->buffer())
+      throw std::bad_alloc();
     auto &initializer = device->GetMullionDevice().queue().initializer;
     if (pInitialData) {
       allocation->updateContents(0, pInitialData->pSysMem, pDesc->ByteWidth);
     } else if (flags.test(BufferAllocationFlag::GpuPrivate)) {
       initializer.initWithZero(allocation.ptr(), 0, buffer_->length());
     }
+#ifdef __i386__
+    else if (mappable_default_) {
+      std::memset(allocation->mappedMemory(0), 0, pDesc->ByteWidth);
+    }
+#endif
     auto _ = buffer_->rename(std::move(allocation));
     D3D11_ASSERT(_.ptr() == nullptr);
     structured = pDesc->MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
@@ -217,11 +231,15 @@ public:
     return S_OK;
   }
 
-  Rc<DynamicBuffer>
+  DynamicBuffer *
   dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) override {
     *pBufferLength = desc.ByteWidth;
     *pBindFlags = desc.BindFlags;
-    return dynamic_;
+    return dynamic_.ptr();
+  }
+  VertexTable *
+  immutableVertexTable() final {
+    return desc.Usage == D3D11_USAGE_IMMUTABLE ? &vertex_table_ : nullptr;
   }
   Buffer *
   defaultMappableBuffer(UINT &byte_width) final {
@@ -436,7 +454,7 @@ HRESULT
 CreateBuffer(
     MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
     ID3D11Buffer **ppBuffer
-) {
+) try {
   // the allocation stays within the working set where going past it panics the kernel (mullion_memory.hpp)
   if (!memory::Admit(pDevice->GetMTLDevice(), [&] { return uint64_t(pDesc->ByteWidth); }))
     return E_OUTOFMEMORY;
@@ -446,6 +464,8 @@ CreateBuffer(
     return CreateSharedBuffer(pDevice, pDesc, pInitialData, ppBuffer);
   *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new D3D11Buffer(pDesc, pInitialData, pDevice)));
   return S_OK;
+} catch (const std::bad_alloc &) {
+  return E_OUTOFMEMORY;
 }
 
 HRESULT

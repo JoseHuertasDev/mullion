@@ -4,7 +4,9 @@
 #include <cstdlib>
 #include <cstring>
 #include "nt/air_builder.hpp"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -17,7 +19,6 @@
 #include "llvm/Support/VersionTuple.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Linker/Linker.h"
-#include "llvm/Passes/StandardInstrumentations.h"
 #include "llvm/Transforms/Scalar/LowerExpectIntrinsic.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Scalar/SROA.h"
@@ -47,6 +48,7 @@
 #include "transforms/lower_16bit_texread.hpp"
 #include "transforms/merge_sample_branches.hpp"
 #include "transforms/merge_minmax_branches.hpp"
+#include "transforms/order_texture_accesses.hpp"
 #include "transforms/simdgroup_implicit_membarrier.hpp"
 #include "transforms/hoist_loads.hpp"
 
@@ -61,7 +63,7 @@ namespace mullion {
 
 void initializeModule(llvm::Module &M) {
   M.setSourceFileName("airconv_generated.metal");
-  M.setTargetTriple("air64-apple-macosx14.0.0");
+  M.setTargetTriple(llvm::Triple("air64-apple-macosx14.0.0"));
   M.setDataLayout(
     "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:"
     "64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-"
@@ -99,7 +101,7 @@ hasDeclaredFunctionWithPrefix(const llvm::Module &M, std::initializer_list<Strin
   for (const auto &F : M)
     if (F.isDeclaration())
       for (auto P : Prefixes)
-        if (F.getName().startswith(P))
+        if (F.getName().starts_with(P))
           return true;
   return false;
 }
@@ -116,11 +118,11 @@ AvoidNarrowedSignBitCounts(llvm::Module &M) {
       if (auto Call = dyn_cast<CallInst>(&I))
         if (auto Callee = Call->getCalledFunction();
             Callee && Call->arg_size() >= 1 && Call->getType()->getScalarSizeInBits() == 32 &&
-            (Callee->getName().startswith("air.clz.") || Callee->getName().startswith("air.popcount.")))
+            (Callee->getName().starts_with("air.clz.") || Callee->getName().starts_with("air.popcount.")))
           counts.push_back(Call);
   for (auto Call : counts) {
     auto Name = Call->getCalledFunction()->getName();
-    bool Leading = Name.startswith("air.clz.");
+    bool Leading = Name.starts_with("air.clz.");
     auto Suffix = Name.substr(Leading ? strlen("air.clz") : strlen("air.popcount")); // ".i32", ".v2i32"...
     auto Ty = Call->getType();
     auto Attrs = Call->getCalledFunction()->getAttributes();
@@ -230,7 +232,7 @@ MeshRegisterVaryings(const MDNode *Node, StringRef Kind, std::set<uint64_t> &Ind
 // read_dxil), and so Metal contracts none of them. what nothing of that depends on may: in each vertex and mesh
 // function, an operation the front end left free (it has afn, as every one that was not precise does) on which no
 // output but a register varying (dxbc::varying_name) and no branch depends gets contract, reassoc and arcp, as a
-// pixel shader's operations have. what the position depends on stays as written, so any two shaders that compute it
+// DXIL pixel shader's operations have. what the position depends on stays as written, so any two shaders that compute it
 // the same way still give the same: a value it takes from memory that the function also writes could depend on
 // anything, so such a function stays as it is. object and kernel functions, a later stage's inputs, stay as written.
 // MULLION_AIRCONV_SKIP=position-contraction keeps every operation of those stages as written
@@ -261,7 +263,7 @@ ContractOutsidePosition(llvm::Module &M) {
       SmallVector<Value *, 32> Roots;
       bool Writes = false;
       for (auto &I : instructions(*F)) {
-        if (auto Branch = dyn_cast<BranchInst>(&I); Branch && Branch->isConditional())
+        if (auto Branch = dyn_cast<CondBrInst>(&I))
           Roots.push_back(Branch->getCondition());
         else if (auto Switch = dyn_cast<SwitchInst>(&I))
           Roots.push_back(Switch->getCondition());
@@ -281,10 +283,10 @@ ContractOutsidePosition(llvm::Module &M) {
         } else if (auto Call = dyn_cast<CallInst>(&I)) {
           auto Callee = Call->getCalledFunction();
           auto Name = Callee ? Callee->getName() : StringRef();
-          if (Name.startswith("air.set_") && Name.contains("_mesh")) {
+          if (Name.starts_with("air.set_") && Name.contains("_mesh")) {
             auto Index = Call->arg_size() > 1 ? dyn_cast<ConstantInt>(Call->getArgOperand(1)) : nullptr;
-            bool Free = Index && ((Name.startswith("air.set_vertex_data_mesh") && FreeVertexData.count(Index->getZExtValue())) ||
-                                  (Name.startswith("air.set_primitive_data_mesh") &&
+            bool Free = Index && ((Name.starts_with("air.set_vertex_data_mesh") && FreeVertexData.count(Index->getZExtValue())) ||
+                                  (Name.starts_with("air.set_primitive_data_mesh") &&
                                    FreePrimitiveData.count(Index->getZExtValue())));
             if (!Free)
               for (auto &Arg : Call->args())
@@ -343,45 +345,33 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     }
   });
 
-  // Following optimization passes are picked from default LLVM pipelines
-  // An unoptimized shader can make PSO compilation take a very long time
-  // But a full optimization pipeline is also too heavy
-  // So we choose some passes that really matter to run
-
-  // Thread-local LLVM analysis managers and PassBuilder: avoid rebuilding and
-  // re-registering all analyses on every shader compilation (blackwine 0026c5b).
-  struct ThreadLocalPassPipelines {
+  struct AnalysisManagers {
+    PassInstrumentationCallbacks PIC;
+    PassBuilder PB;
     LoopAnalysisManager LAM;
     FunctionAnalysisManager FAM;
     CGSCCAnalysisManager CGAM;
     ModuleAnalysisManager MAM;
-    llvm::PassInstrumentationCallbacks PIC;
-    PassBuilder PB;
 
-    ThreadLocalPassPipelines() : PB(nullptr, PipelineTuningOptions(), {}, &PIC) {
+    AnalysisManagers() : PB(nullptr, PipelineTuningOptions(), {}, &PIC) {
       PB.registerModuleAnalyses(MAM);
       PB.registerCGSCCAnalyses(CGAM);
       PB.registerFunctionAnalyses(FAM);
       PB.registerLoopAnalyses(LAM);
       PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
     }
-
-    void
-    clearAnalyses() {
-      LAM.clear();
-      FAM.clear();
-      CGAM.clear();
-      MAM.clear();
-    }
   };
-  thread_local ThreadLocalPassPipelines tl_pipelines;
-  auto &FAM = tl_pipelines.FAM;
-  auto &MAM = tl_pipelines.MAM;
-  auto &PB = tl_pipelines.PB;
-  struct ClearGuard {
-    ThreadLocalPassPipelines &p;
-    ~ClearGuard() { p.clearAnalyses(); }
-  } clear_guard{tl_pipelines};
+  thread_local AnalysisManagers Managers;
+  llvm::scope_exit Clear([] {
+    // clear outer proxies first, before a new shader can reuse an IR address
+    Managers.MAM.clear();
+    Managers.CGAM.clear();
+    Managers.FAM.clear();
+    Managers.LAM.clear();
+  });
+  auto &MAM = Managers.MAM;
+  auto &FAM = Managers.FAM;
+  auto &PB = Managers.PB;
 
   bool has_always_inline = false;
   bool has_internal_def = false;
@@ -414,7 +404,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     if (hasDeclaredFunctionWithPrefix(M, {"llvm.expect."}))
       EarlyFPM.addPass(LowerExpectIntrinsicPass());
     EarlyFPM.addPass(SimplifyCFGPass());
-    EarlyFPM.addPass(SROAPass());
+    EarlyFPM.addPass(SROAPass(SROAOptions::PreserveCFG));
     EarlyFPM.addPass(EarlyCSEPass());
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(EarlyFPM), true /* ? */));
   }
@@ -447,24 +437,24 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     FunctionPassManager GlobalCleanupPM;
     // MULLION_AIRCONV_SKIP=sample-branch-merge leaves a branch per sample (SampleImplicit)
     if (auto skip = (getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP")); !skip || !strstr(skip, "sample-branch-merge"))
-      GlobalCleanupPM.addPass(air::MergeSampleBranchesPass());
+      GlobalCleanupPM.addPass(llvm::air::MergeSampleBranchesPass());
     else
-      GlobalCleanupPM.addPass(air::MergeSampleBranchesPass(false));
+      GlobalCleanupPM.addPass(llvm::air::MergeSampleBranchesPass(false));
     // MULLION_AIRCONV_SKIP=minmax-branch-merge leaves a minimum and maximum filter branch per sample (MinMaxFilter)
     {
       auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
-      GlobalCleanupPM.addPass(air::MergeMinMaxBranchesPass(!skip || !strstr(skip, "minmax-branch-merge")));
+      GlobalCleanupPM.addPass(llvm::air::MergeMinMaxBranchesPass(!skip || !strstr(skip, "minmax-branch-merge")));
     }
     GlobalCleanupPM.addPass(InstCombinePass());
 
     GlobalCleanupPM.addPass(SimplifyCFGPass(SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
 
-    GlobalCleanupPM.addPass(air::Lower16BitTexReadPass());
+    GlobalCleanupPM.addPass(llvm::air::Lower16BitTexReadPass());
     // MULLION_AIRCONV_SKIP names what the converter leaves out, to find the one a shader goes wrong with
     auto skip = getenv("MULLION_AIRCONV_SKIP") ?: getenv("DXMT_AIRCONV_SKIP");
     if (!skip || !strstr(skip, "simdgroup-barrier"))
-      GlobalCleanupPM.addPass(air::SimdgroupImplicitMemBarrierPass());
-    GlobalCleanupPM.addPass(air::GuardOutOfBoundsPass());
+      GlobalCleanupPM.addPass(llvm::air::SimdgroupImplicitMemBarrierPass());
+    GlobalCleanupPM.addPass(llvm::air::GuardOutOfBoundsPass());
 
     // avoid building LoopSimplify, LCSSA, ScalarEvolution and MemorySSA on loop-free functions
     struct ConditionalLICMPass : PassInfoMixin<ConditionalLICMPass> {
@@ -499,7 +489,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
           return PreservedAnalyses::all();
         FunctionPassManager PM;
         if (F.size() > 1)
-          PM.addPass(GVNPass(GVNOptions().setPRE(false).setLoadPRE(false)));
+          PM.addPass(GVNPass(GVNOptions().setScalarPRE(false).setLoadPRE(false)));
         PM.addPass(InstCombinePass());
         PM.addPass(EarlyCSEPass());
         return PM.run(F, AM);
@@ -507,9 +497,10 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
     };
     GlobalCleanupPM.addPass(CompactShaderPass());
     GlobalCleanupPM.addPass(ADCEPass());
+    GlobalCleanupPM.addPass(llvm::air::OrderTextureAccessesPass());
     // loads move ahead of what uses them, at most 32 registers of values ahead: more, and Metal's compiler spills them
     if (!skip || !strstr(skip, "hoist-loads"))
-      GlobalCleanupPM.addPass(air::HoistLoadsPass(32));
+      GlobalCleanupPM.addPass(llvm::air::HoistLoadsPass(32));
 
     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(GlobalCleanupPM), true /* ? */));
   }
@@ -534,7 +525,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
       ModulePassManager InlinePM;
       InlinePM.addPass(AlwaysInlinerPass());
       FunctionPassManager PostInlineFPM;
-      PostInlineFPM.addPass(SROAPass());
+      PostInlineFPM.addPass(SROAPass(SROAOptions::PreserveCFG));
       PostInlineFPM.addPass(InstCombinePass());
       PostInlineFPM.addPass(SimplifyCFGPass(SimplifyCFGOptions().convertSwitchRangeToICmp(true)));
       PostInlineFPM.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), /*UseMemorySSA=*/true));
@@ -566,7 +557,7 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
       auto *Inputs = dyn_cast_or_null<MDNode>(Entry->getOperand(2));
       if (!F || !Inputs)
         continue;
-      if (!F->getName().endswith("_pxrate9"))
+      if (!F->getName().ends_with("_pxrate9"))
         continue;
 
         bool hasPerSample = false;
@@ -684,8 +675,8 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
       if (!F)
         continue;
       for (auto &BB : *F) {
-        auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
-        if (!BI || !BI->isConditional())
+        auto *BI = dyn_cast<CondBrInst>(BB.getTerminator());
+        if (!BI)
           continue;
         auto *Or = dyn_cast<BinaryOperator>(BI->getCondition());
         if (!Or || Or->getOpcode() != Instruction::Or)
@@ -783,17 +774,17 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
 
         // Redirect PhiBB directly to EndBB, bypassing the entire VRS 4-sample loop & allocas!
         // Remove all instructions in PhiBB after the PHI nodes, then branch to EndBB.
-        Instruction *FirstNonPhi = PhiBB->getFirstNonPHI();
-        if (FirstNonPhi) {
+        auto FirstNonPhi = PhiBB->getFirstNonPHIIt();
+        if (FirstNonPhi != PhiBB->end()) {
           SmallVector<Instruction *, 32> ToDrop;
-          for (auto it = FirstNonPhi->getIterator(); it != PhiBB->end(); ++it)
+          for (auto it = FirstNonPhi; it != PhiBB->end(); ++it)
             ToDrop.push_back(&*it);
           for (auto it = ToDrop.rbegin(); it != ToDrop.rend(); ++it) {
             (*it)->replaceAllUsesWith(UndefValue::get((*it)->getType()));
             (*it)->eraseFromParent();
           }
         }
-        BranchInst::Create(EndBB, PhiBB);
+        UncondBrInst::Create(EndBB, PhiBB);
 
         // Clean up all dead/unreachable blocks, loops, and 16 allocas with LLVM passes
         PassBuilder PB2;
@@ -915,8 +906,7 @@ linkTessellation(llvm::Module &M) {
     F->removeFnAttr(Attribute::Convergent);
     F->addFnAttr(Attribute::NoUnwind);
     F->addFnAttr(Attribute::WillReturn);
-    F->addFnAttr(Attribute::ReadOnly);
-    F->addFnAttr(Attribute::ArgMemOnly);
+    F->setMemoryEffects(MemoryEffects::argMemOnly(ModRefInfo::Ref));
   }
 }
 

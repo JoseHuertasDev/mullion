@@ -6,9 +6,10 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
-#include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Verifier.h"
-#include "llvm/Transforms/Scalar.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Transforms/Scalar/ADCE.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
 
 // A late split of a side-effect-free, acyclic VS. The producer runs the exact
 // control flow and the consumer reads only the values at the frequency change.
@@ -63,7 +64,7 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
   auto isSample = [](const Instruction &i) {
     auto call = dyn_cast<CallInst>(&i);
     auto f = call ? call->getCalledFunction() : nullptr;
-    return f && f->getName().startswith("air.sample_texture_");
+    return f && f->getName().starts_with("air.sample_texture_");
   };
   for (auto &i : instructions(fn)) {
     if (auto r = dyn_cast<ReturnInst>(&i)) {
@@ -75,7 +76,7 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
       if (!f || !call->onlyReadsMemory() || !call->doesNotThrow() || !call->hasFnAttr(Attribute::WillReturn))
         return false;
       auto n = f->getName();
-      if (!n.startswith("air.") || n.contains("simd") || n.contains("thread") || n.contains("barrier") ||
+      if (!n.starts_with("air.") || n.contains("simd") || n.contains("thread") || n.contains("barrier") ||
           n.contains("atomic") || n.contains("derivative"))
         return false;
       // A texture sample is a vertex-rate term even if its coordinates
@@ -86,7 +87,7 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
         ++samples;
       } else if (n.contains("sample_"))
         return false;
-    } else if ((i.isTerminator() && !isa<BranchInst>(i)) || i.mayHaveSideEffects() ||
+    } else if ((i.isTerminator() && !isa<CondBrInst, UncondBrInst>(i)) || i.mayHaveSideEffects() ||
                isa<AllocaInst>(i) || i.isAtomic() || (isa<LoadInst>(i) && cast<LoadInst>(i).isVolatile()))
       return false;
     if (++count > 8192)
@@ -105,7 +106,7 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
     seen.insert(bb);
     for (auto &i : *bb) {
       if (varying.count(&i) || any_of(i.operands(), [&](const Use &u) { return varying.count(u.get()); })) {
-        if (isa<BranchInst>(i))
+        if (isa<CondBrInst, UncondBrInst>(i))
           return false;
         varying.insert(&i);
       } else if (isa<PHINode>(i) || any_of(i.operands(), [&](const Use &u) { return per.count(u.get()); }))
@@ -204,8 +205,8 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
     if (used == words || !head || !join || !join->hasNPredecessors(2) ||
         !dom.dominates(head, exit->getParent()))
       continue;
-    auto br = dyn_cast<BranchInst>(head->getTerminator());
-    if (!br || !br->isConditional() || (br->getSuccessor(0) != join && br->getSuccessor(1) != join))
+    auto br = dyn_cast<CondBrInst>(head->getTerminator());
+    if (!br || (br->getSuccessor(0) != join && br->getSuccessor(1) != join))
       continue;
     auto guard = dyn_cast<Instruction>(br->getCondition());
     if (!guard || !per.count(guard))
@@ -270,7 +271,7 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
   auto type = FunctionType::get(producer ? b.getVoidTy() : fn->getReturnType(), types, false);
   auto next = Function::Create(type, fn->getLinkage(), "split", module);
   next->takeName(fn);
-  next->getBasicBlockList().splice(next->begin(), fn->getBasicBlockList());
+  next->splice(next->begin(), fn);
   b.SetInsertPoint(&*next->getEntryBlock().getFirstInsertionPt());
   Value *data = nullptr;
   if (producer) {
@@ -354,13 +355,23 @@ split(llvm::Module &module, bool producer, unsigned index, unsigned words, llvm:
                                          MDNode::get(ctx, args)}));
   }
   fn->eraseFromParent();
-  legacy::FunctionPassManager pass(&module);
-  pass.add(createAggressiveDCEPass());
-  pass.add(createCFGSimplificationPass());
-  pass.add(createAggressiveDCEPass());
-  pass.doInitialization();
-  pass.run(*next);
-  pass.doFinalization();
+  {
+    LoopAnalysisManager lam;
+    FunctionAnalysisManager fam;
+    CGSCCAnalysisManager cgam;
+    ModuleAnalysisManager mam;
+    PassBuilder pb;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    FunctionPassManager fpm;
+    fpm.addPass(ADCEPass());
+    fpm.addPass(SimplifyCFGPass());
+    fpm.addPass(ADCEPass());
+    fpm.run(*next, fam);
+  }
   // Do not publish a pair if the producer retained a sample or the
   // consumer did not preserve the original number of sample calls.
   if (samples && unsigned(llvm::count_if(instructions(next), isSample)) != (producer ? 0u : samples))
