@@ -33,6 +33,7 @@
 #include "transforms/texel_run.hpp"
 #include "transforms/sphere_bounds.hpp"
 #include "transforms/clarberg.hpp"
+#include "transforms/switch_meld.hpp"
 #include <bit>
 #include <limits>
 #include <memory>
@@ -2539,6 +2540,8 @@ struct Compilation {
 
   int
   Write(sm50_bitcode_t *ppBitcode) {
+    if (mullion::switch_meld::run(*module) && llvm::verifyModule(*module, &out))
+      return Fail();
     auto compiled = new SM50CompiledBitcodeInternal();
     llvm::raw_svector_ostream OS(compiled->vec);
     mullion::metallib::MetallibWriter().Write(*module, OS);
