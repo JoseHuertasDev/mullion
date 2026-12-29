@@ -8907,12 +8907,16 @@ API_AVAILABLE(macos(26.0)) metal4_compute(MullionMetal4Encoder *state, const str
     }
     case WMTComputeCommandMemoryBarrier: {
       struct wmtcmd_compute_memory_barrier *body = (struct wmtcmd_compute_memory_barrier *)next;
+      bool has_pending = state->hazards.read_count || state->hazards.write_count || state->hazards.reads_overflowed ||
+                         state->hazards.active_stage || state->hazards.has_compute_work;
       MTLStages after = MTLStageDispatch | (MTLStages)state->hazards.active_stage;
+      MTLStages before =
+          has_pending ? (MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure) : MTLStageDispatch;
       MTL4VisibilityOptions visibility =
           (body->scope & WMTBarrierScopeAliases) || state->hazards.has_heap_access
               ? (MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias)
               : MTL4VisibilityOptionDevice;
-      [encoder barrierAfterEncoderStages:after beforeEncoderStages:MTLStageDispatch visibilityOptions:visibility];
+      [encoder barrierAfterEncoderStages:after beforeEncoderStages:before visibilityOptions:visibility];
       metal4_hazard_reset(&state->hazards);
       break;
     }
@@ -9185,6 +9189,7 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
           metal4_resident_flags(state->owner, (id<MTLBuffer>)body->scratch, Metal4ResidentTransient);
         // TLAS builds indirectly reference BLASes via instance_buffer; serialize after any prior AS write
         bool force_barrier = body->info.instances && hazards->has_accel_writes;
+        bool geom_has_heap = false;
         struct metal4_range_entry reads[4];
         uint32_t read_count = 0;
         if (body->src)
@@ -9198,7 +9203,7 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
                                                            body->info.instance_count_offset, sizeof(uint32_t));
         } else {
           const struct WMTAccelerationStructureGeometry *geometries = body->info.geometries.ptr;
-          for (uint32_t i = 0; !force_barrier && i < body->info.geometry_count; i++) {
+          for (uint32_t i = 0; !(force_barrier && geom_has_heap) && i < body->info.geometry_count; i++) {
             const struct WMTAccelerationStructureGeometry *g = &geometries[i];
             struct metal4_range_entry bufs[3] = {
                 metal4_blit_buffer_range((id<MTLBuffer>)g->buffer, g->offset, UINT64_MAX),
@@ -9206,10 +9211,9 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
                 metal4_blit_buffer_range((id<MTLBuffer>)g->transform_buffer, g->transform_offset, UINT64_MAX),
             };
             for (unsigned k = 0; k < 3; k++) {
-              if (metal4_range_list_overlaps(hazards->writes, hazards->write_count, &bufs[k])) {
+              geom_has_heap |= bufs[k].is_heap;
+              if (!force_barrier && metal4_range_list_overlaps(hazards->writes, hazards->write_count, &bufs[k]))
                 force_barrier = true;
-                break;
-              }
             }
           }
         }
@@ -9221,6 +9225,7 @@ API_AVAILABLE(macos(26.0)) metal4_acceleration(MullionMetal4Encoder *state, cons
           writes[write_count++] = metal4_blit_buffer_range((id<MTLBuffer>)body->scratch, body->scratch_offset,
                                                            scratch_len ? scratch_len : UINT64_MAX);
         }
+        hazards->has_heap_access |= geom_has_heap;
         metal4_hazard_sync(encoder, hazards, MTLStageAccelerationStructure, reads, read_count, writes, write_count,
                            force_barrier, true);
         if (!body->info.instances) {
