@@ -335,7 +335,10 @@ shouldVerifyModule() {
 #else
   static const bool verify = [] {
     const char *env = getenv("MULLION_AIRCONV_VERIFY");
-    return env && env[0] != '\0' && env[0] != '0';
+    if (!env || env[0] == '\0')
+      return false;
+    StringRef value(env);
+    return value != "0" && !value.equals_insensitive("false") && !value.equals_insensitive("off");
   }();
   return verify;
 #endif

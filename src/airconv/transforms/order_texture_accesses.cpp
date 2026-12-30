@@ -120,36 +120,6 @@ orderAfter(CallInst &Access, const Descriptor &Of, const LoopInfo &Loops) {
 }
 
 static bool
-isStaticBase(const Value *Base, const DataLayout &DL) {
-  if (isa<Argument>(Base))
-    return true;
-  auto *Load = dyn_cast<LoadInst>(Base);
-  if (!Load)
-    return false;
-  APInt Offset(DL.getIndexTypeSizeInBits(Load->getPointerOperandType()), 0);
-  return isa<Argument>(Load->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, Offset, true));
-}
-
-static bool
-isDynamicHandle(const Value *Handle, const DataLayout &DL) {
-  auto *Load = dyn_cast<LoadInst>(Handle);
-  if (!Load)
-    return true;
-  APInt Offset(DL.getIndexTypeSizeInBits(Load->getPointerOperandType()), 0);
-  auto *Base = Load->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, Offset, true);
-  return !isStaticBase(Base, DL);
-}
-
-static bool
-sameDescriptor(const Descriptor &A, const Descriptor &B, const DataLayout &DL) {
-  if (A == B)
-    return true;
-  if (A.second == B.second && isa<LoadInst>(A.first) && isa<LoadInst>(B.first))
-    return descriptor(A.first, DL) == descriptor(B.first, DL);
-  return false;
-}
-
-static bool
 isShaderEntryPoint(const Function &F) {
   const Module *M = F.getParent();
   if (!M)
@@ -165,16 +135,15 @@ isShaderEntryPoint(const Function &F) {
   return false;
 }
 
-// Whether any reachable subsequent access on the same (or potentially aliasing) texture needs this fence.
-// Preserves RAW, WAW (including MSAA UAV plane overwrites in d3d12_sm67), texture atomics, and any earlier
-// read-before-write ordering established by orderAfter.
+// Whether any reachable subsequent texture access (of any descriptor) or unknown memory call needs this fence.
+// Conservatively assumes distinct descriptors may alias in D3D12, so only pure trailing fences (no reachable
+// texture read/write/sample/gather/atomic or unknown call) and redundant consecutive fences on the same handle
+// are eliminated.
 static bool
-isFenceNeeded(CallInst &Fence, const DataLayout &DL) {
+isFenceNeeded(CallInst &Fence) {
   if (Fence.arg_size() < 1)
     return true;
   auto *Handle = Fence.getArgOperand(0);
-  auto Of = descriptor(Handle, DL);
-  bool Dynamic = isDynamicHandle(Handle, DL);
   SmallPtrSet<BasicBlock *, 16> Seen;
   SmallVector<BasicBlock::iterator, 16> Work{std::next(Fence.getIterator())};
   while (!Work.empty()) {
@@ -193,18 +162,15 @@ isFenceNeeded(CallInst &Fence, const DataLayout &DL) {
           (!Name.starts_with("air.") && !Name.starts_with("llvm.") && Call->mayReadOrWriteMemory()))
         return true;
       if (Name.starts_with("air.fence_texture")) {
-        if (!Dynamic && Call->arg_size() >= 1 && sameDescriptor(Of, descriptor(Call->getArgOperand(0), DL), DL)) {
+        if (Call->arg_size() >= 1 && Call->getArgOperand(0) == Handle) {
           Stopped = true;
           break;
         }
         continue;
       }
       if (Name.starts_with("air.read_") || Name.starts_with("air.write_") || Name.starts_with("air.sample_") ||
-          Name.starts_with("air.gather_") || isAtomic(Name)) {
-        if (Dynamic || Call->arg_size() < 1 || isDynamicHandle(Call->getArgOperand(0), DL) ||
-            sameDescriptor(Of, descriptor(Call->getArgOperand(0), DL), DL))
-          return true;
-      }
+          Name.starts_with("air.gather_") || isAtomic(Name))
+        return true;
     }
     if (!Stopped)
       for (auto *Next : successors(Block))
@@ -248,7 +214,7 @@ OrderTextureAccessesPass::run(Function &F, FunctionAnalysisManager &AM) {
 
   if (!Fences.empty() && isShaderEntryPoint(F)) {
     for (auto *Fence : Fences)
-      if (!isFenceNeeded(*Fence, DL)) {
+      if (!isFenceNeeded(*Fence)) {
         Fence->eraseFromParent();
         Changed = true;
       }
