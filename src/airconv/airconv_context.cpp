@@ -329,11 +329,24 @@ ContractOutsidePosition(llvm::Module &M) {
 }
 
 bool
+shouldVerifyModule() {
+#ifndef NDEBUG
+  return true;
+#else
+  static const bool verify = [] {
+    const char *env = getenv("MULLION_AIRCONV_VERIFY");
+    return env && env[0] != '\0' && env[0] != '0';
+  }();
+  return verify;
+#endif
+}
+
+bool
 runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
   // a pixel shader that was not shaded coarsely keeps every lane's writes
   mullion::dxbc::FinishFeedbackLanes(M);
   // Metal says of ill-formed IR only "Failed to materializeAll"
-  if (verifyModule(M, &Error))
+  if (shouldVerifyModule() && verifyModule(M, &Error))
     return false;
 
   // once, before any compilation on any thread runs InstCombine, which reads it
@@ -487,12 +500,21 @@ runOptimizationPasses(llvm::Module &M, llvm::raw_ostream &Error) {
       PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
         if (F.getInstructionCount() < 64)
           return PreservedAnalyses::all();
-        FunctionPassManager PM;
-        if (F.size() > 1)
-          PM.addPass(GVNPass(GVNOptions().setScalarPRE(false).setLoadPRE(false)));
-        PM.addPass(InstCombinePass());
-        PM.addPass(EarlyCSEPass());
-        return PM.run(F, AM);
+        PreservedAnalyses PA = PreservedAnalyses::all();
+        if (F.size() > 1) {
+          auto GVNPA = GVNPass(GVNOptions().setScalarPRE(false).setLoadPRE(false)).run(F, AM);
+          AM.invalidate(F, GVNPA);
+          PA.intersect(GVNPA);
+        }
+        auto ICPA = InstCombinePass().run(F, AM);
+        if (!ICPA.areAllPreserved()) {
+          AM.invalidate(F, ICPA);
+          PA.intersect(ICPA);
+          auto CSEPA = EarlyCSEPass().run(F, AM);
+          AM.invalidate(F, CSEPA);
+          PA.intersect(CSEPA);
+        }
+        return PA;
       }
     };
     GlobalCleanupPM.addPass(CompactShaderPass());
