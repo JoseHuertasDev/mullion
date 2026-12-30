@@ -5,6 +5,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
 #include "../nt/air_builder.hpp"
@@ -118,13 +119,113 @@ orderAfter(CallInst &Access, const Descriptor &Of, const LoopInfo &Loops) {
   return Changed;
 }
 
+static bool
+isStaticBase(const Value *Base, const DataLayout &DL) {
+  if (isa<Argument>(Base))
+    return true;
+  auto *Load = dyn_cast<LoadInst>(Base);
+  if (!Load)
+    return false;
+  APInt Offset(DL.getIndexTypeSizeInBits(Load->getPointerOperandType()), 0);
+  return isa<Argument>(Load->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, Offset, true));
+}
+
+static bool
+isDynamicHandle(const Value *Handle, const DataLayout &DL) {
+  auto *Load = dyn_cast<LoadInst>(Handle);
+  if (!Load)
+    return true;
+  APInt Offset(DL.getIndexTypeSizeInBits(Load->getPointerOperandType()), 0);
+  auto *Base = Load->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, Offset, true);
+  return !isStaticBase(Base, DL);
+}
+
+static bool
+sameDescriptor(const Descriptor &A, const Descriptor &B, const DataLayout &DL) {
+  if (A == B)
+    return true;
+  if (A.second == B.second && isa<LoadInst>(A.first) && isa<LoadInst>(B.first))
+    return descriptor(A.first, DL) == descriptor(B.first, DL);
+  return false;
+}
+
+static bool
+isShaderEntryPoint(const Function &F) {
+  const Module *M = F.getParent();
+  if (!M)
+    return false;
+  for (StringRef Kind : {"air.vertex", "air.fragment", "air.kernel", "air.object", "air.mesh"}) {
+    auto *MD = M->getNamedMetadata(Kind);
+    for (unsigned i = 0; MD && i < MD->getNumOperands(); ++i) {
+      auto *Node = MD->getOperand(i);
+      if (Node && Node->getNumOperands() && mdconst::dyn_extract_or_null<Function>(Node->getOperand(0)) == &F)
+        return true;
+    }
+  }
+  return false;
+}
+
+// Whether any reachable subsequent access on the same (or potentially aliasing) texture needs this fence.
+// Preserves RAW, WAW (including MSAA UAV plane overwrites in d3d12_sm67), texture atomics, and any earlier
+// read-before-write ordering established by orderAfter.
+static bool
+isFenceNeeded(CallInst &Fence, const DataLayout &DL) {
+  if (Fence.arg_size() < 1)
+    return true;
+  auto *Handle = Fence.getArgOperand(0);
+  auto Of = descriptor(Handle, DL);
+  bool Dynamic = isDynamicHandle(Handle, DL);
+  SmallPtrSet<BasicBlock *, 16> Seen;
+  SmallVector<BasicBlock::iterator, 16> Work{std::next(Fence.getIterator())};
+  while (!Work.empty()) {
+    auto It = Work.pop_back_val();
+    auto *Block = It->getParent();
+    bool Stopped = false;
+    for (; It != Block->end(); ++It) {
+      auto *Call = dyn_cast<CallInst>(&*It);
+      if (!Call)
+        continue;
+      auto *Callee = Call->getCalledFunction();
+      if (!Callee || !Callee->isDeclaration())
+        return true;
+      auto Name = Callee->getName();
+      if (Name.starts_with("air.call_") ||
+          (!Name.starts_with("air.") && !Name.starts_with("llvm.") && Call->mayReadOrWriteMemory()))
+        return true;
+      if (Name.starts_with("air.fence_texture")) {
+        if (!Dynamic && Call->arg_size() >= 1 && sameDescriptor(Of, descriptor(Call->getArgOperand(0), DL), DL)) {
+          Stopped = true;
+          break;
+        }
+        continue;
+      }
+      if (Name.starts_with("air.read_") || Name.starts_with("air.write_") || Name.starts_with("air.sample_") ||
+          Name.starts_with("air.gather_") || isAtomic(Name)) {
+        if (Dynamic || Call->arg_size() < 1 || isDynamicHandle(Call->getArgOperand(0), DL) ||
+            sameDescriptor(Of, descriptor(Call->getArgOperand(0), DL), DL))
+          return true;
+      }
+    }
+    if (!Stopped)
+      for (auto *Next : successors(Block))
+        if (Seen.insert(Next).second)
+          Work.push_back(Next->begin());
+  }
+  return false;
+}
+
 PreservedAnalyses
 OrderTextureAccessesPass::run(Function &F, FunctionAnalysisManager &AM) {
   auto &DL = F.getDataLayout();
   SmallVector<std::pair<CallInst *, Descriptor>, 8> Accesses;
   SmallVector<Descriptor, 8> Written;
+  SmallVector<CallInst *, 8> Fences;
   for (auto &I : instructions(F)) {
     auto Name = calleeName(I);
+    if (Name.starts_with("air.fence_texture")) {
+      Fences.push_back(cast<CallInst>(&I));
+      continue;
+    }
     bool Atomic = isAtomic(Name), Store = Name.starts_with("air.write_texture");
     if (!Atomic && !Store && !Name.starts_with("air.read_texture"))
       continue;
@@ -134,14 +235,25 @@ OrderTextureAccessesPass::run(Function &F, FunctionAnalysisManager &AM) {
     if (!Store)
       Accesses.push_back({cast<CallInst>(&I), Of});
   }
-  if (Written.empty())
+  if (Written.empty() && Fences.empty())
     return PreservedAnalyses::all();
 
-  auto &Loops = AM.getResult<LoopAnalysis>(F);
   bool Changed = false;
-  for (auto &[Access, Of] : Accesses)
-    if (is_contained(Written, Of))
-      Changed |= orderAfter(*Access, Of, Loops);
+  if (!Written.empty() && !Accesses.empty()) {
+    auto &Loops = AM.getResult<LoopAnalysis>(F);
+    for (auto &[Access, Of] : Accesses)
+      if (is_contained(Written, Of))
+        Changed |= orderAfter(*Access, Of, Loops);
+  }
+
+  if (!Fences.empty() && isShaderEntryPoint(F)) {
+    for (auto *Fence : Fences)
+      if (!isFenceNeeded(*Fence, DL)) {
+        Fence->eraseFromParent();
+        Changed = true;
+      }
+  }
+
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
