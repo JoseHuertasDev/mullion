@@ -67,11 +67,11 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     return entry && entry->GetIsDone() && entry.use_count() == 1;
   }
 
-  static constexpr size_t kDefaultShaderVariants = 128;
-  static constexpr size_t kDefaultGraphicsPipelines = 2048;
-  static constexpr size_t kDefaultGeometryPipelines = 512;
-  static constexpr size_t kDefaultTessellationPipelines = 512;
-  static constexpr size_t kDefaultComputePipelines = 1024;
+  static constexpr size_t kDefaultShaderVariants = 256;
+  static constexpr size_t kDefaultGraphicsPipelines = 16384;
+  static constexpr size_t kDefaultGeometryPipelines = 2048;
+  static constexpr size_t kDefaultTessellationPipelines = 2048;
+  static constexpr size_t kDefaultComputePipelines = 4096;
 
   class CachedSM50Shader final : public Shader {
     PipelineCache *cache;
