@@ -804,7 +804,9 @@ public:
       std::vector<uint64_t> files(found.getBytes(nullptr, 0) / sizeof(uint64_t));
       found.getBytes(files.data(), files.size() * sizeof(uint64_t));
       archive_files_.insert(files.begin(), files.end());
-      idle_archive_ = env::getEnvVar("MULLION_M3_ARCHIVE_IDLE") == "1" && !UsesMetal4();
+      auto archive_idle_setting = env::getEnvVar("MULLION_M3_ARCHIVE_IDLE");
+      idle_archive_ = archive_idle_setting.empty() ||
+                      (archive_idle_setting != "0" && archive_idle_setting != "false" && archive_idle_setting != "False");
       try {
         archive_writer_ = mullion::thread([this] { WriteArchive(); });
       } catch (const MTLD3DError &error) {
@@ -932,7 +934,7 @@ public:
         if (now < archive_ready_) {
           static std::atomic_flag reported{};
           if (!reported.test_and_set(std::memory_order_relaxed))
-            WARN("M3: deferring archive additions during a pipeline burst");
+            WARN("deferring archive additions during a pipeline burst");
           // A new entry, shutdown or the timeout re-evaluates the deadline with the lock held.
           archive_changed_.wait_for(lock, std::chrono::ceil<std::chrono::milliseconds>(archive_ready_ - now));
           continue;
