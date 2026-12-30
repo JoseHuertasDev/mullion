@@ -1645,7 +1645,7 @@ public:
 
   // whether acceleration structures keep what they were built from, which serializing and decoding them gives back
   // (d3d12.keepAccelerationStructureInputs)
-  bool keep_structure_inputs = false;
+  bool keep_structure_inputs = true;
 
   // work an application can do without, each done in full when its option says so (mullion.conf). on by default, as
   // what a title draws or reads changes without them: the depth bounds test where Metal has none
