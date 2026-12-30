@@ -27,6 +27,7 @@
 #include "../d3d10/d3d10_input_layout.hpp"
 #include <cstring>
 #include <shared_mutex>
+#include <unordered_set>
 #include <vector>
 
 namespace mullion {
@@ -74,11 +75,23 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     return entry && entry->GetIsDone() && entry.use_count() == 1;
   }
 
+  static constexpr size_t kConstrainedShaderVariants = 128;
+  static constexpr size_t kConstrainedGraphicsPipelines = 2048;
+  static constexpr size_t kConstrainedGeometryPipelines = 512;
+  static constexpr size_t kConstrainedTessellationPipelines = 512;
+  static constexpr size_t kConstrainedComputePipelines = 1024;
+
   static constexpr size_t kDefaultShaderVariants = 256;
   static constexpr size_t kDefaultGraphicsPipelines = 16384;
   static constexpr size_t kDefaultGeometryPipelines = 2048;
   static constexpr size_t kDefaultTessellationPipelines = 2048;
   static constexpr size_t kDefaultComputePipelines = 4096;
+
+  static bool
+  ConstrainedMemory(MTLD3D11Device *pDevice) {
+    // <= 8 GiB unified-memory Macs report a working set around 5.3 GiB; 16 GiB Macs report ~10.7-12.1 GiB.
+    return pDevice->GetMTLDevice().recommendedMaxWorkingSetSize() <= (uint64_t(8) << 30) || memory::Governing();
+  }
 
   // Bounded binary archive sharding mirrors D3D12: Metal maps each open archive file into RAM and retains added
   // descriptors until release, so shards stay small, open shards stay capped, and writes debounce during compile bursts.
@@ -95,6 +108,45 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     WMT::Reference<WMT::BinaryArchive> archive;
   };
 
+  // Heap-owned archive state so a detached writer during module detachment never touches destroyed PipelineCache members.
+  struct ArchiveState {
+    ArchiveState(ShaderCache &scache, WMT::Device mtl_device, WMTMetalVersion metal_version, std::string archive_path) :
+        scache(scache),
+        mtl_device(mtl_device),
+        metal_version(metal_version),
+        archive_path(std::move(archive_path)) {}
+
+    ShaderCache &scache;
+    WMT::Reference<WMT::Device> mtl_device;
+    const WMTMetalVersion metal_version;
+    const std::string archive_path;
+
+    mullion::mutex shards_lock;
+    std::vector<std::shared_ptr<ArchiveShard>> open_shards;
+    std::unordered_set<uint64_t> archive_files;
+
+    mullion::mutex mutex;
+    mullion::condition_variable changed;
+    std::deque<std::pair<WMT::Reference<WMT::Object>, Sha1Digest>> adds;
+    std::atomic<uint32_t> places{0};
+    std::chrono::steady_clock::time_point ready{};
+    bool closing = false;
+    std::atomic<bool> detached{false};
+
+    std::string
+    ShardPath(uint64_t file) const {
+      return str::format(archive_path, file, ".metallib");
+    }
+
+    Sha1Digest
+    ArchiveKey(const Sha1Digest &key) const {
+      Sha1HashState h;
+      h.update(key);
+      h.update(uint32_t(metal_version));
+      return h.final();
+    }
+  };
+
   class CachedSM50Shader final : public Shader {
     PipelineCache *cache;
     std::once_flag initialize_;
@@ -107,7 +159,7 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     CachedSM50Shader(PipelineCache *cache, ShaderSource &&source, const Sha1Digest &hash, ShaderReflection &&info)
         : Shader(std::move(info), std::move(source)), cache(cache), sha1_(hash),
           variants(
-              EnvLimit("MULLION_S3FIFO_D3D11_VARIANTS", kDefaultShaderVariants, 8),
+              cache->variant_limit_,
               0,
               &PipelineCache::CanEvictTask<CompiledShader>
           ) {}
@@ -177,18 +229,12 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
 
   MTLD3D11Device *device;
   const WMTMetalVersion metal_version_;
+  const bool constrained_memory_;
+  const size_t variant_limit_;
 
   std::once_flag archive_opened_;
   std::atomic<bool> archive_kept_{false};
-  mullion::mutex open_shards_lock_;
-  std::vector<std::shared_ptr<ArchiveShard>> open_shards_;
-  std::string archive_path_;
-  mullion::mutex archive_mutex_;
-  mullion::condition_variable archive_changed_;
-  std::deque<std::pair<WMT::Reference<WMT::Object>, Sha1Digest>> archive_adds_;
-  std::atomic<uint32_t> archive_places_{0};
-  std::chrono::steady_clock::time_point archive_ready_{};
-  bool archive_closing_ = false;
+  std::shared_ptr<ArchiveState> archive_state_;
   mullion::thread archive_writer_;
 
   StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState> blend_states;
@@ -502,149 +548,164 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     return (seconds & 0xFFFFFFFF) << 32 | process << 12 | (written.fetch_add(1, std::memory_order_relaxed) & 0xFFF);
   }
 
-  std::string
-  ShardPath(uint64_t file) const {
-    return str::format(archive_path_, file, ".metallib");
-  }
-
-  Sha1Digest
-  ArchiveKey(const Sha1Digest &key) const {
-    Sha1HashState h;
-    h.update(key);
-    h.update(uint32_t(metal_version_));
-    return h.final();
-  }
-
   bool
   KeepsArchive() {
     std::call_once(archive_opened_, [this] {
       if (!ArchiveKept())
         return;
       auto pipelines = str::format(ShaderCacheDirectory(), "d3d11_pipelines_", uint32_t(metal_version_), "_");
-      archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
-      WMT::Reference<WMT::DispatchData> removed(WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str()));
+      auto archive_path = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
+      auto state = std::make_shared<ArchiveState>(
+          scache_, device->GetMTLDevice(), metal_version_, std::move(archive_path)
+      );
+      WMT::Reference<WMT::DispatchData> found(WMTRemoveOtherVersions(pipelines.c_str(), state->archive_path.c_str()));
+      if (found) {
+        std::vector<uint64_t> files(found.getBytes(nullptr, 0) / sizeof(uint64_t));
+        if (!files.empty()) {
+          found.getBytes(files.data(), files.size() * sizeof(uint64_t));
+          state->archive_files.insert(files.begin(), files.end());
+        }
+      }
       try {
-        archive_writer_ = mullion::thread([this] { WriteArchive(); });
+        archive_writer_ = mullion::thread([state] { WriteArchive(state); });
       } catch (const MTLD3DError &error) {
         WARN("D3D11 pipeline archive disabled: ", error.what());
         return;
       }
+      archive_state_ = std::move(state);
       archive_kept_.store(true, std::memory_order_release);
     });
     return archive_kept_.load(std::memory_order_acquire);
   }
 
-  std::vector<std::shared_ptr<ArchiveShard>>
-  ArchiveShards(const Sha1Digest &key) {
+  static std::vector<std::shared_ptr<ArchiveShard>>
+  ArchiveShards(ArchiveState &state, const Sha1Digest &key) {
     std::vector<std::shared_ptr<ArchiveShard>> shards, closed;
-    for (auto file : scache_.archivedIn(ArchiveKey(key))) {
+    for (auto file : state.scache.archivedIn(state.ArchiveKey(key))) {
       std::shared_ptr<ArchiveShard> shard;
       {
-        std::lock_guard lock(open_shards_lock_);
-        auto found = std::ranges::find(open_shards_, file, [](auto &open) { return open->file; });
-        if (found != open_shards_.end()) {
+        std::lock_guard lock(state.shards_lock);
+        if (!state.archive_files.contains(file))
+          continue;
+        auto found = std::ranges::find(state.open_shards, file, [](auto &open) { return open->file; });
+        if (found != state.open_shards.end()) {
           shard = std::move(*found);
-          open_shards_.erase(found);
+          state.open_shards.erase(found);
         } else {
           shard = std::make_shared<ArchiveShard>(file);
         }
-        open_shards_.push_back(shard);
-        for (size_t most = memory::Governing() ? kOpenShardsShort : kOpenShards; open_shards_.size() > most;) {
-          closed.push_back(std::move(open_shards_.front()));
-          open_shards_.erase(open_shards_.begin());
+        state.open_shards.push_back(shard);
+        for (size_t most = memory::Governing() ? kOpenShardsShort : kOpenShards; state.open_shards.size() > most;) {
+          closed.push_back(std::move(state.open_shards.front()));
+          state.open_shards.erase(state.open_shards.begin());
         }
       }
       std::call_once(shard->opened, [&] {
         auto pool = WMT::MakeAutoreleasePool();
         WMT::Reference<WMT::Error> error;
-        auto path = ShardPath(file);
-        shard->archive = device->GetMTLDevice().newBinaryArchive(path.c_str(), error);
+        auto path = state.ShardPath(file);
+        shard->archive = state.mtl_device.newBinaryArchive(path.c_str(), error);
         if (shard->archive)
           return;
         WARN("D3D11 pipeline archive ", path, " cannot be read: ",
              error ? error.description().getUTF8String() : "unknown error");
       });
-      if (shard->archive)
+      if (shard->archive) {
         shards.push_back(std::move(shard));
+      } else {
+        std::lock_guard lock(state.shards_lock);
+        state.archive_files.erase(file);
+        auto found = std::ranges::find(state.open_shards, shard);
+        if (found != state.open_shards.end()) {
+          closed.push_back(std::move(*found));
+          state.open_shards.erase(found);
+        }
+      }
     }
     return shards;
   }
 
-  bool
-  TakeArchivePlace() {
-    if (archive_places_.fetch_add(1, std::memory_order_relaxed) < kMaxArchiveAdds)
+  static bool
+  TakeArchivePlace(ArchiveState &state) {
+    if (state.places.fetch_add(1, std::memory_order_relaxed) < kMaxArchiveAdds)
       return true;
-    LeaveArchivePlace();
+    LeaveArchivePlace(state);
     return false;
   }
 
-  void
-  LeaveArchivePlace() {
-    archive_places_.fetch_sub(1, std::memory_order_relaxed);
+  static void
+  LeaveArchivePlace(ArchiveState &state) {
+    state.places.fetch_sub(1, std::memory_order_relaxed);
   }
 
-  void
-  ArchivePipeline(WMT::Object pipeline, const Sha1Digest &key) {
+  static void
+  ArchivePipeline(ArchiveState &state, WMT::Object pipeline, const Sha1Digest &key) {
     {
-      std::lock_guard lock(archive_mutex_);
-      archive_adds_.emplace_back(pipeline, key);
-      if (archive_adds_.size() < kIdlePending)
-        archive_ready_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+      std::lock_guard lock(state.mutex);
+      state.adds.emplace_back(pipeline, key);
+      if (state.adds.size() < kIdlePending)
+        state.ready = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
       else
-        archive_ready_ = {};
+        state.ready = {};
     }
-    archive_changed_.notify_one();
+    state.changed.notify_one();
   }
 
-  void
-  WriteArchive() {
+  static void
+  WriteArchive(std::shared_ptr<ArchiveState> state) {
     env::setThreadName("mullion-d3d11-archive");
-    std::unique_lock lock(archive_mutex_);
+    std::unique_lock lock(state->mutex);
     std::chrono::steady_clock::duration took{};
     WMT::Reference<WMT::BinaryArchive> adding;
     std::vector<Sha1Digest> keys;
     bool refused = false;
     for (;;) {
-      archive_changed_.wait(lock, [&] { return archive_closing_ || !archive_adds_.empty(); });
-      if (!archive_closing_ && archive_adds_.size() < kIdlePending) {
+      state->changed.wait(lock, [&] { return state->closing || !state->adds.empty(); });
+      if (state->detached.load(std::memory_order_acquire))
+        return;
+      if (!state->closing && state->adds.size() < kIdlePending) {
         auto now = std::chrono::steady_clock::now();
-        if (now < archive_ready_) {
-          archive_changed_.wait_for(lock, std::chrono::ceil<std::chrono::milliseconds>(archive_ready_ - now));
+        if (now < state->ready) {
+          state->changed.wait_for(lock, std::chrono::ceil<std::chrono::milliseconds>(state->ready - now));
           continue;
         }
       }
-      while (!archive_adds_.empty() && keys.size() < kPipelinesPerArchive) {
-        auto [pipeline, key] = std::move(archive_adds_.front());
-        archive_adds_.pop_front();
+      while (!state->adds.empty() && keys.size() < kPipelinesPerArchive) {
+        auto [pipeline, key] = std::move(state->adds.front());
+        state->adds.pop_front();
         lock.unlock();
         {
           auto pool = WMT::MakeAutoreleasePool();
           WMT::Reference<WMT::Error> error;
           if (!adding && !refused)
-            adding = device->GetMTLDevice().newBinaryArchive(nullptr, error);
+            adding = state->mtl_device.newBinaryArchive(nullptr, error);
           if (adding && adding.add(pipeline))
             keys.push_back(key);
           pipeline = nullptr;
         }
-        LeaveArchivePlace();
+        LeaveArchivePlace(*state);
         lock.lock();
+        if (state->detached.load(std::memory_order_acquire))
+          return;
       }
       auto idle = std::max<std::chrono::steady_clock::duration>(took, std::chrono::milliseconds(500));
       if (keys.empty()) {
-        if (archive_closing_)
+        if (state->closing)
           return;
         continue;
       }
-      if (keys.size() < kPipelinesPerArchive && !archive_closing_ &&
-          archive_changed_.wait_for(lock, idle, [&] { return archive_closing_ || !archive_adds_.empty(); }))
+      if (keys.size() < kPipelinesPerArchive && !state->closing &&
+          state->changed.wait_for(lock, idle, [&] { return state->closing || !state->adds.empty(); }))
         continue;
-      bool last = archive_closing_ && archive_adds_.empty();
+      if (state->detached.load(std::memory_order_acquire))
+        return;
+      bool last = state->closing && state->adds.empty();
       lock.unlock();
       auto start = std::chrono::steady_clock::now();
       if (adding) {
         auto pool = WMT::MakeAutoreleasePool();
         uint64_t file = ArchiveFileName();
-        auto path = ShardPath(file);
+        auto path = state->ShardPath(file);
         WMT::Reference<WMT::Error> error;
         if (!adding.serialize(path.c_str(), error)) {
           // Metal faulted writing the archive and holds its internal queue; leak the handle instead of hanging on release.
@@ -653,17 +714,21 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
         } else if (error) {
           ERR("Failed to write D3D11 pipeline archive ", path, ": ", error.description().getUTF8String());
           refused = true;
-        } else {
+        } else if (!state->detached.load(std::memory_order_acquire)) {
+          {
+            std::lock_guard shard_lock(state->shards_lock);
+            state->archive_files.insert(file);
+          }
           for (auto &key : keys)
-            key = ArchiveKey(key);
-          scache_.setArchived(keys, file);
+            key = state->ArchiveKey(key);
+          state->scache.setArchived(keys, file);
         }
         adding = nullptr;
       }
       keys.clear();
       took = std::chrono::steady_clock::now() - start;
       lock.lock();
-      if (last)
+      if (last || state->detached.load(std::memory_order_acquire))
         return;
     }
   }
@@ -674,7 +739,8 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     auto pool = WMT::MakeAutoreleasePool();
     if (!KeepsArchive())
       return make(info, error);
-    auto shards = ArchiveShards(pipeline);
+    auto &state = *archive_state_;
+    auto shards = ArchiveShards(state, pipeline);
     if (!shards.empty()) {
       std::vector<obj_handle_t> archives;
       archives.reserve(shards.size());
@@ -690,19 +756,19 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
     info.fail_on_binary_archive_miss = false;
     info.num_binary_archives_for_lookup = 0;
     info.binary_archives_for_lookup.set(nullptr);
-    info.keep_for_binary_archive = shards.size() < ShaderCache::kMaxArchivedIn && TakeArchivePlace();
+    info.keep_for_binary_archive = shards.size() < ShaderCache::kMaxArchivedIn && TakeArchivePlace(state);
     error = {};
     if (!info.keep_for_binary_archive)
       return make(info, error);
     try {
       auto made = make(info, error);
       if (made)
-        ArchivePipeline(made, pipeline);
+        ArchivePipeline(state, made, pipeline);
       else
-        LeaveArchivePlace();
+        LeaveArchivePlace(state);
       return made;
     } catch (...) {
-      LeaveArchivePlace();
+      LeaveArchivePlace(state);
       throw;
     }
   }
@@ -750,25 +816,43 @@ public:
       scache_(ShaderCache::getInstance(pDevice->GetMullionDevice().metalVersion())),
       device(pDevice),
       metal_version_(pDevice->GetMullionDevice().metalVersion()),
+      constrained_memory_(ConstrainedMemory(pDevice)),
+      variant_limit_(EnvLimit(
+          "MULLION_S3FIFO_D3D11_VARIANTS",
+          constrained_memory_ ? kConstrainedShaderVariants : kDefaultShaderVariants,
+          8
+      )),
       blend_states(pDevice),
       so_layouts(pDevice),
       pipelines_(
-          EnvLimit("MULLION_S3FIFO_D3D11_PIPELINES", kDefaultGraphicsPipelines),
+          EnvLimit(
+              "MULLION_S3FIFO_D3D11_PIPELINES",
+              constrained_memory_ ? kConstrainedGraphicsPipelines : kDefaultGraphicsPipelines
+          ),
           0,
           &PipelineCache::CanEvictTask<MTLCompiledGraphicsPipeline>
       ),
       pipelines_gs_(
-          EnvLimit("MULLION_S3FIFO_D3D11_GS_PIPELINES", kDefaultGeometryPipelines),
+          EnvLimit(
+              "MULLION_S3FIFO_D3D11_GS_PIPELINES",
+              constrained_memory_ ? kConstrainedGeometryPipelines : kDefaultGeometryPipelines
+          ),
           0,
           &PipelineCache::CanEvictTask<MTLCompiledGeometryPipeline>
       ),
       pipelines_ts_(
-          EnvLimit("MULLION_S3FIFO_D3D11_TS_PIPELINES", kDefaultTessellationPipelines),
+          EnvLimit(
+              "MULLION_S3FIFO_D3D11_TS_PIPELINES",
+              constrained_memory_ ? kConstrainedTessellationPipelines : kDefaultTessellationPipelines
+          ),
           0,
           &PipelineCache::CanEvictTask<MTLCompiledTessellationMeshPipeline>
       ),
       pipelines_cs_(
-          EnvLimit("MULLION_S3FIFO_D3D11_CS_PIPELINES", kDefaultComputePipelines),
+          EnvLimit(
+              "MULLION_S3FIFO_D3D11_CS_PIPELINES",
+              constrained_memory_ ? kConstrainedComputePipelines : kDefaultComputePipelines
+          ),
           0,
           &PipelineCache::CanEvictTask<MTLCompiledComputePipeline>
       ) {}
@@ -776,15 +860,22 @@ public:
   ~PipelineCache() override {
     // Stop compiler workers first so no worker touches archive state while the writer shuts down.
     scheduler_.reset();
-    if (archive_writer_.joinable()) {
+    if (archive_writer_.joinable() && archive_state_) {
       if (this_thread::isInModuleDetachment()) {
+        {
+          std::lock_guard lock(archive_state_->mutex);
+          archive_state_->closing = true;
+          archive_state_->detached.store(true, std::memory_order_release);
+          archive_state_->adds.clear();
+        }
+        archive_state_->changed.notify_one();
         archive_writer_.detach();
       } else {
         {
-          std::lock_guard lock(archive_mutex_);
-          archive_closing_ = true;
+          std::lock_guard lock(archive_state_->mutex);
+          archive_state_->closing = true;
         }
-        archive_changed_.notify_one();
+        archive_state_->changed.notify_one();
         archive_writer_.join();
       }
     }
