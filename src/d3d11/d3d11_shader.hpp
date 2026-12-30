@@ -19,6 +19,7 @@ struct MTL_COMPILED_SHADER {
   NOTE: it's not retained by design
   */
   WMT::Function Function;
+  mullion::Sha1Digest Hash{};
 };
 
 // a shader blend is its bytes, which have no padding

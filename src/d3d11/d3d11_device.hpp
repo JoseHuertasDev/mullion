@@ -10,6 +10,7 @@
 #include "mullion_heartbeat.hpp"
 #include "mullion_memory.hpp"
 #include "mullion_texture.hpp"
+#include "sha1/sha1_util.hpp"
 #include "thread.hpp"
 #include <algorithm>
 #include <atomic>
@@ -114,6 +115,18 @@ public:
 
   virtual HRESULT CreateTessellationMeshPipeline(MTL_GRAPHICS_PIPELINE_DESC * pDesc,
                                                  std::shared_ptr<MTLCompiledTessellationMeshPipeline> *ppPipeline) = 0;
+
+  virtual WMT::Reference<WMT::RenderPipelineState> NewRenderPipelineState(
+      const WMTRenderPipelineInfo &info, const Sha1Digest &archive_key, WMT::Reference<WMT::Error> &error
+  ) = 0;
+
+  virtual WMT::Reference<WMT::RenderPipelineState> NewMeshRenderPipelineState(
+      const WMTMeshRenderPipelineInfo &info, const Sha1Digest &archive_key, WMT::Reference<WMT::Error> &error
+  ) = 0;
+
+  virtual WMT::Reference<WMT::ComputePipelineState> NewComputePipelineState(
+      const WMTComputePipelineInfo &info, const Sha1Digest &archive_key, WMT::Reference<WMT::Error> &error
+  ) = 0;
 
   virtual bool IsTraced() = 0;
 

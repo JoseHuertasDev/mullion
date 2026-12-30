@@ -158,7 +158,9 @@ public:
     // FIXME: might be different on AMD GPU, if it's ever supported
     info.object_tgsize_is_multiple_of_sgwidth = true;
 
-    state_rasterization_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    auto archive_key =
+        HashMeshRenderPipelineInfo(info, vhs[0].Hash, ds[0].Hash, info.fragment_function ? &ps.Hash : nullptr);
+    state_rasterization_ = device_->NewMeshRenderPipelineState(info, archive_key, err);
     if (state_rasterization_ == nullptr) {
       ERR("Failed to create tessellation raster PSO: ",
           err.description().getUTF8String());
@@ -170,7 +172,8 @@ public:
       info.mesh_function = ds[1].Function;
       info.fragment_function = {};
       info.rasterization_enabled = false;
-      state_counting_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+      auto counting_key = HashMeshRenderPipelineInfo(info, vhs[1].Hash, ds[1].Hash, nullptr);
+      state_counting_ = device_->NewMeshRenderPipelineState(info, counting_key, err);
       // without its counting pass the pipeline cannot stream out: it fails as a whole, as D3D12's does
       if (state_counting_ == nullptr) {
         ERR("Failed to create tessellation counting PSO: ", err.description().getUTF8String());

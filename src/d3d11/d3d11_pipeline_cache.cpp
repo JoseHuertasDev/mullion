@@ -4,6 +4,7 @@
 #include "d3d11_shader.hpp"
 #include "d3d11_pipeline.hpp"
 #include "mullion_input_layout.hpp"
+#include "mullion_memory.hpp"
 #include "mullion_shader_cache.hpp"
 #include "mullion_stream_output.hpp"
 #include "DXBCParser/BlobContainer.h"
@@ -15,12 +16,18 @@
 #include "util_env.hpp"
 #include "util_md5.hpp"
 #include "util_s3fifo.hpp"
+#include "util_string.hpp"
 #include "../d3d10/d3d10_shader.hpp"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <deque>
 #include <optional>
 #include "../d3d10/d3d10_input_layout.hpp"
 #include <cstring>
 #include <shared_mutex>
+#include <vector>
 
 namespace mullion {
 
@@ -72,6 +79,21 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   static constexpr size_t kDefaultGeometryPipelines = 2048;
   static constexpr size_t kDefaultTessellationPipelines = 2048;
   static constexpr size_t kDefaultComputePipelines = 4096;
+
+  // Bounded binary archive sharding mirrors D3D12: Metal maps each open archive file into RAM and retains added
+  // descriptors until release, so shards stay small, open shards stay capped, and writes debounce during compile bursts.
+  static constexpr uint32_t kPipelinesPerArchive = 32;
+  static constexpr size_t kOpenShards = 16;
+  static constexpr size_t kOpenShardsShort = 4;
+  static constexpr uint32_t kMaxArchiveAdds = 1024;
+  static constexpr size_t kIdlePending = 2 * kPipelinesPerArchive;
+
+  struct ArchiveShard {
+    explicit ArchiveShard(uint64_t file) : file(file) {}
+    uint64_t file;
+    std::once_flag opened;
+    WMT::Reference<WMT::BinaryArchive> archive;
+  };
 
   class CachedSM50Shader final : public Shader {
     PipelineCache *cache;
@@ -154,6 +176,21 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
   ShaderCache& scache_;
 
   MTLD3D11Device *device;
+  const WMTMetalVersion metal_version_;
+
+  std::once_flag archive_opened_;
+  std::atomic<bool> archive_kept_{false};
+  mullion::mutex open_shards_lock_;
+  std::vector<std::shared_ptr<ArchiveShard>> open_shards_;
+  std::string archive_path_;
+  mullion::mutex archive_mutex_;
+  mullion::condition_variable archive_changed_;
+  std::deque<std::pair<WMT::Reference<WMT::Object>, Sha1Digest>> archive_adds_;
+  std::atomic<uint32_t> archive_places_{0};
+  std::chrono::steady_clock::time_point archive_ready_{};
+  bool archive_closing_ = false;
+  mullion::thread archive_writer_;
+
   StateObjectCache<D3D11_BLEND_DESC1, IMTLD3D11BlendState> blend_states;
 
   // the key owns its layout's elements. entries survive rehash and live until device teardown.
@@ -439,10 +476,280 @@ class PipelineCache : public MTLD3D11PipelineCacheBase {
                             [&] { return CreateComputePipeline(device, pDesc->ComputeShader); });
   }
 
+  static bool
+  SupportsMeshBinaryArchive() {
+    static const bool supported = [] {
+      uint64_t major = 0;
+      WMTGetOSVersion(&major, nullptr, nullptr);
+      return major >= 15;
+    }();
+    return supported;
+  }
+
+  // Metal rejects capturing mesh pipelines created with binary archives, so disable archiving during GPU capture.
+  static bool
+  ArchiveKept() {
+    return !ShaderCacheDirectory().empty() && env::getEnvVar("MTL_CAPTURE_ENABLED") != "1";
+  }
+
+  static uint64_t
+  ArchiveFileName() {
+    static std::atomic<uint32_t> written{0};
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    const uint64_t seconds = (uint64_t(now.dwHighDateTime) << 32 | now.dwLowDateTime) / 10000000;
+    const uint64_t process = (GetCurrentProcessId() >> 2) & 0xFFFFF;
+    return (seconds & 0xFFFFFFFF) << 32 | process << 12 | (written.fetch_add(1, std::memory_order_relaxed) & 0xFFF);
+  }
+
+  std::string
+  ShardPath(uint64_t file) const {
+    return str::format(archive_path_, file, ".metallib");
+  }
+
+  Sha1Digest
+  ArchiveKey(const Sha1Digest &key) const {
+    Sha1HashState h;
+    h.update(key);
+    h.update(uint32_t(metal_version_));
+    return h.final();
+  }
+
+  bool
+  KeepsArchive() {
+    std::call_once(archive_opened_, [this] {
+      if (!ArchiveKept())
+        return;
+      auto pipelines = str::format(ShaderCacheDirectory(), "d3d11_pipelines_", uint32_t(metal_version_), "_");
+      archive_path_ = str::format(pipelines, "v", kMullionShaderCacheVersion, "1_");
+      WMT::Reference<WMT::DispatchData> removed(WMTRemoveOtherVersions(pipelines.c_str(), archive_path_.c_str()));
+      try {
+        archive_writer_ = mullion::thread([this] { WriteArchive(); });
+      } catch (const MTLD3DError &error) {
+        WARN("D3D11 pipeline archive disabled: ", error.what());
+        return;
+      }
+      archive_kept_.store(true, std::memory_order_release);
+    });
+    return archive_kept_.load(std::memory_order_acquire);
+  }
+
+  std::vector<std::shared_ptr<ArchiveShard>>
+  ArchiveShards(const Sha1Digest &key) {
+    std::vector<std::shared_ptr<ArchiveShard>> shards, closed;
+    for (auto file : scache_.archivedIn(ArchiveKey(key))) {
+      std::shared_ptr<ArchiveShard> shard;
+      {
+        std::lock_guard lock(open_shards_lock_);
+        auto found = std::ranges::find(open_shards_, file, [](auto &open) { return open->file; });
+        if (found != open_shards_.end()) {
+          shard = std::move(*found);
+          open_shards_.erase(found);
+        } else {
+          shard = std::make_shared<ArchiveShard>(file);
+        }
+        open_shards_.push_back(shard);
+        for (size_t most = memory::Governing() ? kOpenShardsShort : kOpenShards; open_shards_.size() > most;) {
+          closed.push_back(std::move(open_shards_.front()));
+          open_shards_.erase(open_shards_.begin());
+        }
+      }
+      std::call_once(shard->opened, [&] {
+        auto pool = WMT::MakeAutoreleasePool();
+        WMT::Reference<WMT::Error> error;
+        auto path = ShardPath(file);
+        shard->archive = device->GetMTLDevice().newBinaryArchive(path.c_str(), error);
+        if (shard->archive)
+          return;
+        WARN("D3D11 pipeline archive ", path, " cannot be read: ",
+             error ? error.description().getUTF8String() : "unknown error");
+      });
+      if (shard->archive)
+        shards.push_back(std::move(shard));
+    }
+    return shards;
+  }
+
+  bool
+  TakeArchivePlace() {
+    if (archive_places_.fetch_add(1, std::memory_order_relaxed) < kMaxArchiveAdds)
+      return true;
+    LeaveArchivePlace();
+    return false;
+  }
+
+  void
+  LeaveArchivePlace() {
+    archive_places_.fetch_sub(1, std::memory_order_relaxed);
+  }
+
+  void
+  ArchivePipeline(WMT::Object pipeline, const Sha1Digest &key) {
+    {
+      std::lock_guard lock(archive_mutex_);
+      archive_adds_.emplace_back(pipeline, key);
+      if (archive_adds_.size() < kIdlePending)
+        archive_ready_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+      else
+        archive_ready_ = {};
+    }
+    archive_changed_.notify_one();
+  }
+
+  void
+  WriteArchive() {
+    env::setThreadName("mullion-d3d11-archive");
+    std::unique_lock lock(archive_mutex_);
+    std::chrono::steady_clock::duration took{};
+    WMT::Reference<WMT::BinaryArchive> adding;
+    std::vector<Sha1Digest> keys;
+    bool refused = false;
+    for (;;) {
+      archive_changed_.wait(lock, [&] { return archive_closing_ || !archive_adds_.empty(); });
+      if (!archive_closing_ && archive_adds_.size() < kIdlePending) {
+        auto now = std::chrono::steady_clock::now();
+        if (now < archive_ready_) {
+          archive_changed_.wait_for(lock, std::chrono::ceil<std::chrono::milliseconds>(archive_ready_ - now));
+          continue;
+        }
+      }
+      while (!archive_adds_.empty() && keys.size() < kPipelinesPerArchive) {
+        auto [pipeline, key] = std::move(archive_adds_.front());
+        archive_adds_.pop_front();
+        lock.unlock();
+        {
+          auto pool = WMT::MakeAutoreleasePool();
+          WMT::Reference<WMT::Error> error;
+          if (!adding && !refused)
+            adding = device->GetMTLDevice().newBinaryArchive(nullptr, error);
+          if (adding && adding.add(pipeline))
+            keys.push_back(key);
+          pipeline = nullptr;
+        }
+        LeaveArchivePlace();
+        lock.lock();
+      }
+      auto idle = std::max<std::chrono::steady_clock::duration>(took, std::chrono::milliseconds(500));
+      if (keys.empty()) {
+        if (archive_closing_)
+          return;
+        continue;
+      }
+      if (keys.size() < kPipelinesPerArchive && !archive_closing_ &&
+          archive_changed_.wait_for(lock, idle, [&] { return archive_closing_ || !archive_adds_.empty(); }))
+        continue;
+      bool last = archive_closing_ && archive_adds_.empty();
+      lock.unlock();
+      auto start = std::chrono::steady_clock::now();
+      if (adding) {
+        auto pool = WMT::MakeAutoreleasePool();
+        uint64_t file = ArchiveFileName();
+        auto path = ShardPath(file);
+        WMT::Reference<WMT::Error> error;
+        if (!adding.serialize(path.c_str(), error)) {
+          // Metal faulted writing the archive and holds its internal queue; leak the handle instead of hanging on release.
+          ERR("Metal faulted writing D3D11 pipeline archive ", path, "; its ", keys.size(), " pipelines are not kept");
+          adding.handle = NULL_OBJECT_HANDLE;
+        } else if (error) {
+          ERR("Failed to write D3D11 pipeline archive ", path, ": ", error.description().getUTF8String());
+          refused = true;
+        } else {
+          for (auto &key : keys)
+            key = ArchiveKey(key);
+          scache_.setArchived(keys, file);
+        }
+        adding = nullptr;
+      }
+      keys.clear();
+      took = std::chrono::steady_clock::now() - start;
+      lock.lock();
+      if (last)
+        return;
+    }
+  }
+
+  template <typename Info, typename Make>
+  auto
+  Archived(Info info, WMT::Reference<WMT::Error> &error, Make make, const Sha1Digest &pipeline) {
+    auto pool = WMT::MakeAutoreleasePool();
+    if (!KeepsArchive())
+      return make(info, error);
+    auto shards = ArchiveShards(pipeline);
+    if (!shards.empty()) {
+      std::vector<obj_handle_t> archives;
+      archives.reserve(shards.size());
+      for (auto &shard : shards)
+        archives.push_back(shard->archive.handle);
+      info.binary_archives_for_lookup.set(archives.data());
+      info.num_binary_archives_for_lookup = static_cast<uint16_t>(archives.size());
+      info.fail_on_binary_archive_miss = true;
+      if (auto found = make(info, error))
+        return found;
+    }
+    // Compiling a miss with binaryArchives still attached can make Metal double-release a binary entry at teardown.
+    info.fail_on_binary_archive_miss = false;
+    info.num_binary_archives_for_lookup = 0;
+    info.binary_archives_for_lookup.set(nullptr);
+    info.keep_for_binary_archive = shards.size() < ShaderCache::kMaxArchivedIn && TakeArchivePlace();
+    error = {};
+    if (!info.keep_for_binary_archive)
+      return make(info, error);
+    try {
+      auto made = make(info, error);
+      if (made)
+        ArchivePipeline(made, pipeline);
+      else
+        LeaveArchivePlace();
+      return made;
+    } catch (...) {
+      LeaveArchivePlace();
+      throw;
+    }
+  }
+
+  WMT::Reference<WMT::RenderPipelineState>
+  NewRenderPipelineState(const WMTRenderPipelineInfo &info, const Sha1Digest &archive_key,
+                         WMT::Reference<WMT::Error> &error) override {
+    return Archived(
+        info, error,
+        [this](const WMTRenderPipelineInfo &desc, WMT::Reference<WMT::Error> &err) {
+          return device->GetMTLDevice().newRenderPipelineState(desc, err);
+        },
+        archive_key
+    );
+  }
+
+  WMT::Reference<WMT::RenderPipelineState>
+  NewMeshRenderPipelineState(const WMTMeshRenderPipelineInfo &info, const Sha1Digest &archive_key,
+                             WMT::Reference<WMT::Error> &error) override {
+    if (!SupportsMeshBinaryArchive())
+      return device->GetMTLDevice().newRenderPipelineState(info, error);
+    return Archived(
+        info, error,
+        [this](const WMTMeshRenderPipelineInfo &desc, WMT::Reference<WMT::Error> &err) {
+          return device->GetMTLDevice().newRenderPipelineState(desc, err);
+        },
+        archive_key
+    );
+  }
+
+  WMT::Reference<WMT::ComputePipelineState>
+  NewComputePipelineState(const WMTComputePipelineInfo &info, const Sha1Digest &archive_key,
+                          WMT::Reference<WMT::Error> &error) override {
+    return Archived(
+        info, error,
+        [this](const WMTComputePipelineInfo &desc, WMT::Reference<WMT::Error> &err) {
+          return device->GetMTLDevice().newComputePipelineState(desc, err);
+        },
+        archive_key
+    );
+  }
+
 public:
   PipelineCache(MTLD3D11Device *pDevice) :
       scache_(ShaderCache::getInstance(pDevice->GetMullionDevice().metalVersion())),
       device(pDevice),
+      metal_version_(pDevice->GetMullionDevice().metalVersion()),
       blend_states(pDevice),
       so_layouts(pDevice),
       pipelines_(
@@ -464,7 +771,24 @@ public:
           EnvLimit("MULLION_S3FIFO_D3D11_CS_PIPELINES", kDefaultComputePipelines),
           0,
           &PipelineCache::CanEvictTask<MTLCompiledComputePipeline>
-      ) {};
+      ) {}
+
+  ~PipelineCache() override {
+    // Stop compiler workers first so no worker touches archive state while the writer shuts down.
+    scheduler_.reset();
+    if (archive_writer_.joinable()) {
+      if (this_thread::isInModuleDetachment()) {
+        archive_writer_.detach();
+      } else {
+        {
+          std::lock_guard lock(archive_mutex_);
+          archive_closing_ = true;
+        }
+        archive_changed_.notify_one();
+        archive_writer_.join();
+      }
+    }
+  }
 };
 
 std::unique_ptr<MTLD3D11PipelineCacheBase>
