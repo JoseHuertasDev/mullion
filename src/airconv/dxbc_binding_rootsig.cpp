@@ -170,14 +170,15 @@ public:
         llvm::StructType::get(AIR.getContext(), {TySampleHandler, TySampleHandler, TyInt64, TyInt64});
     auto IRSamplerDescriptor = mullion::air::typed::Lower(TySamplerDescriptor);
     auto &B = AIR.builder;
+    auto *Invariant = llvm::MDNode::get(AIR.getContext(), {});
     auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
     auto Field = [&](llvm::Type *Ty, unsigned Field) {
-      return B.CreateLoad(
-          mullion::air::typed::Lower(Ty), B.CreateGEP(
-                  IRSamplerDescriptor, Pointer,
-                  {IdxDescriptor, AIR.getInt(Field)}
-              )
+      auto *Load = B.CreateLoad(
+          mullion::air::typed::Lower(Ty),
+          B.CreateGEP(IRSamplerDescriptor, Pointer, {IdxDescriptor, AIR.getInt(Field)})
       );
+      Load->setMetadata(llvm::LLVMContext::MD_invariant_load, Invariant);
+      return Load;
     };
     // sampler, cube_sampler, metadata, border
     return {Field(TySampleHandler, 0), Field(TySampleHandler, 1), Field(TyInt64, 2), Field(TyInt64, 3)};
@@ -222,18 +223,23 @@ public:
                            llvm::Type::getInt64Ty(AIR.getContext()), llvm::Type::getInt64Ty(AIR.getContext())}
     );
     auto &B = AIR.builder;
+    auto *Invariant = llvm::MDNode::get(AIR.getContext(), {});
     // the IR's: what the converter means, its handle typed, is the cast's
     auto IRTextureDescriptor = mullion::air::typed::Lower(TyTextureDescriptor);
     auto IdxDescriptor = B.CreateAdd(B.CreateSub(Index, AIR.getInt(RangeId)), AIR.getInt(DescriptorOffset));
+    auto *Handle = B.CreateLoad(
+        mullion::air::typed::Lower(TyTextureHandle), //
+        B.CreateGEP(IRTextureDescriptor, Pointer, {IdxDescriptor, AIR.getInt(0) /* pointer */})
+    );
+    Handle->setMetadata(llvm::LLVMContext::MD_invariant_load, Invariant);
+    auto *Metadata = B.CreateLoad(
+        llvm::Type::getInt64Ty(AIR.getContext()),
+        B.CreateGEP(IRTextureDescriptor, Pointer, {IdxDescriptor, AIR.getInt(1) /* metadata */})
+    );
+    Metadata->setMetadata(llvm::LLVMContext::MD_invariant_load, Invariant);
     return {
-        B.CreateLoad(
-            mullion::air::typed::Lower(TyTextureHandle), //
-            B.CreateGEP(IRTextureDescriptor, Pointer, {IdxDescriptor, AIR.getInt(0) /* pointer */})
-        ),
-        B.CreateLoad(
-            llvm::Type::getInt64Ty(AIR.getContext()),
-            B.CreateGEP(IRTextureDescriptor, Pointer, {IdxDescriptor, AIR.getInt(1) /* metadata */})
-        ),
+        Handle,
+        Metadata,
         B.CreateGEP(
             IRTextureDescriptor, Pointer, {IdxDescriptor, AIR.getInt(2) /* the format range (SM50_SAMPLER_BORDER) */}
         )
