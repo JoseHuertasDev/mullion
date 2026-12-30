@@ -758,7 +758,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
       return false;
     static std::atomic_flag reported{};
     if (!reported.test_and_set(std::memory_order_relaxed))
-      WARN("M3: waiting at fragment for an attachment-only predecessor");
+      WARN("waiting at fragment for an attachment-only predecessor");
     return true;
   }
 
@@ -801,9 +801,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     }
     bool ordered_next = std::exchange(order_next_, false);
     bool late = pass->late && !ordered_next;
-    if constexpr (!Metal4) {
-      late |= LateVertices(pass, standalone, ordered_next);
-    }
+    late |= LateVertices(pass, standalone, ordered_next);
     auto overlap = ordered_next ? PassOverlap::Ordered : pass->overlap;
     if (segment && (overlap == PassOverlap::Ordered || !group_count_ || group_count_ == kGroupPasses)) {
       WaitAll([&](WMT::Fence fence) { sync.waits[sync.wait_count++] = fence; });
