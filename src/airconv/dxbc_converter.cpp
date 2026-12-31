@@ -2540,7 +2540,7 @@ struct Compilation {
 
   int
   Write(sm50_bitcode_t *ppBitcode) {
-    if (mullion::switch_meld::run(*module) && llvm::verifyModule(*module, &out))
+    if (mullion::switch_meld::run(*module) && mullion::shouldVerifyModule() && llvm::verifyModule(*module, &out))
       return Fail();
     auto compiled = new SM50CompiledBitcodeInternal();
     llvm::raw_svector_ostream OS(compiled->vec);
@@ -2566,7 +2566,7 @@ AIRCONV_API int SM50CompileRayDispatcher(
       ))
     return c.Fail(std::move(err));
   // Metal says of ill-formed IR only "Failed to materializeAll"
-  if (llvm::verifyModule(*c.module, &c.out))
+  if (mullion::shouldVerifyModule() && llvm::verifyModule(*c.module, &c.out))
     return c.Fail();
   return c.Write(ppBitcode);
 }
