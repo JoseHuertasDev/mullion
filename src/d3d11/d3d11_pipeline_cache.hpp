@@ -1,6 +1,7 @@
 #pragma once
 #include "d3d11_input_layout.hpp"
 #include "d3d11_state_object.hpp"
+#include "sha1/sha1_util.hpp"
 #include <memory>
 
 namespace mullion {
@@ -30,6 +31,15 @@ public:
   virtual void
   GetTessellationPipeline(MTL_GRAPHICS_PIPELINE_DESC *pDesc, std::shared_ptr<MTLCompiledTessellationMeshPipeline> *ppPipeline) = 0;
   virtual void GetComputePipeline(MTL_COMPUTE_PIPELINE_DESC *pDesc, std::shared_ptr<MTLCompiledComputePipeline> *ppPipeline) = 0;
+  virtual WMT::Reference<WMT::RenderPipelineState> NewRenderPipelineState(
+      const WMTRenderPipelineInfo &info, const Sha1Digest &archive_key, WMT::Reference<WMT::Error> &error
+  ) = 0;
+  virtual WMT::Reference<WMT::RenderPipelineState> NewMeshRenderPipelineState(
+      const WMTMeshRenderPipelineInfo &info, const Sha1Digest &archive_key, WMT::Reference<WMT::Error> &error
+  ) = 0;
+  virtual WMT::Reference<WMT::ComputePipelineState> NewComputePipelineState(
+      const WMTComputePipelineInfo &info, const Sha1Digest &archive_key, WMT::Reference<WMT::Error> &error
+  ) = 0;
 };
 
 std::unique_ptr<MTLD3D11PipelineCacheBase>

@@ -62,7 +62,8 @@ public:
     info.immutable_vertex_buffers = kImmutableTables;
     info.immutable_fragment_buffers = kImmutableTables;
 
-    state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    auto archive_key = HashRenderPipelineInfo(info, vs.Hash, info.fragment_function ? &ps.Hash : nullptr);
+    state_ = device_->NewRenderPipelineState(info, archive_key, err);
 
     if (state_ == nullptr) {
       ERR("Failed to create PSO: ", err.description().getUTF8String());
@@ -124,7 +125,8 @@ public:
     info.tgsize_is_multiple_of_sgwidth = tgsize_is_multiple_of_sgwidth;
     info.immutable_buffers = kImmutableTables;
 
-    state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+    auto archive_key = HashComputePipelineInfo(info, cs.Hash);
+    state_ = device_->NewComputePipelineState(info, archive_key, err);
 
     if (!state_) {
       ERR("Failed to create compute PSO: ", err.description().getUTF8String());

@@ -162,7 +162,9 @@ public:
 
     targets.Fill(info);
 
-    state_mesh_[0] = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    auto archive_key =
+        HashMeshRenderPipelineInfo(info, vs[0].Hash, gs[0].Hash, info.fragment_function ? &ps.Hash : nullptr);
+    state_mesh_[0] = device_->NewMeshRenderPipelineState(info, archive_key, err);
 
     if (state_mesh_[0] == nullptr) {
       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
@@ -174,7 +176,8 @@ public:
       info.mesh_function = gs[1].Function;
       info.fragment_function = {};
       info.rasterization_enabled = false;
-      state_mesh_[1] = device_->GetMTLDevice().newRenderPipelineState(info, err);
+      auto counting_key = HashMeshRenderPipelineInfo(info, vs[1].Hash, gs[1].Hash, nullptr);
+      state_mesh_[1] = device_->NewMeshRenderPipelineState(info, counting_key, err);
       if (state_mesh_[1] == nullptr)
         ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
     }
